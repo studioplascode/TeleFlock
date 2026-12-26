@@ -64,7 +64,7 @@ pub(crate) fn build<'a>(rows: impl IntoIterator<Item = &'a TranscriptItem>, meta
     for row in rows {
         match row {
             TranscriptItem::User(u) if !u.synthetic && !u.text.trim().is_empty() => prompts.push(u.text.trim()),
-            TranscriptItem::Compaction(c) if !c.summary.trim().is_empty() => summaries.push(c.summary.trim()),
+            TranscriptItem::Compaction(c) if !c.no_summary && !c.summary.trim().is_empty() => summaries.push(c.summary.trim()),
             TranscriptItem::Tool(t) => match &t.view {
                 Some(ToolView::Todo(v)) => todo_call = Some(v.phases.as_slice()),
                 _ if t.tool == "task" => task_calls.push(t),
@@ -224,14 +224,15 @@ fn once_each(all: impl Iterator<Item = DigestSubagent>) -> Vec<DigestSubagent> {
 mod tests {
     use super::*;
     use tf_collab::Replica;
-    use tf_proto::session::{CompactionItem, Subagent, TodoStatus, UserItem};
+    use serde_json::json;
+    use tf_proto::session::{Subagent, TodoStatus, UserItem};
 
     /// A lead agent's session in omp's file shape: the objective, a phased todo list, five tracks on
     /// subagents, a compaction, a steer, omp's own notice of a finished job, and last a small edit.
     const LEAD: &str = include_str!("testdata/digest-lead-session.jsonl");
 
     fn user(i: usize, text: String, synthetic: bool) -> TranscriptItem {
-        TranscriptItem::User(UserItem { id: format!("u{i}"), at: i as Millis, text, images: Vec::new(), author: None, steering: false, synthetic })
+        TranscriptItem::User(UserItem { id: format!("u{i}"), at: i as Millis, text, images: Vec::new(), author: None, steering: false, synthetic, from_btw: false })
     }
 
     #[test]
@@ -254,7 +255,7 @@ mod tests {
         assert_eq!(phases, ["Foundations", "Parallel tracks", "Integration", "Ship M0"]);
         let track_c = &d.todos[1].tasks[2];
         assert_eq!((track_c.content.as_str(), track_c.status, track_c.blocker.as_deref()), ("Track C: zoning and population", TodoStatus::Blocked, Some("waits for the new tile API")));
-        assert_eq!(d.summaries, ["Foundations done; tracks A–E (render core, assets, zoning, HUD, Windows build) running in parallel."]);
+        assert_eq!(d.summaries, ["## Progress\nFoundations are done: workspace, ECS, CI and the tile coordinate system. Five tracks run in parallel under subagents: RenderCore, AssetPipeline, ZoningSim, HudUi and WindowsBuild."]);
         // The subagents of the task call: what each works on in a line (a heading is skipped).
         assert_eq!(d.subagent_count, 5);
         let render = DigestSubagent { name: "RenderCore".into(), task: Some("Build the wgpu render core: isometric tiles, camera, lighting.".into()), running: true };
@@ -279,7 +280,8 @@ mod tests {
             rows.push(user(10_000 + i, "<system-notice>todo reminder</system-notice>".into(), true));
         }
         rows.push(user(600, format!("Last {}", "x".repeat(10_000)), false));
-        rows.extend((0..10).map(|i| TranscriptItem::Compaction(CompactionItem { id: format!("c{i}"), at: 0, summary: format!("Summary {i} {}", "s".repeat(5_000)), tokens_before: None })));
+        let summary = |i: usize| json!({ "kind": "compaction", "id": format!("c{i}"), "at": 0, "summary": format!("Summary {i} {}", "s".repeat(5_000)) });
+        rows.extend((0..10).map(|i| serde_json::from_value::<TranscriptItem>(summary(i)).unwrap()));
         let mut meta = Replica::new("x").meta().clone();
         meta.todos = (0..30)
             .map(|p| TodoPhase { name: format!("Phase {p}"), tasks: (0..50).map(|t| TodoTask { content: format!("Item {t} {}", "i".repeat(500)), status: TodoStatus::Pending, blocker: None }).collect() })

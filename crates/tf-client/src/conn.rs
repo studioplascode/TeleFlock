@@ -47,6 +47,9 @@ pub(crate) struct HostView {
     pub dirty: bool,
     /// Recent notifications (`notification_action`, cross-surface read/resolved sync).
     pub notifications: VecDeque<Tracked>,
+    /// Notifications opened or dismissed in the OS that this process hasn't heard of: an earlier one
+    /// posted them (Android). They are read as soon as the host sends them.
+    pub read_early: Vec<String>,
     pub terms: HashSet<String>,
     /// Fingerprint the user confirmed with `hosts.trustKey`; consumed by the next attempt.
     pub approved_key: Option<String>,
@@ -59,9 +62,16 @@ pub(crate) struct Tracked {
     /// Shown by the OS right now: posted, and not replaced (one per agent), retracted or
     /// dismissed since.
     pub posted: bool,
+    /// This device alerted for it, in the OS or with the toast in the app: it does so once.
+    pub alerted: bool,
+    /// The host sent it to an app that may have missed it (`notify` with `missed`). An earlier
+    /// process may have posted it, so the OS may show it still.
+    pub missed: bool,
     /// Needs-you: the request was seen pending in host state, so its absence later means it
     /// was resolved (and not that the state has not caught up yet).
     pub seen: bool,
+    /// Needs-you: what answers it is a secret, or a form's password.
+    pub secret: bool,
     pub read: bool,
     /// Needs-you: the request was handled (answered anywhere, cancelled, agent gone).
     pub resolved: bool,
@@ -80,7 +90,9 @@ pub(crate) struct HostRt {
     pub sessions: Sessions,
 }
 
-const NOTIFICATION_RING: usize = 100;
+/// Holds a busy host's day: what the host sends again after a reconnect (its unread ones of the
+/// last 24 h, 100 at most) is recognized here.
+const NOTIFICATION_RING: usize = 400;
 /// Our own codes that end auto-reconnect; `deploy_failed`: the host can't run the setup (deploy.rs).
 const FATAL_CODES: &[&str] =
     &["unsupported", "version_mismatch", "deploy_failed", "invalid_params", "not_found", "permission_denied", "auth_denied"];
@@ -158,6 +170,7 @@ impl HostRt {
                 live: false,
                 dirty: false,
                 notifications: VecDeque::new(),
+                read_early: Vec::new(),
                 terms: HashSet::new(),
                 approved_key: None,
             }),
@@ -207,21 +220,29 @@ impl HostRt {
         v.notifications.push_back(t);
     }
 
-    /// The host sent a notification it sent before, with new text (a newer version of a presented
-    /// document): the remembered one takes it and keeps its state (read, posted). Whether it was
-    /// known.
-    pub fn update_notification(&self, n: &Notification) -> bool {
+    /// The host sent a notification it sent before: the remembered one keeps its state (read,
+    /// posted) and takes a new text (a newer version of a presented document). Whether that
+    /// changed it; `None`: it isn't known here.
+    pub fn update_notification(&self, n: &Notification) -> Option<bool> {
         let mut v = self.view.lock().unwrap();
-        let Some(t) = v.notifications.iter_mut().find(|t| t.n.id == n.id) else { return false };
-        t.n = n.clone();
-        true
+        let t = v.notifications.iter_mut().find(|t| t.n.id == n.id)?;
+        let changed = t.n != *n;
+        if changed {
+            t.n = n.clone();
+        }
+        Some(changed)
     }
 
-    /// Notification `id` was posted to the OS after the fact (an escalation): it replaces the OS
-    /// notification of its agent, like a fresh one.
-    pub fn mark_posted(&self, id: &str) {
+    /// This device alerts for notification `id` after the fact (an escalation). In the OS
+    /// (`posted`) it replaces the notification of its agent, like a fresh one.
+    pub fn mark_alerted(&self, id: &str, posted: bool) {
         let mut v = self.view.lock().unwrap();
-        let Some(agent) = v.notifications.iter().find(|t| t.n.id == id).map(|t| t.n.agent_id.clone()) else { return };
+        let Some(t) = v.notifications.iter_mut().find(|t| t.n.id == id) else { return };
+        t.alerted = true;
+        if !posted {
+            return;
+        }
+        let agent = t.n.agent_id.clone();
         for t in v.notifications.iter_mut() {
             if t.n.id == id {
                 t.posted = true;
@@ -229,6 +250,21 @@ impl HostRt {
                 t.posted = false;
             }
         }
+    }
+
+    /// Whether the user dealt with notification `id` in the OS before this process heard of it
+    /// ([`HostView::read_early`]).
+    pub fn take_read_early(&self, id: &str) -> bool {
+        let mut v = self.view.lock().unwrap();
+        let at = v.read_early.iter().position(|x| x == id);
+        at.map(|i| v.read_early.swap_remove(i)).is_some()
+    }
+
+    /// What was read here since `since`, whether the host heard of it or not.
+    pub fn read_here(&self, since: Millis) -> Vec<String> {
+        let v = self.view.lock().unwrap();
+        let read = v.notifications.iter().filter(|t| t.read && !t.resolved && t.n.at >= since).map(|t| &t.n.id);
+        read.chain(&v.read_early).cloned().collect()
     }
 
     /// `hosts.trustKey`: accept the key awaiting confirmation (phase `hostKey`) when the
@@ -285,7 +321,8 @@ impl LinkSink for Sink {
                 }
                 inner.send(AppEvent::Term { host_id, term_id, ev })
             }
-            ServerMsg::Notify { notification, alert } => inner.on_notify(&rt, notification, alert),
+            ServerMsg::Notify { notification, missed: Some(true), .. } => inner.on_missed(&rt, notification),
+            ServerMsg::Notify { notification, alert, .. } => inner.on_notify(&rt, notification, alert),
             ServerMsg::NotifyAlert { id } => inner.on_notify_alert(&rt, &id),
             ServerMsg::NotifyDone { ids, .. } => inner.on_remote_read(&rt, &ids),
             ServerMsg::FwdOffered { states } => crate::forward::on_offered(&inner, &host_id, states),
@@ -694,7 +731,7 @@ async fn connect_and_serve(
     });
     rt.online.send_replace(true);
     // A host ≥ 0.7.0 routes notifications to the device in use: tell it what this one is doing.
-    eng.presence_link_up(&link);
+    eng.presence_link_up(rt, &link);
     tokio::spawn(sessions::reopen(session_host(eng, rt), link.clone()));
     // Forwarding: offers to this host as a from-host, and its rules' status.
     crate::forward::link_up(eng, &rt.id, &link);

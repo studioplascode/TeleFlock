@@ -39,8 +39,8 @@ const TILE_MIME = "application/x-teleflock-wall-tile";
 
 /**
  * A non-omp agent (Claude Code, Codex, …) has no transcript: its tile watches the real terminal
- * like the board's live tile (observe mode: the pane keeps its size and its driver's input; DOM
- * renderer, so nine tiles never hold nine WebGL contexts). Terminal (⋯) opens it to type.
+ * (observe mode: the pane keeps its size and its driver's input; DOM renderer, so nine tiles
+ * never hold nine WebGL contexts). Terminal (⋯) opens it to type.
  */
 function TileTerminal({ agentKey }: { agentKey: string }) {
   const { hostId, agentId } = parseAgentKey(agentKey);

@@ -435,6 +435,13 @@ impl Recordings {
         RecordingList { bytes: st.recs.values().map(|r| r.bytes).sum(), budget: self.limits.budget, recordings }
     }
 
+    /// A recording records, or its video or transcript is being made (the app ending in a
+    /// transcription counts against it, [`TRANSCRIBE_RUNS`]).
+    pub(crate) fn at_work(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        st.starting || st.active.is_some() || st.recs.values().any(|r| r.transcribing || r.meta.info.state == RecordingState::Processing)
+    }
+
     /// Serves a `recording.*` app method.
     pub(crate) async fn call(self: &Arc<Self>, m: AppMethod) -> Result<Value, ApiError> {
         match m {

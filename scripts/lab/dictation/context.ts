@@ -7,16 +7,17 @@
  * In the lab's home it makes a small git repository (`shop`: src/api/index.ts and src/web/index.ts, one
  * src/auth/middleware.ts, src/net/upload.ts, and a branch adding `uploadWithRetry`), starts an omp agent there
  * (`agent.start`; the mock answers its prompt), then dictates to it as the composer does (`useRamblerDictation`):
- * `createRambler` with `rewrite` = `suggestRamble(lab, input, {role: tiny})`, `about` = the agent's task and
- * `context` = `rambleContext({hostId, agentId})`, utterances pushed, then `finish()`. The mock answers with the
+ * `createRambler` with `rewrite` = `suggestRamble(lab, input, {role: tiny})` and `context` =
+ * `rambleContext({hostId, agentId})`, utterances pushed, then `finish()`. The mock answers with the
  * transcript tidied, so the transcript names files with `@` as a model writes them: `@middleware.ts` (one listed file
  * has that name), `@index.ts` (two have it) and `@notes.txt` (none).
  *
  * Checks (exit 1 when one fails):
  *   - `session.vocabulary` answers the repository's files, both index.ts marked ambiguous, and identifiers
  *     (`uploadWithRetry`, from the agent's prompt and the branch's commits);
- *   - the prompt `ai.complete` sends holds <context>, <target> (repository, branch, agent), <vocabulary> with those
- *     files and names, and the transcript;
+ *   - `session.dictationContext` answers the agent's newest exchange, and the repository in short for its folder;
+ *   - the prompt `ai.complete` sends holds <target> (repository, branch, agent, its task), <conversation>
+ *     with the agent's prompt and answer, <vocabulary> with those files and names, and the transcript;
  *   - the mock got a user message as long as that prompt and omp's date reminder before it;
  *   - the result has `@src/auth/middleware.ts`, and `index.ts` and `notes.txt` without `@`;
  *   - the composer would underline `@src/auth/middleware.ts` as said "@middleware.ts" (`findReplacements`).
@@ -33,7 +34,7 @@ import { createRambler, type RambleContext } from "../../../src/core/rambler";
 import { coreStore } from "../../../src/core/store/store";
 import { createWsTransport } from "../../../src/core/transport/ws";
 import { findReplacements } from "../../../src/features/dictation/replacements";
-import { rambleContext, rambleTerms } from "../../../src/features/dictation/vocabulary";
+import { rambleContext, rambleTerms } from "../../../src/features/dictation/rambleContext";
 
 type Json = Record<string, any>;
 
@@ -91,7 +92,7 @@ const put = (path: string, text: string) => {
 rmSync(repo, { recursive: true, force: true });
 mkdirSync(repo, { recursive: true });
 git("init", "-q", "-b", "main");
-put("README.md", "# shop\n");
+put("README.md", "# shop\n\nA small web shop for plants.\n");
 put("src/auth/middleware.ts", "export function requireSession(req: Request): void {}\n");
 put("src/api/index.ts", 'export { uploadFile } from "../net/upload";\n');
 put("src/web/index.ts", 'export const webRoot = "/";\n');
@@ -108,13 +109,13 @@ say(`repository ${repo} on feat/upload-retry`);
 
 // ─── the app's core ────────────────────────────────────────────────────────────────────────────
 
-/** What the core sent and got: `session.vocabulary` and `ai.*`, in full. */
+/** What the core sent and got: `session.vocabulary`, `session.dictationContext` and `ai.*`, in full. */
 const wire: Json[] = [];
 const ws = createWsTransport({ url: env.WS_URL, token: env.TOKEN });
 startCoreWith({
 	...ws,
 	call(hostId: string | null, method: string, params: unknown): Promise<unknown> {
-		if (method !== "session.vocabulary" && !method.startsWith("ai.")) return ws.call(hostId, method, params);
+		if (method !== "session.vocabulary" && method !== "session.dictationContext" && !method.startsWith("ai.")) return ws.call(hostId, method, params);
 		const entry: Json = { method, params };
 		wire.push(entry);
 		return ws.call(hostId, method, params).then(
@@ -179,7 +180,6 @@ let context: RambleContext | undefined;
 const r = createRambler({
 	rewrite: (input, call) => suggestRamble(HOST, input, { role: "tiny", onProgress: call.onProgress, signal: call.signal }),
 	warm: () => prewarmRamble(HOST, { role: "tiny" }),
-	about: `Agent task: ${agent.title ?? agent.name}`,
 	context: async () => (context = await rambleContext(target)),
 });
 for (const part of SAID) r.push(part);
@@ -196,11 +196,29 @@ check("session.vocabulary lists src/auth/middleware.ts", fileOf("src/auth/middle
 check("session.vocabulary marks both index.ts ambiguous", fileOf("src/api/index.ts")?.ambiguous === true && fileOf("src/web/index.ts")?.ambiguous === true);
 check("session.vocabulary names uploadWithRetry", (words?.symbols ?? []).includes("uploadWithRetry"), `${(words?.symbols ?? []).slice(0, 12).join(", ")}`);
 
+const exchange = wire.find(w => w.method === "session.dictationContext" && w.result)?.result?.exchange as Json | undefined;
+const answer: string = exchange?.messages?.at(-1)?.text ?? "";
+check(
+	"session.dictationContext has the agent's prompt and its answer",
+	exchange?.messages?.[0]?.by === "user" && exchange.messages[0].text.includes("Add uploadWithRetry") && exchange.messages.at(-1).by === "agent" && answer !== "",
+	JSON.stringify(exchange),
+);
+const about = (await ws.call(HOST, "session.dictationContext", { cwd: repo })) as Json;
+check(
+	"session.dictationContext has the repository in short",
+	about.repo?.name === "shop" && about.repo.about === "A small web shop for plants." && about.repo.branch === "feat/upload-retry" && about.repo.commits[0] === "Add uploadWithRetry" && about.repo.agents.length === 1,
+	JSON.stringify(about.repo),
+);
+
 const sent = wire.find(w => w.method === "ai.complete" && (w.params as Json)?.task === "ramble");
 const prompt: string = sent?.params?.prompt ?? "";
 const tag = (name: string) => new RegExp(`<${name}>\\n([\\s\\S]*?)\\n</${name}>`).exec(prompt)?.[1] ?? "";
-check("the prompt has <context> with the agent's task", tag("context").includes("Agent task:"), tag("context"));
-check("the prompt has <target> with repository, branch and agent", /shop/.test(tag("target")) && /feat\/upload-retry/.test(tag("target")) && tag("target").includes(agent.name), tag("target").replace(/\n/g, " | "));
+check(
+	"the prompt has <target> with repository, branch, agent and task",
+	/shop/.test(tag("target")) && /feat\/upload-retry/.test(tag("target")) && tag("target").includes(agent.name) && tag("target").includes(agent.title ?? agent.name),
+	tag("target").replace(/\n/g, " | "),
+);
+check("the prompt's <conversation> has the agent's prompt and its answer", tag("conversation").includes("Person: Add uploadWithRetry") && tag("conversation").includes(`Agent: ${answer}`), tag("conversation"));
 check("the prompt's <vocabulary> lists the files, index.ts as ambiguous", /src\/auth\/middleware\.ts/.test(tag("vocabulary")) && /src\/api\/index\.ts \(ambiguous\)/.test(tag("vocabulary")));
 check("the prompt's <vocabulary> names uploadWithRetry", /\buploadWithRetry\b/.test(tag("vocabulary")));
 check("the prompt has the transcript", tag("transcript").includes("@middleware.ts"));
@@ -226,7 +244,7 @@ check(
 	JSON.stringify(reps),
 );
 
-const report = { lab, repo, agent: { agentId: agent.id, name: agent.name, title: agent.title }, said: SAID, prompt, system: sent?.params?.system, vocabulary: words, context, result, replacements: reps, mock, checks };
+const report = { lab, repo, agent: { agentId: agent.id, name: agent.name, title: agent.title }, said: SAID, prompt, system: sent?.params?.system, vocabulary: words, exchange, repository: about.repo, context, result, replacements: reps, mock, checks };
 writeFileSync(`${logs}/context.json`, `${JSON.stringify(report, null, 2)}\n`);
 say(`report: ${logs}/context.json`);
 console.log(`\n── the prompt Rambler sent (${prompt.length} chars) ──\n${prompt}\n──`);

@@ -10,16 +10,19 @@ import { MicBlockedCard } from "./MicBlocked";
 import { RamblerCard, RamblerDropped, RamblerResult } from "./RamblerCard";
 import { type ReplacementMarks, useReplacementMarks } from "./ReplacementMarks";
 import { findYours, followReplacements, rambleReplacements, type Replacement, revertAll } from "./replacements";
-import { primeVocabulary, rambleContext, rambleTerms, type VocabTarget, vocabularyNow, wordsContext, wordsVocabulary } from "./vocabulary";
+import { primeContext, rambleContext, rambleTerms, wordsContext } from "./rambleContext";
+import { primeVocabulary, type VocabTarget, vocabularyNow, wordsVocabulary } from "./vocabulary";
+import { createVoiceGate, type Voice } from "./voice";
 
 export interface RamblerDictationOptions {
   /** The host whose model tidies the dictation: the composer's agent, Dispatch's target. Unset: any online host. */
   hostId?: string;
-  /** Where the prompt goes, in a few words (repository, agent title): sent with the call so names are spelled right. */
+  /** What the box says of itself, where its `target` doesn't (`Answers the agent's question: …`): sent with the call. */
   about?: string;
   /**
-   * What the box writes to (an agent, or Dispatch's repository on its host): its flock vocabulary biases the speech
-   * recognizer (desktop hotwords, Android's biasing strings) and goes to Rambler with the agent's work.
+   * What the box writes to (an agent, one of its subagents or side questions, a question it asks, or Dispatch's
+   * repository on its host): its flock vocabulary biases the speech recognizer (desktop hotwords, Android's biasing
+   * strings) and goes to Rambler with the conversation the words belong to (`./rambleContext`).
    */
   target?: VocabTarget;
   /** The box's current text. */
@@ -28,8 +31,10 @@ export interface RamblerDictationOptions {
   field: RefObject<TextField | null>;
   /** Phone: the box is not focused for the fill (that would raise the keyboard), so it is a draft edit; Ctrl+Z then has nothing to undo, the strip's Undo does. */
   mobile: boolean;
-  /** `sun`: the panel is drawn for the ask card's sunset background. */
+  /** `sun`: the panel and the underlines are drawn for the ask card's sunset background. */
   tone?: "sun";
+  /** Rambler's card before the first word; "Say what you want done…" unless given. */
+  say?: string;
   /**
    * The box's draft key: what dictation puts in is remembered under it (in memory, `./dictionaryLedger`), so the send
    * learns the person's corrections and Rambler's fixes sent as written (`lessonFor`, Your words). Unset: this box
@@ -54,6 +59,10 @@ export interface RamblerDictation {
    * Rambler's (the fill is two edits: the words as said, then the terms).
    */
   marks: ReplacementMarks;
+  /** The microphone listens, or what was said is being tidied; null once every word is in the box. */
+  voice: Voice;
+  /** For a send that takes the spoken words along: stops the microphone and waits until they are in the box; false: they won't come (`VoiceGate.settled`). */
+  settled(): Promise<boolean>;
 }
 
 /** What the last fill put in the box, so the strip can swap it for the other version or take it out again. */
@@ -120,6 +129,10 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   latest.current = o;
   /** What this box remembers of the running dictation's phrases (Rambler off), for learning from the send. */
   const stretch = useRef<Stretch | null>(null);
+  /** A send waits here for the words still on their way (`settled`). */
+  const [gate] = useState(createVoiceGate);
+  /** The box went away: no render tells the gate any more. */
+  const gone = useRef(false);
   /** The replacements the person's words made in each Rambler session's transcript. */
   const yoursOf = useRef(new WeakMap<Rambler, Correction[]>());
 
@@ -217,9 +230,8 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
       if (discard.current === s) {
         discard.current = null;
         setDropped(res.raw ? { text: res.raw, yours: yoursOf.current.get(s) ?? [] } : null);
-        return;
-      }
-      apply(res, termsOf.current.get(s), yoursOf.current.get(s));
+      } else apply(res, termsOf.current.get(s), yoursOf.current.get(s));
+      if (gone.current) gate.update(null);
     });
   };
 
@@ -227,7 +239,10 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
   const stopTidying = (keep: boolean) => {
     const s = live.current;
     if (!s || ending.current !== s) return;
-    if (!keep) discard.current = s;
+    if (!keep) {
+      discard.current = s;
+      gate.drop();
+    }
     s.cancel();
   };
 
@@ -265,26 +280,41 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
     setSession(null);
   }, [dictation.error, micBlocked, dictation.listening, finishing]);
 
-  // Leaving the screen mid-dictation: what was said still lands in the draft.
-  useEffect(() => () => end(), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const voice: Voice = dictation.listening ? "listening" : finishing ? "tidying" : null;
+  const failed = dictation.error !== null || micBlocked;
+  useEffect(() => gate.update(voice, failed), [gate, voice, failed]);
+
+  // Leaving the screen mid-dictation: what was said still lands in the draft. A send that waits for the tidying waits on
+  // and goes; one that waits for the recognizer, which stops here in the middle of a word, doesn't.
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      if (!ending.current) gate.close();
+      end();
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const state = useSyncExternalStore(session ? session.subscribe : noSubscribe, session ? session.state : () => NONE);
 
   const toggle = () => {
     if (finishing) return;
+    // What the words are about, read again as the microphone goes off: it is there once the last words are.
+    if (dictation.listening && live.current && latest.current.target) void primeContext(latest.current.target, 0);
     // Each dictation is a stretch of its own.
     if (!dictation.listening) stretch.current = null;
     if (!dictation.listening && enabled && host && dictation.supported && !dictation.needsModel) {
       const id = host;
       const target = latest.current.target;
+      if (target) void primeContext(target);
       const next: Rambler = createRambler({
         rewrite: (input, call) => suggestRamble(id, input, { role, onProgress: call.onProgress, signal: call.signal }),
         // The host starts omp for this role now and keeps it while the person speaks: the call after the stop costs the model's time only.
         warm: () => prewarmRamble(id, { role }),
         ...(latest.current.about ? { about: latest.current.about } : {}),
-        // The target's words and work; without a target, the person's own words still go.
+        // The target's words, work and conversation, and what the box holds; without a target, the person's own words still go.
         context: async () => {
-          const c = target ? await rambleContext(target) : wordsContext();
+          const c = target ? await rambleContext(target, latest.current.text) : wordsContext(latest.current.text);
           termsOf.current.set(next, rambleTerms(c));
           return c;
         },
@@ -337,7 +367,7 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
     else keepAsSaid(m.said, m.term);
     if (box) markPutBack(box, m.term, m.said);
   };
-  const marks = useReplacementMarks(o.field as RefObject<HTMLTextAreaElement | null>, o.text, shownMarks, revertMark, words.learn);
+  const marks = useReplacementMarks(o.field as RefObject<HTMLTextAreaElement | null>, o.text, shownMarks, revertMark, words.learn, o.tone);
 
   const panel: ReactNode =
     session && (dictation.listening || finishing) ? (
@@ -346,6 +376,7 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
         interim={interim}
         listening={dictation.listening}
         role={asked}
+        say={o.say}
         onUseRaw={() => stopTidying(true)}
         onCancel={() => stopTidying(false)}
         mobile={o.mobile}
@@ -371,5 +402,5 @@ export function useRamblerDictation(o: RamblerDictationOptions): RamblerDictatio
       <RamblerDropped onUseRaw={putDropped} onDismiss={() => setDropped(null)} mobile={o.mobile} tone={o.tone} />
     ) : null;
 
-  return { dictation: { ...dictation, toggle, interim: session ? "" : interim }, panel, marks };
+  return { dictation: { ...dictation, toggle, interim: session ? "" : interim }, panel, marks, voice, settled: () => gate.settled(toggle) };
 }

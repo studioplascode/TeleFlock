@@ -244,3 +244,84 @@ wire_struct! {
         pub symbols: Vec<String>,
     }
 }
+
+wire_struct! {
+    /// `session.dictationContext` (hosts ≥ 0.10.3): what the words dictated into a text box are
+    /// about, for Rambler. `agent_id`: the newest exchange of the agent's session, with
+    /// `subagent_id` of that subagent's; `cwd` alone: the folder a new task starts from (Dispatch's
+    /// repository).
+    pub struct DictationContextParams {
+        pub agent_id: Option<String>,
+        pub subagent_id: Option<String>,
+        pub cwd: Option<String>,
+    }
+}
+
+wire_struct! {
+    pub struct DictationContext {
+        /// Absent for a folder, and for an agent whose session this host can't read.
+        pub exchange: Option<DictationExchange>,
+        /// Absent for an agent.
+        pub repo: Option<RepoDigest>,
+    }
+}
+
+wire_enum! {
+    /// Who wrote a [`DictationMessage`]: the person, or the agent.
+    pub enum DictationSpeaker { User, Agent }
+}
+
+wire_struct! {
+    pub struct DictationMessage {
+        pub by: DictationSpeaker,
+        /// As the transcript shows it: a secret's placeholder is its name alone (`[secret TOKEN]`).
+        pub text: String,
+    }
+}
+
+wire_struct! {
+    /// The newest exchange of a conversation, bounded for a small model (about 6,000 characters
+    /// without the plan). Never thinking or tool output.
+    pub struct DictationExchange {
+        /// A subagent's assignment, up to 800 characters.
+        pub task: Option<String>,
+        /// Oldest first: the person's newest 3 messages and what the agent wrote last in each of
+        /// those turns; what they answered a question of the agent's counts as one of theirs
+        /// (`question: answer`). The agent's newest text goes up to 3,000 characters (a longer one
+        /// keeps its end, led by `…`), the person's newest up to 800, older ones less.
+        pub messages: Vec<DictationMessage>,
+        /// What the agent did since its newest text, or since the person's newest message when it
+        /// wrote nothing yet: its newest 5 tool calls, oldest first, one line each.
+        pub tools: Vec<String>,
+        /// The plan waiting for the person's review: up to 3,000 characters from its start.
+        pub plan: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// What a repository (or a plain folder) is, in short, for a small model.
+    pub struct RepoDigest {
+        /// Its folder's name.
+        pub name: String,
+        /// Its README's first paragraph as plain text, up to 600 characters.
+        pub about: Option<String>,
+        /// The first lines of its AGENTS.md, else its CLAUDE.md, up to 500 characters.
+        pub guide: Option<String>,
+        pub branch: Option<String>,
+        /// Its top level as git tracks it (a plain folder's as listed), folders first and ending in
+        /// `/`: at most 40 entries.
+        pub layout: Vec<String>,
+        /// The newest commits' subjects, newest first: at most 10.
+        pub commits: Vec<String>,
+        /// Files changed and not committed yet: at most 20 …
+        pub changed: Vec<String>,
+        /// … of so many.
+        pub changed_count: u32,
+        /// The agents at work in it and its worktrees, `name: title`: at most 8.
+        pub agents: Vec<String>,
+        /// Open pull (merge) requests and issues this host read lately for something else, newest
+        /// change first, `#57 Title`: at most 6 each. Nothing is asked of the forge for this.
+        pub pulls: Vec<String>,
+        pub issues: Vec<String>,
+    }
+}

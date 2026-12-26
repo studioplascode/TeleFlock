@@ -300,11 +300,13 @@ async fn forwarding_between_two_real_daemons() {
     let child = long.spawn().unwrap();
     let stream = wait("the active stream", 20, async || forwards(&engine).await.streams.into_iter().next()).await;
     assert_eq!((stream.rule_id.as_str(), stream.label.as_str()), (rule_id.as_str(), "echo started; sleep 300"));
+    assert!(engine.in_use().is_some(), "an unattended update would end the stream");
     engine.call(None, "forward.stop", json!({"streamId": stream.id})).await.unwrap();
     let out = tokio::task::spawn_blocking(move || child.wait_with_output().unwrap()).await.unwrap();
     assert_eq!(out.status.code(), Some(255));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "tf-forward: stopped from TeleFlock on test-device\n");
     assert!(forwards(&engine).await.streams.is_empty());
+    assert_eq!(engine.in_use(), None);
 
     // The to-host's link drops mid-stream: the caller ends with 255 and the reason, and the
     // to-host kills what it ran.

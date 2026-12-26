@@ -280,7 +280,9 @@ function moves(el: Element): boolean {
 
 /**
  * The first block inside `row` whose top is at or below `top` (client px): where the reader's eye is
- * when a row crosses the view's top edge (a subagent's card in a tall task card, a paragraph).
+ * when a row crosses the view's top edge (a subagent's card in a tall task card, a paragraph). A
+ * `<pre>` (code, a command's output) counts as one block: it holds a span per token, thousands in a
+ * long one, asked for their boxes on every frame of a scroll, and output scrolls in its own box.
  */
 function blockBelow(row: Element, top: number): Element | null {
   let node = row;
@@ -297,6 +299,7 @@ function blockBelow(row: Element, top: number): Element | null {
       break;
     }
     if (across === null) return deepest;
+    if (across.tagName === "PRE") return across;
     deepest = across;
     node = across;
   }

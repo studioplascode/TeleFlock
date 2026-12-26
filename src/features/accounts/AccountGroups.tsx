@@ -1,7 +1,7 @@
 import { MoreHorizontal, Plus, Star, StarOff, TimerReset, Trash2, Users } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, useRef, useState } from "react";
-import { formatPct, formatSpan, projectWindow } from "@/core";
+import { formatSpan, projectWindow } from "@/core";
 import type { AccountsSnapshot, LimitWindow, LinkedAccount } from "@/core/gen";
 import {
   Badge,
@@ -28,7 +28,7 @@ import {
   useMinWidth,
   useNow,
 } from "@/design";
-import { formatPlan, paceAlert, paceStatus, tierLabel, windowLabel } from "@/features/usage/limitsUi";
+import { balanceLeft, formatPlan, paceAlert, paceStatus, tierLabel, windowLabel, windowLeft } from "@/features/usage/limitsUi";
 import { ModelAccessLines } from "@/features/usage/ModelAccessLines";
 import { describeError } from "@/features/workspace/shared/errors";
 import { ExpiredLogin } from "./ExpiredLogin";
@@ -52,12 +52,21 @@ function Quota({ w, fetchedAt, now }: { w: LimitWindow; fetchedAt?: number; now:
   const used = Math.min(1, pace.used ?? 0);
   const name = windowLabel(w);
   const tier = tierLabel(w);
+  const balance = balanceLeft(w);
+  // A balance without a limit has no share to fill a bar with.
+  if (balance)
+    return (
+      <li className="flex min-w-0 items-baseline gap-2 text-[11px] font-bold" data-limit={w.id}>
+        <span className="min-w-0 truncate text-ink-2">{name}</span>
+        <span className="ml-auto shrink-0 text-ink tabular">{balance}</span>
+      </li>
+    );
   return (
     <li className="flex min-w-0 flex-col gap-1" data-limit={w.id}>
       <div className="flex items-baseline gap-2 text-[11px] font-bold">
         <span className="min-w-0 truncate text-ink-2">{name}</span>
         {tier && <span className="shrink-0 font-semibold text-mute-2">{tier}</span>}
-        <span className="ml-auto shrink-0 text-ink tabular">{pace.remaining != null ? `${formatPct(pace.remaining)} left` : "—"}</span>
+        <span className="ml-auto shrink-0 text-ink tabular">{windowLeft(pace) ?? "—"}</span>
       </div>
       <div
         className="relative h-1.5 overflow-hidden rounded-full bg-ink/6"
@@ -119,7 +128,7 @@ function UnlinkConfirm({ account, providerName, host, lastOne, onOpenChange, onC
       <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={busy} className={cn(mobile && "w-full")}>
         Cancel
       </Button>
-      <Button variant="danger" icon={<Trash2 />} loading={busy} onClick={run} className={cn(mobile && "w-full")}>
+      <Button variant="danger" icon={<Trash2 />} loading={busy} onClick={run} autoFocus className={cn(mobile && "w-full")}>
         Unlink
       </Button>
     </div>

@@ -348,10 +348,11 @@ impl Bucket {
         }
     }
 
-    /// Until the next token.
+    /// Until the next token. A millisecond at least: what rounding leaves missing of one rounds to no
+    /// time at all.
     pub fn wait(&mut self, now: Instant) -> Duration {
         self.refill(now);
-        if self.tokens >= 1.0 { Duration::ZERO } else { Self::EVERY.mul_f64(1.0 - self.tokens) }
+        if self.tokens >= 1.0 { Duration::ZERO } else { Self::EVERY.mul_f64(1.0 - self.tokens).max(Duration::from_millis(1)) }
     }
 }
 
@@ -464,7 +465,7 @@ mod tests {
             title: "fix-auth · Allow tool: bash?".into(),
             body: "rm -rf build".into(),
             request_id: Some("r1".into()),
-            actions: vec![NotifyAction { id: "Allow".into(), label: "Allow".into(), answer: Some(Answer { choices: vec!["Allow".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }) }],
+            actions: vec![NotifyAction { id: "Allow".into(), label: "Allow".into(), answer: Some(Answer { choices: vec!["Allow".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None }) }],
             waits: None,
         }
     }

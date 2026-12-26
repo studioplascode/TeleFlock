@@ -50,6 +50,16 @@ export function TabsList({ className, ...rest }: RadixTabs.TabsListProps) {
         ctx?.variant === "pill" ? "gap-1 rounded-md well p-1" : "gap-5 border-b border-line",
         className,
       )}
+      // Radix focuses a pressed tab itself, and the browser takes that for the keyboard's focus: no ring after a press.
+      onPointerDownCapture={(e) => {
+        e.currentTarget.dataset.pressed = "";
+      }}
+      onKeyDownCapture={(e) => {
+        delete e.currentTarget.dataset.pressed;
+      }}
+      onBlurCapture={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget)) delete e.currentTarget.dataset.pressed;
+      }}
       {...rest}
     />
   );
@@ -68,7 +78,7 @@ export function TabsTrigger({ value, className, children, badge, ...rest }: Tabs
     <RadixTabs.Trigger
       value={value}
       className={cn(
-        "relative inline-flex items-center gap-2 font-bold whitespace-nowrap transition-colors touch-hit focus-ring [&_svg]:size-3.5",
+        "relative inline-flex items-center gap-2 font-bold whitespace-nowrap transition-colors touch-hit focus-ring in-data-pressed:focus-visible:shadow-none [&_svg]:size-3.5",
         pill ? "h-8 rounded-sm px-3 text-xs" : "h-10 px-0.5 text-sm",
         on ? "text-ink" : "text-mute hover:text-ink",
         className,

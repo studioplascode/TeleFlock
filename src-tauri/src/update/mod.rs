@@ -26,15 +26,20 @@
 //!
 //! What an automatic check finds must not surprise the user (`apply`): on Windows and Linux it
 //! is downloaded in the background and verified, then waits as `UpdatePhase::Ready` ("Restart
-//! now") while the user is in front: the main window shown, not minimized and focused, Quick
-//! capture in use (focused, shown with a task in it, or a send in flight, which a restart would
-//! lose), or a page uploading a video (`crate::drafts`). It installs and restarts by itself once
-//! the user has been away for an uninterrupted `apply::AWAY_GRACE`: any return (either window
-//! focused, capture opened or typed in) voids the pending timers, so alt-tabbing away, back and
-//! away again counts only the last absence. The AppImage also installs when the app quits (the
-//! quit is the user's own and nothing restarts). The `.deb` (`pkexec` password prompt) never
-//! installs unattended: it stays `ready` until the user clicks **Install**. A manual check or
-//! click installs at once.
+//! now") until nobody is at the computer: it is locked, or nobody touched it for `apply::IDLE`, as
+//! presence reads it (`crate::idle`). Where the system doesn't say, the main window must have been
+//! out of the front for an uninterrupted `apply::AWAY_GRACE`. Nor does it install while the app is
+//! in use: Quick capture (focused, shown with a task in it, or a send in flight, which a restart
+//! would lose), work a page does (an upload, a launch, an agent's move, a message on its way:
+//! `crate::drafts`), or what `Engine::in_use` names (an agent in the TeleFlock Browser, the browser
+//! in its own window, forward streams, a recording, a dictation, a download). It is looked at every
+//! minute (`Updater::watch`) and when a window left the front, and the app comes back as it was left
+//! (`crate::comeback`). The AppImage also installs when the app quits (the quit is the user's own
+//! and nothing restarts). The `.deb` (`pkexec` password prompt) never installs unattended: it stays
+//! `ready` until the user clicks **Install**. A manual check or click installs at once.
+//!
+//! Windows shuts the app down before the installer starts. If that doesn't start, the same version
+//! starts again, says why in Settings, and leaves the next attempt at that update to the user.
 //!
 //! Nothing the user typed or attached and hasn't sent is lost to an update: before the restart,
 //! the Windows installer (`apply::install_and_restart`), Quit (`crate::drafts::quit`, the
@@ -51,6 +56,8 @@ mod net;
 pub mod release;
 mod schedule;
 
+#[cfg(desktop)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use semver::Version;
@@ -59,8 +66,6 @@ use tauri::{AppHandle, Wry};
 use tf_proto::{ApiError, AppEvent, AppMethod, Settings, UpdateCheckParams, UpdatePhase, UpdateStatus};
 use tokio::sync::Notify;
 
-#[cfg(desktop)]
-use self::apply::Apply;
 use self::apply::Origin;
 use self::release::{Candidate, Target};
 use self::schedule::{Outcome, Schedule, Trigger};
@@ -82,12 +87,15 @@ pub struct Updater {
     state: Mutex<State>,
     /// Wakes the automatic checks: the app came back to the front.
     foreground: Notify,
-    /// Desktop: the departures an automatic install waits out (`apply::Away`).
+    /// Desktop: since when the app's windows have been left alone.
     #[cfg(desktop)]
     away: apply::Away,
     /// Desktop: the downloaded, verified package of an update that waits as `UpdatePhase::Ready`.
     #[cfg(desktop)]
     pending: Mutex<Option<Pending>>,
+    /// Windows: the app was shut down for the installer (`crate::before_exit`).
+    #[cfg(desktop)]
+    down: Arc<AtomicBool>,
 }
 
 /// A downloaded update the plugin can still install (`apply`).
@@ -109,13 +117,22 @@ struct State {
     /// the next resume.
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     prompt_pending: bool,
+    /// Desktop: this system has told how long nobody touched the computer.
+    #[cfg(desktop)]
+    tells_idle: bool,
+    /// Desktop: what the log last said holds the waiting update up.
+    #[cfg(desktop)]
+    held_up_by: Option<&'static str>,
+    /// Desktop: the version whose installer did not start, which brought this process here.
+    #[cfg(desktop)]
+    refused: Option<String>,
 }
 
 fn busy(p: UpdatePhase) -> bool {
     matches!(p, UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Installing)
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -173,31 +190,55 @@ impl Updater {
                 schedule: Schedule::default(),
                 apk: None,
                 prompt_pending: false,
+                #[cfg(desktop)]
+                tells_idle: false,
+                #[cfg(desktop)]
+                held_up_by: None,
+                #[cfg(desktop)]
+                refused: None,
             }),
             foreground: Notify::new(),
             #[cfg(desktop)]
             away: apply::Away::default(),
             #[cfg(desktop)]
             pending: Mutex::new(None),
+            #[cfg(desktop)]
+            down: Arc::default(),
         })
     }
 
-    /// Starts the automatic checks (module docs); nothing for copies that can't update.
+    /// Desktop: this start is the old version's return from an update that was not installed.
+    /// Before [`start`](Self::start).
+    #[cfg(desktop)]
+    pub fn came_back(&self, failed: crate::comeback::Failed) {
+        let mut s = self.lock();
+        s.status.phase = UpdatePhase::Error;
+        s.status.error = Some(failed.error);
+        s.refused = Some(failed.version);
+        s.schedule.checked(now_ms(), Outcome::Failed, schedule::jitter());
+    }
+
+    /// Starts the automatic checks (module docs), and the looks at an update that waits; nothing
+    /// for copies that can't update.
     pub fn start(self: &Arc<Self>) {
-        if self.target.is_none() {
-            return;
-        }
+        let Some(target) = self.target else { return };
         let me = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             schedule::run(schedule::TIMING, &me.foreground, |t| me.auto_check(t)).await;
         });
+        #[cfg(desktop)]
+        if apply::unattended(target) {
+            tauri::async_runtime::spawn(Arc::clone(self).watch());
+        }
+        #[cfg(not(desktop))]
+        let _ = target;
     }
 
-    /// The app is in front again (window focused, activity resumed): may trigger a check, and
-    /// voids a pending automatic install (the user's absence must be uninterrupted).
+    /// The app is in front again (window focused, activity resumed): may trigger a check, and ends
+    /// the user's absence.
     pub fn foreground(&self) {
         #[cfg(desktop)]
-        self.away.returned();
+        self.active();
         self.foreground.notify_one();
     }
 
@@ -215,20 +256,21 @@ impl Updater {
     }
 
     /// Desktop: the main window or Quick capture left the front (hidden, minimized, lost the
-    /// focus, put away, emptied). A downloaded update that waits installs once the user stays
-    /// away for [`apply::AWAY_GRACE`] without a break.
+    /// focus, put away, emptied): the user's absence starts now, and a waiting update is looked at
+    /// once it is long enough.
     #[cfg(desktop)]
     pub fn left_front(self: &Arc<Self>) {
+        self.active();
         if self.lock().status.phase == UpdatePhase::Ready {
             self.settle();
         }
     }
 
-    /// Desktop: the user is working in a window of the app (Quick capture shown or typed in):
-    /// whatever departure was being timed is void.
+    /// Desktop: the user is working in a window of the app (Quick capture shown or typed in): an
+    /// absence starts over.
     #[cfg(desktop)]
     pub fn active(&self) {
-        self.away.returned();
+        self.away.start_over(std::time::Instant::now());
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -323,11 +365,11 @@ impl Updater {
     /// Starts downloading + installing the release found by the last check. Manual platforms
     /// (macOS): opens the release's package in the browser instead and stays `available`. A
     /// downloaded update that waits (`ready`) installs now. An `Automatic` origin only
-    /// downloads: the install follows when `apply::decide` allows it.
+    /// downloads: the install follows when nothing holds it up any more (`apply::held_up_by`).
     pub fn install(self: &Arc<Self>, origin: Origin) -> Result<UpdateStatus, ApiError> {
         #[cfg(desktop)]
         if self.lock().status.phase == UpdatePhase::Ready
-            && let Some(status) = self.apply_pending()
+            && let Some(status) = self.apply_pending(origin)
         {
             return Ok(status);
         }
@@ -399,7 +441,7 @@ impl Updater {
     async fn install_plugin(self: &Arc<Self>, manifest_url: &str, version: &Version, origin: Origin) -> Result<(), String> {
         use tauri_plugin_updater::UpdaterExt;
         let url: tauri::Url = manifest_url.parse().map_err(|e| format!("bad manifest URL: {e}"))?;
-        let app = self.app.clone();
+        let (app, down) = (self.app.clone(), Arc::clone(&self.down));
         let updater = self
             .app
             .updater_builder()
@@ -414,6 +456,7 @@ impl Updater {
             // Windows: runs right before the installer starts and the process exits:
             // RunEvent::Exit won't. Other platforms restart below instead.
             .on_before_exit(move || {
+                down.store(true, Ordering::Release);
                 crate::before_exit(&app);
                 app.cleanup_before_exit();
             })
@@ -446,30 +489,36 @@ impl Updater {
                 s.status.phase = UpdatePhase::Installing;
                 s.status.progress = None;
             });
-            return self.install_pending(pending).await;
+            return self.install_pending(pending, origin).await;
         }
-        // Not asked for by the user: keep the verified package and let `apply::decide` pick the
-        // moment (the window leaving the front, a click, the quit).
+        // Not asked for by the user: keep the verified package until nothing holds it up any more
+        // (`apply::held_up_by`), the user clicks, or the app quits.
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(pending);
-        log::info!("update: {version} downloaded; waiting for the window to leave the front or for the user");
+        log::info!("update: {version} downloaded; waiting for a time when nobody uses the app, or for the user");
         self.update(|s| {
             s.status.phase = UpdatePhase::Ready;
             s.status.progress = None;
+            s.held_up_by = None;
         });
         self.settle();
         Ok(())
     }
 
-    /// Runs the plugin's install and restarts (`apply::install_and_restart`: the pages write out
-    /// their unsent drafts first). Windows: starts the passive installer (it relaunches TeleFlock)
-    /// and exits the process. Linux: replaces the AppImage or runs `pkexec dpkg -i` (which waits
-    /// for the password prompt), then restarts through the regular exit path (RunEvent::Exit →
-    /// engine shutdown). The install runs off the async workers: both block.
+    /// Runs the plugin's install and restarts (`apply::install_and_restart`: before that the pages
+    /// write out their unsent drafts, and the next start is left a note of how the window was).
+    /// Windows: starts the passive installer (it relaunches TeleFlock) and exits the process.
+    /// Linux: replaces the AppImage or runs `pkexec dpkg -i` (which waits for the password
+    /// prompt), then restarts through the regular exit path (RunEvent::Exit → engine shutdown).
+    /// The install runs off the async workers: both block.
     #[cfg(desktop)]
-    async fn install_pending(self: &Arc<Self>, p: Pending) -> Result<(), String> {
-        apply::install_and_restart(
+    async fn install_pending(self: &Arc<Self>, p: Pending, origin: Origin) -> Result<(), String> {
+        let version = p.version.to_string();
+        let installed = apply::install_and_restart(
             cfg!(windows),
-            async || crate::drafts::flush(&self.app, "the update").await,
+            async || {
+                crate::drafts::flush(&self.app, "the update").await;
+                crate::comeback::leave(&self.app, origin == Origin::Manual);
+            },
             async move || {
                 tauri::async_runtime::spawn_blocking(move || p.update.install(p.bytes))
                     .await
@@ -481,13 +530,24 @@ impl Updater {
                 self.app.request_restart();
             },
         )
-        .await
+        .await;
+        match &installed {
+            Err(e) if self.down.load(Ordering::Acquire) => {
+                log::warn!("update: the installer of {version} did not start ({e}); this version starts again");
+                let error = format!("updating to {version} failed: {e}");
+                crate::comeback::failed(&self.app, crate::comeback::Failed { version, error });
+                self.app.request_restart();
+            }
+            Err(_) => crate::comeback::forget(&self.app),
+            Ok(()) => {}
+        }
+        installed
     }
 
     /// Takes the waiting package and installs it in the background (`ready` → `installing`).
     /// `None` when there is none (already taken).
     #[cfg(desktop)]
-    fn apply_pending(self: &Arc<Self>) -> Option<UpdateStatus> {
+    fn apply_pending(self: &Arc<Self>, origin: Origin) -> Option<UpdateStatus> {
         let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         let status = self.update(|s| {
             s.status.phase = UpdatePhase::Installing;
@@ -497,57 +557,99 @@ impl Updater {
         let me = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let version = pending.version.clone();
-            if let Err(e) = me.install_pending(pending).await {
+            if let Err(e) = me.install_pending(pending, origin).await {
                 me.fail(format!("updating to {version} failed: {e}"));
             }
         });
         Some(status)
     }
 
-    /// The user is in front of the app: the main window is shown, not minimized and focused (an
-    /// unreadable window counts as in front), or Quick capture is in use (`apply::capture_in_front`).
-    /// Work a restart would lose counts too: a page with an upload in flight (`crate::drafts`).
+    /// The main window is shown, not minimized and focused (an unreadable window counts as that).
     #[cfg(desktop)]
     fn in_front(&self) -> bool {
         use tauri::Manager;
-        let main = self.app.get_webview_window("main").is_some_and(|w| {
+        self.app.get_webview_window("main").is_some_and(|w| {
             apply::in_front(
                 w.is_visible().unwrap_or(true),
                 w.is_minimized().unwrap_or(false),
                 crate::front::focused(&w).unwrap_or(true),
             )
-        });
-        let c = crate::capture::usage(&self.app);
-        let busy = self.app.try_state::<crate::drafts::Drafts>().is_some_and(|d| d.busy());
-        main || busy || apply::capture_in_front(c.visible, c.focused, c.typing, c.unsaved)
+        })
     }
 
-    /// After [`apply::AWAY_GRACE`] of uninterrupted absence (no return to the front, no later
-    /// departure: [`apply::Away`]), installs the waiting update if the user is not in front then
-    /// (and `settings.autoUpdate` is still on). The departure is recorded now, not when the task
-    /// first runs.
+    /// What a restart now would cut off or lose, as the log names it.
+    #[cfg(desktop)]
+    fn in_use(&self) -> Option<&'static str> {
+        use tauri::Manager;
+        let c = crate::capture::usage(&self.app);
+        if apply::capture_in_use(c.visible, c.focused, c.typing, c.unsaved) {
+            return Some("Quick capture");
+        }
+        if self.app.try_state::<crate::drafts::Drafts>().is_some_and(|d| d.busy()) {
+            return Some("an upload, a launch, a move or a message on its way");
+        }
+        self.core.engine.in_use()
+    }
+
+    /// Looks at the waiting update every [`apply::LOOK_EVERY`]: that the computer has been idle for
+    /// long enough, or that an agent is done with the browser, comes without any event.
+    #[cfg(desktop)]
+    async fn watch(self: Arc<Self>) {
+        loop {
+            self.look_in(apply::LOOK_EVERY).await;
+        }
+    }
+
+    /// Looks at the waiting update once the app's windows can have been left alone for
+    /// [`apply::AWAY_GRACE`].
     #[cfg(desktop)]
     fn settle(self: &Arc<Self>) {
         let me = Arc::clone(self);
-        let departure = self.away.left();
-        tauri::async_runtime::spawn(async move {
-            if !me.away.stayed_away(departure, apply::AWAY_GRACE).await {
-                return;
-            }
-            let Some(target) = me.target else { return };
-            if me.lock().status.phase != UpdatePhase::Ready
-                || apply::decide(Origin::Automatic, target, me.in_front()) != Apply::Now
-                || !auto_update_enabled(&me.core.engine).await
-            {
-                return;
-            }
-            // The settings read yielded: the user may have come back meanwhile.
-            if !me.away.unchanged(departure) {
-                return;
-            }
-            log::info!("update: the user is out of the way, installing");
-            me.apply_pending();
-        });
+        tauri::async_runtime::spawn(async move { me.look_in(apply::AWAY_GRACE).await });
+    }
+
+    /// Looks at the waiting update after `wait`, unless the computer slept meanwhile.
+    #[cfg(desktop)]
+    async fn look_in(self: &Arc<Self>, wait: std::time::Duration) {
+        let from = now_ms();
+        tokio::time::sleep(wait).await;
+        if !apply::slept(from, now_ms(), wait) {
+            self.look().await;
+        }
+    }
+
+    /// Installs the waiting update, and restarts into it, unless something holds it up
+    /// (`apply::held_up_by`) or `settings.autoUpdate` was turned off meanwhile.
+    #[cfg(desktop)]
+    async fn look(self: &Arc<Self>) {
+        let Some(target) = self.target else { return };
+        if self.lock().status.phase != UpdatePhase::Ready || !auto_update_enabled(&self.core.engine).await {
+            return;
+        }
+        let system = self.core.engine.system_presence().await;
+        let (tells_idle, refused) = {
+            let mut s = self.lock();
+            s.tells_idle |= system.idle.is_some();
+            (s.tells_idle, s.refused.is_some() && s.refused == s.status.latest)
+        };
+        // From here to the install nothing waits, so nobody comes back in between.
+        let scene = apply::Scene {
+            system,
+            tells_idle,
+            in_front: self.in_front(),
+            away: self.away.lasts(std::time::Instant::now()),
+            in_use: self.in_use(),
+            intrudes: crate::comeback::intrudes(&self.app),
+            refused,
+        };
+        let Some(why) = apply::held_up_by(target, &scene) else {
+            log::info!("update: nobody is at the computer, installing");
+            self.apply_pending(Origin::Automatic);
+            return;
+        };
+        if self.lock().held_up_by.replace(why) != Some(why) {
+            log::info!("update: held up by {why}");
+        }
     }
 
     /// `RunEvent::Exit`: installs a waiting update that doesn't restart anything (the AppImage,

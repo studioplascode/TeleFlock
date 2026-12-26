@@ -430,7 +430,7 @@ async fn controls_take_the_path_that_serves_the_session() {
     // A pending dialog (either path delivers one the same way).
     let ask = json!({ "t": "ui-request", "request": { "kind": "select", "title": "Pick a color", "options": ["Red", "Blue"], "reqId": 7 } });
     s.lock().replica.apply(&GuestEvent::Frame(HostFrame::from_value(ask)), now_ms());
-    let blue = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+    let blue = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
 
     // Nothing serves it: every control fails, retryably, with the link's own reason.
     let why = "TeleFlock's bridge in omp disconnected; waiting for it to reconnect";
@@ -550,7 +550,7 @@ async fn a_decline_carries_why_to_a_bridge_that_takes_it() {
         st.transport = Transport::Bridge { token: next_token(), caps: serde_json::from_value(caps).unwrap() };
         st.set_link(LinkStatus::live(LinkVia::Bridge));
     };
-    let cancel = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false, skip: false, finish: false, decline: false };
+    let cancel = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
 
     let mut with = caps();
     with["unreachable"] = json!(true);
@@ -573,6 +573,82 @@ async fn a_decline_carries_why_to_a_bridge_that_takes_it() {
     .await;
     assert!(!told.unwrap(), "an older bridge cannot say why: the caller does");
     assert_eq!(req["params"], json!({ "reqId": 8, "value": null }));
+}
+
+/// The scripted extension's omp, in the middle of a turn, is at `leaf` now.
+async fn omp_at(lab: &Lab, ext: &mut FakeExt, session_id: &str, leaf: &str) {
+    ext.send(json!({ "t": "event", "event": "state", "sessionId": session_id, "data": {
+        "fast": false, "mode": "normal", "idle": false, "leafId": leaf, "queue": { "steering": [], "followUp": [] }, "attached": false } }))
+        .await;
+    until("the state", || lab.bridge.by_session(session_id).is_some_and(|b| b.state.leaf_id.as_deref() == Some(leaf))).await;
+}
+
+/// The extension's next `getTree`, answered with a tree at `leaf`; `None` when none comes for `wait`.
+async fn tree_asked(ext: &mut FakeExt, leaf: &str, wait: Duration) -> Option<()> {
+    let req = tokio::time::timeout(wait, ext.recv_req()).await.ok()?;
+    assert_eq!(req["op"], "getTree");
+    let node = json!({ "id": leaf, "kind": "user", "label": "hi", "at": 1, "children": 0, "onPath": true });
+    ext.ok(&req, json!({ "nodes": [node], "leafId": leaf })).await;
+    Some(())
+}
+
+fn tree_leaf(s: &OmpSession) -> Option<String> {
+    s.lock().tree.as_ref().and_then(|t| t.leaf_id.clone())
+}
+
+/// omp goes through the whole session for its tree, so it is asked to only while somebody looks at
+/// it, during a turn once every [`TREE_EVERY`] at the most, and at last for where the turn ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_session_tree_is_fetched_for_whoever_looks_at_it() {
+    let lab = Lab::start().await;
+    let sid = "01a2b3c4-0000-7000-8000-00000000ab01";
+    let file = session_file(lab.dir.path(), sid, "hi");
+    let mut ext = bridge_serves(&lab, sid, &file, 1).await;
+    until("the feed", || lab.session(sid).is_some_and(|s| s.link().0 == LinkState::Live)).await;
+    let s = lab.session(sid).unwrap();
+    ext.send(json!({ "t": "live", "seq": 2, "f": { "t": "event", "event": { "type": "agent_start" } } })).await;
+    until("the turn", || s.is_streaming()).await;
+    let quiet = TREE_EVERY + Duration::from_millis(200);
+
+    // An app that says what it shows has the session open: its turns cost no tree.
+    let info = client("new").info().clone();
+    let new = ClientHandle::with_features("new".into(), info, crate::clients::Features { tree_watch: true, ..Default::default() });
+    s.subscribe(&new, "a", 10, None);
+    for leaf in ["e2", "e3"] {
+        omp_at(&lab, &mut ext, sid, leaf).await;
+        s.refresh_tree();
+    }
+    assert_eq!(tree_asked(&mut ext, "e3", quiet).await, None);
+
+    // It shows the tree: answered once there is one.
+    let look = tokio::spawn({
+        let s = s.clone();
+        async move { s.watch_tree().await }
+    });
+    tree_asked(&mut ext, "e3", quiet).await.expect("asked for the app that looks");
+    look.await.unwrap().unwrap();
+    assert_eq!(tree_leaf(&s).as_deref(), Some("e3"));
+
+    // Three steps in a row while the turn runs: one more fetch, for the last of them.
+    let last = s.lock().tree_fetched.unwrap();
+    for leaf in ["e4", "e5", "e6"] {
+        omp_at(&lab, &mut ext, sid, leaf).await;
+        s.refresh_tree();
+    }
+    tree_asked(&mut ext, "e6", quiet).await.expect("asked for the steps");
+    assert!(last.elapsed() >= TREE_EVERY, "{:?} after the fetch before", last.elapsed());
+    until("the tree", || tree_leaf(&s).as_deref() == Some("e6")).await;
+    assert_eq!(tree_asked(&mut ext, "e6", quiet).await, None, "the tree is current");
+
+    // Nobody looks any more, until an app opens the session that never says when it does.
+    s.lock().tree_watched = Some(Instant::now());
+    omp_at(&lab, &mut ext, sid, "e7").await;
+    s.refresh_tree();
+    assert_eq!(tree_asked(&mut ext, "e7", quiet).await, None);
+    s.subscribe(&client("old"), "a", 10, None);
+    s.refresh_tree();
+    tree_asked(&mut ext, "e7", quiet).await.expect("asked for the older app");
+    lab.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1162,6 +1238,68 @@ async fn a_session_opened_while_it_is_first_loaded_answers_with_its_rows() {
 }
 
 #[tokio::test] // current-thread: its clock can be paused
+async fn a_session_that_loads_for_too_long_is_asked_for_again_never_shown_empty() {
+    let lab = Lab::start().await;
+    let file = session_file(lab.dir.path(), "slow-load", "still here");
+    let held = crate::lab::hold_load("slow-load");
+    let _ext = bridge_serves(&lab, "slow-load", &file, 1).await;
+    until("the session is being loaded", || held.reached()).await;
+    let (state, panes) = board(&lab, &[("term_a", "slow-load")]);
+    state.rebuild_with(Some(panes));
+    let ctx = crate::ops::Ctx::for_test("lab", lab.dir.path(), state, lab.omp.clone(), lab.bridge.clone()).await;
+    let app = client("app");
+    let open = || tf_proto::HostMethod::parse("session.open", json!({ "agentId": "term_a" })).unwrap();
+    let mut answer = std::pin::pin!(crate::ops::agent::handle(&ctx, open(), &app));
+    assert!(futures::poll!(&mut answer).is_pending());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(21)).await;
+    let e = answer.await.unwrap_err();
+    assert_eq!((e.code.as_str(), e.retryable), ("timeout", true), "{e}");
+    tokio::time::resume();
+    drop(held);
+    let snapshot = crate::ops::agent::handle(&ctx, open(), &app).await.unwrap();
+    assert_eq!(snapshot["items"][0]["text"], "still here", "{snapshot}");
+    lab.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_load_one_at_a_time_and_an_opened_one_goes_next() {
+    // tf-hostd started again: every omp's bridge is back at once.
+    let lab = Lab::start().await;
+    let ids = ["turn-first", "turn-big", "turn-middle", "turn-small"];
+    let mut held = HashMap::new();
+    let mut bridges = Vec::new();
+    for (id, words) in ids.iter().zip([1, 9_000, 600, 1]) {
+        let file = session_file(lab.dir.path(), id, &"a word ".repeat(words));
+        held.insert(*id, crate::lab::hold_load(id));
+        bridges.push(bridge_serves(&lab, id, &file, 1).await);
+        // The first one is being loaded; the others wait behind it.
+        until("it is its turn, or it waits for it", || held["turn-first"].reached() && lab.omp.inner.turns.waiting() == bridges.len() - 1).await;
+    }
+    let (state, panes) = board(&lab, &ids.map(|id| (id, id)));
+    state.rebuild_with(Some(panes));
+    let ctx = crate::ops::Ctx::for_test("lab", lab.dir.path(), state, lab.omp.clone(), lab.bridge.clone()).await;
+    let app = client("app");
+    let open = tf_proto::HostMethod::parse("session.open", json!({ "agentId": "turn-big" })).unwrap();
+    let mut answer = std::pin::pin!(crate::ops::agent::handle(&ctx, open, &app));
+    assert!(futures::poll!(&mut answer).is_pending());
+
+    let mut left = vec!["turn-big", "turn-small", "turn-middle"];
+    held.remove("turn-first");
+    while !left.is_empty() {
+        let next = left.remove(0);
+        until(next, || held[next].reached()).await;
+        assert!(left.iter().all(|id| !held[id].reached()), "{next} alone, before {left:?}");
+        held.remove(next);
+        if next == "turn-big" {
+            assert!(answer.as_mut().await.is_ok(), "it waits for nobody else's load");
+        }
+    }
+    until("all are there", || ids.iter().all(|id| lab.session(id).is_some_and(|s| link_of(&s) == LIVE))).await;
+    lab.stop().await;
+}
+
+#[tokio::test] // current-thread: its clock can be paused
 async fn a_moved_session_file_is_waited_for_and_the_session_kept_meanwhile() {
     // omp's `/move` renames the session file, moves the artifacts, and only then points the
     // session at the new path. hostd's tail finds the file gone and subscribes again; resyncs taken
@@ -1333,7 +1471,7 @@ fn select(req_id: u64, title: &str, options: [&str; 2], nav: Option<Value>) -> V
 }
 
 fn back() -> Answer {
-    Answer { choices: vec![], text: None, cancel: false, chat: false, back: true, skip: false, finish: false, decline: false }
+    Answer { choices: vec![], text: None, cancel: false, chat: false, back: true, skip: false, finish: false, decline: false, note: None }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1352,7 +1490,7 @@ async fn an_asks_explanation_and_back_through_the_bridge() {
     let ui = s.ui().unwrap();
     assert_eq!(ui.call_id.as_deref(), Some("call_ask1"));
     assert_eq!(ui.context.as_deref(), Some(EXPLANATION));
-    assert_eq!(ui.step, Some(AskStep { index: 1, total: 2, can_back: true, choices: vec!["Drizzle".into()], text: None, can_skip: false, can_finish: false, answered: None, can_decline: false, card: None }));
+    assert_eq!(ui.step, Some(AskStep { index: 1, total: 2, can_back: true, choices: vec!["Drizzle".into()], text: None, can_skip: false, can_finish: false, answered: None, can_decline: false, card: None, can_note: false, note: None, input: None }));
     let needs = s.lock().replica.needs().unwrap();
     assert_eq!((needs.context.as_deref(), needs.step.as_ref()), (Some(EXPLANATION), ui.step.as_ref()), "the board has them too");
 

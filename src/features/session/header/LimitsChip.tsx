@@ -1,7 +1,6 @@
 import { Gauge } from "lucide-react";
-import { formatPct } from "@/core";
 import { Chip, Tooltip } from "@/design";
-import { paceStatus } from "@/features/usage/limitsUi";
+import { limitsOwner, limitsProvider, paceStatus, windowLeft } from "@/features/usage/limitsUi";
 import { timeLeftText, useSessionLimits } from "../inspector/LimitsTile";
 
 /** Shown only while the session account's tightest window is below this much left. */
@@ -12,10 +11,11 @@ export function LimitsChip({ agentKey }: { agentKey: string }) {
   const { limits, tight } = useSessionLimits(agentKey);
   if (!limits || !tight || tight.pace.remaining == null || tight.pace.remaining >= LOW) return null;
   const { window, pace } = tight;
+  const { account } = limits;
   return (
-    <Tooltip content={`${window.label} on ${limits.account.label}: ${formatPct(pace.remaining ?? 0)} left, ${timeLeftText(pace)}. Details on the Usage page.`}>
+    <Tooltip content={`${window.label} on ${limitsOwner(account) ?? limitsProvider(account.provider)}: ${windowLeft(pace)}, ${timeLeftText(pace)}. Details on the Usage page.`}>
       <Chip tone={paceStatus(window, pace)} icon={<Gauge />} className="tabular" data-limits-chip>
-        {formatPct(pace.remaining ?? 0)} left
+        {windowLeft(pace)}
       </Chip>
     </Tooltip>
   );

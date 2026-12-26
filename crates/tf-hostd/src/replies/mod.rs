@@ -50,6 +50,8 @@ const CAP: Duration = Duration::from_secs(300);
 const IDLE: Duration = Duration::from_secs(30);
 /// Changes are written at most this often.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// After a save that failed (a full disk), the next try.
+const SAVE_AGAIN: Duration = Duration::from_secs(30);
 /// omp sessions untouched this long are forgotten, and at most [`SESSIONS_MAX`] are kept, unless
 /// an agent in herdr's panes holds one ([`Replies::sweep`]).
 const FORGET_AFTER_MS: Millis = 30 * 24 * 3_600_000;
@@ -372,18 +374,35 @@ impl Replies {
         done
     }
 
-    /// `host.repliesSet`. Off drops everything kept: no message is sorted, no follow-up shows.
-    fn set_enabled(&self, enabled: bool) {
-        let mut d = self.lock();
-        if d.file.enabled == enabled {
-            return;
+    /// `host.repliesSet`, once it is saved. Off drops everything kept: no message is sorted, no
+    /// follow-up shows.
+    async fn set_enabled(&self, enabled: bool) -> Result<(), ApiError> {
+        let mut next = self.lock().file.clone();
+        if next.enabled == enabled {
+            return Ok(());
         }
+        next.enabled = enabled;
+        if !enabled {
+            next.sessions.clear();
+        }
+        self.write(next).await?;
+        let mut d = self.lock();
         d.file.enabled = enabled;
+        // The worker writes what came meanwhile.
         d.dirty = true;
         if !enabled {
             d.file.sessions.clear();
             d.queue.clear();
         }
+        Ok(())
+    }
+
+    async fn write(&self, data: SessionFile) -> Result<(), ApiError> {
+        let (file, session) = (self.inner.file.clone(), self.inner.session.clone());
+        let res = tokio::task::spawn_blocking(move || store::save(&file, &session, &data)).await;
+        res.map_err(std::io::Error::other)
+            .flatten()
+            .map_err(|e| ApiError::new("io_error", format!("write {}: {e}", self.inner.file.display())))
     }
 
     /// Forgets omp sessions untouched for [`FORGET_AFTER_MS`], and the oldest beyond [`SESSIONS_MAX`],
@@ -564,7 +583,7 @@ pub fn follow_ups_done(ctx: &Ctx, p: FollowUpsDoneParams) -> Result<(), ApiError
 }
 
 /// `host.repliesSet`.
-pub fn set_enabled(ctx: &Ctx, p: RepliesSetParams) -> Result<RepliesInfo, ApiError> {
+pub async fn set_enabled(ctx: &Ctx, p: RepliesSetParams) -> Result<RepliesInfo, ApiError> {
     let r = ctx.state.replies().ok_or_else(|| {
         ApiError::new(
             "unsupported",
@@ -572,7 +591,7 @@ pub fn set_enabled(ctx: &Ctx, p: RepliesSetParams) -> Result<RepliesInfo, ApiErr
         )
         .retryable()
     })?;
-    r.set_enabled(p.enabled);
+    r.set_enabled(p.enabled).await?;
     info!(session = %r.inner.session, enabled = p.enabled, "suggested replies set");
     r.wake();
     ctx.state.mark_dirty();
@@ -589,7 +608,7 @@ pub fn start_session(ctx: &Arc<Ctx>) {
 }
 
 async fn run(ctx: Arc<Ctx>, r: Replies) {
-    let mut last_save: Option<Instant> = None;
+    let mut save_from = Instant::now();
     let mut last_sweep = Instant::now();
     loop {
         if let Some(job) = r.next_job() {
@@ -607,12 +626,9 @@ async fn run(ctx: Arc<Ctx>, r: Replies) {
         }
         let mut sleep = IDLE;
         if r.lock().dirty {
-            match last_save.map(|t| t.elapsed()) {
-                Some(since) if since < SAVE_EVERY => sleep = sleep.min(SAVE_EVERY - since),
-                _ => {
-                    save(&r).await;
-                    last_save = Some(Instant::now());
-                }
+            match save_from.saturating_duration_since(Instant::now()) {
+                Duration::ZERO => save_from = save(&r).await,
+                left => sleep = sleep.min(left),
             }
         }
         tokio::select! {
@@ -657,14 +673,17 @@ async fn classify(ctx: Arc<Ctx>, r: Replies, job: Job) {
     r.wake();
 }
 
-async fn save(r: &Replies) {
-    let Some(data) = r.take_dirty() else { return };
-    let (file, session) = (r.inner.file.clone(), r.inner.session.clone());
-    match tokio::task::spawn_blocking(move || store::save(&file, &session, &data)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => warn!(session = %r.inner.session, "suggested replies: could not save: {e}"),
-        Err(e) => warn!(session = %r.inner.session, "suggested replies: save task failed: {e}"),
+/// Saves what changed; when the worker may save again.
+async fn save(r: &Replies) -> Instant {
+    let mut pause = SAVE_EVERY;
+    if let Some(data) = r.take_dirty()
+        && let Err(e) = r.write(data).await
+    {
+        warn!(session = %r.inner.session, "suggested replies: {}; trying again", e.message);
+        r.lock().dirty = true;
+        pause = SAVE_AGAIN;
     }
+    Instant::now() + pause
 }
 
 #[cfg(test)]
@@ -717,6 +736,7 @@ mod tests {
                 tps: None,
                 tps_split: None,
                 line: None,
+                last_row: None,
             },
             needs: None,
             diff: None,
@@ -925,14 +945,24 @@ mod tests {
         );
     }
 
-    #[test]
-    fn turning_it_off_drops_what_was_kept() {
-        let r = replies();
+    /// Not saved (here: its folder is missing), it would be on again after a restart: it stays on,
+    /// with everything kept.
+    #[tokio::test]
+    async fn turning_it_off_drops_what_was_kept_once_that_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("home").join("replies.json");
+        let r = Replies::with(file.clone(), "default", SessionFile::default());
         sorted_turn(&r, "s1");
-        r.set_enabled(false);
+        assert_eq!(r.set_enabled(false).await.unwrap_err().code, "io_error");
         let mut a = resting("s1");
         r.attach(&mut a, "s1", Some(50));
-        assert!(a.replies.is_none() && a.follow_ups.is_none());
-        assert!(!r.info().enabled);
+        assert!(a.replies.is_some() && r.info().enabled);
+
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        r.set_enabled(false).await.unwrap();
+        let mut a = resting("s1");
+        r.attach(&mut a, "s1", Some(50));
+        assert!(a.replies.is_none() && a.follow_ups.is_none() && !r.info().enabled);
+        assert!(!store::load(&file, "default").enabled);
     }
 }

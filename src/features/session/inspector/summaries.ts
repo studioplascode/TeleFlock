@@ -6,8 +6,16 @@ import { todoCounts } from "../tools/TodoList";
 
 const plural = (n: number, one: string, many = `${one}s`): string => `${n} ${n === 1 ? one : many}`;
 
+export interface OverviewFacts {
+  ctx?: ContextUsage;
+  /** Share of the subscription left (0 to 1). */
+  limitLeft?: number;
+  usd?: number;
+  tps?: number;
+}
+
 /** Session card: context, subscription left, spend and live output, whichever are known. */
-export function overviewSummary(v: { ctx?: ContextUsage; limitLeft?: number; usd?: number; tps?: number }): string {
+export function overviewSummary(v: OverviewFacts): string {
   const parts: string[] = [];
   if (v.ctx) parts.push(`ctx ${contextLabel(v.ctx)}`);
   if (v.limitLeft != null) parts.push(`limit ${Math.round(v.limitLeft * 100)}% left`);

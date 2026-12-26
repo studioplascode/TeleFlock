@@ -76,6 +76,21 @@ pub fn angle_lookalike(c: char) -> bool {
     matches!(c, '\u{FF1C}' | '\u{FF1E}' | '\u{FE64}' | '\u{FE65}')
 }
 
+/// `12.3 MB`.
+pub fn bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v >= 100.0 { format!("{v:.0} {}", UNITS[u]) } else { format!("{v:.1} {}", UNITS[u]) }
+}
+
 /// Short random-ish id (time + counter), unique within the process.
 pub fn new_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -128,6 +143,11 @@ mod tests {
             assert!(!invisible(c), "U+{:04X}", c as u32);
         }
         assert!(['＜', '＞', '﹤', '﹥'].into_iter().all(angle_lookalike) && !angle_lookalike('<') && !angle_lookalike('‹'));
+    }
+
+    #[test]
+    fn sizes_in_words() {
+        assert_eq!([bytes(100), bytes(1536), bytes(300 << 20)], ["100 B", "1.5 KB", "300 MB"]);
     }
 
     #[test]

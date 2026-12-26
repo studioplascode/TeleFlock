@@ -38,6 +38,8 @@ use crate::util::now_ms;
 
 const DEFAULT_LIMIT: usize = 200;
 
+/// The largest futures go on the heap: a debug build gives every arm's a few places on the stack, all
+/// at once, and together they took more than a worker thread has.
 pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result<Value, ApiError> {
     use HostMethod as M;
     match req {
@@ -79,16 +81,18 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
                 to_value(crate::agent_chat::fetch(ctx, &agent_id, &sid, p).await?)
             }
         },
+        M::SessionWatchTree(p) => unit(guest(ctx, &p.agent_id)?.watch_tree().await.map_err(bridge_err)),
         M::SessionDigestGet(p) => to_value(super::digest::get(ctx, &p.agent_id).await?),
         M::SubagentDigestGet(p) => to_value(super::subagent_digest::get(ctx, p).await?),
         M::SessionVocabulary(p) => to_value(super::vocabulary::get(ctx, p).await?),
+        M::SessionDictationContext(p) => to_value(Box::pin(super::dictation_context::get(ctx, p)).await?),
 
-        M::AgentPrompt(p) => unit(crate::sends::prompt(ctx, p, client).await),
+        M::AgentPrompt(p) => unit(Box::pin(crate::sends::prompt(ctx, p, client)).await),
         M::AgentAbort(p) => unit(abort(ctx, &p.agent_id).await),
         M::AgentUndoMessage(p) => to_value(super::undo::undo(ctx, p, client).await?),
-        M::AgentAnswer(p) if tf_proto::is_reply_request(&p.request_id) => unit(crate::replies::answer(ctx, p, client).await),
+        M::AgentAnswer(p) if tf_proto::is_reply_request(&p.request_id) => unit(Box::pin(crate::replies::answer(ctx, p, client)).await),
         // What PR feedback's notifications offer (`prfb:…`).
-        M::AgentAnswer(p) if crate::prfeedback::owns(&p.request_id) => unit(crate::prfeedback::answer(ctx, p, client).await),
+        M::AgentAnswer(p) if crate::prfeedback::owns(&p.request_id) => unit(Box::pin(crate::prfeedback::answer(ctx, p, client)).await),
         M::AgentAnswer(p) => unit(answer(ctx, p).await),
         M::AgentSetModel(p) => unit(set_model(ctx, p).await),
         M::AgentSetThinking(p) => unit(set_thinking(ctx, p).await),
@@ -106,33 +110,34 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::AgentNewSession(p) => unit(new_session(ctx, &p.agent_id).await),
         M::AgentHandoff(p) => to_value(handoff(ctx, p).await?),
         M::AgentExport(p) => to_value(export(ctx, &p.agent_id).await?),
-        M::AgentBtw(p) => to_value(btw(ctx, p).await?),
-        M::AgentBtwCancel(p) => unit(btw_cancel(ctx, p).await),
-        M::AgentBtwHistory(p) => to_value(btw_history(ctx, &p.agent_id).await?),
+        M::AgentBtw(p) => to_value(super::btw::ask(ctx, p).await?),
+        M::AgentBtwCancel(p) => unit(super::btw::cancel(ctx, p).await),
+        M::AgentBtwHistory(p) => to_value(super::btw::history(ctx, &p.agent_id).await?),
+        M::AgentBtwInject(p) => unit(super::btw::inject(ctx, p, client).await),
         M::AgentSlash(p) => unit(slash(ctx, p).await),
         M::AgentShell(p) => to_value(shell(ctx, p).await?),
         M::AgentCommands(p) => to_value(commands(ctx, &p.agent_id).await?),
         M::AgentDequeue(p) => to_value(dequeue(ctx, &p.agent_id, p.after_reload == Some(true)).await?),
         M::AgentKeys(p) => unit(keys(ctx, p).await),
         M::AgentSubagent(p) => unit(subagent(ctx, p).await),
-        M::AgentArchive(p) => unit(archive(ctx, p).await),
+        M::AgentArchive(p) => unit(Box::pin(archive(ctx, p)).await),
         M::AgentConnect(p) => unit(connect(ctx, &p.agent_id).await),
         M::AgentStart(p) => to_value(start_agent(ctx, p.target, &p.spec, None).await?),
         M::AgentStop(p) => unit(stop(ctx, p).await),
         M::AgentRenameHandle(p) => unit(rename_handle(ctx, p).await),
-        M::AgentResume(p) => to_value(resume_parked(ctx, &p.agent_id, None, None, Vec::new()).await?),
-        M::AgentSetAutoAnswer(p) => unit(crate::autoanswer::set_agent(ctx, p)),
+        M::AgentResume(p) => to_value(Box::pin(resume_parked(ctx, &p.agent_id, None, None, Vec::new())).await?),
+        M::AgentSetAutoAnswer(p) => unit(crate::autoanswer::set_agent(ctx, p).await),
         M::AgentAutoAnswerCancel(p) => unit(crate::autoanswer::cancel(ctx, p)),
         M::AgentAutoAnswerPostpone(p) => unit(crate::autoanswer::postpone(ctx, p)),
-        M::AgentAutoResumeNow(p) => to_value(crate::recovery::resume_now(ctx, &p.agent_id).await?),
+        M::AgentAutoResumeNow(p) => to_value(Box::pin(crate::recovery::resume_now(ctx, &p.agent_id)).await?),
         M::AgentAutoResumeCancel(p) => unit(crate::recovery::cancel(ctx, &p.agent_id)),
-        M::AgentUseAccount(p) => to_value(crate::limit_resume::use_account(ctx, &p.agent_id, &p.key).await?),
-        M::AgentRetry(p) => to_value(crate::limit_resume::retry(ctx, &p.agent_id, p.subagent_id.as_deref()).await?),
-        M::AgentRefusalRetry(p) => to_value(crate::refusal::retry(ctx, p).await?),
+        M::AgentUseAccount(p) => to_value(Box::pin(crate::limit_resume::use_account(ctx, &p.agent_id, &p.key)).await?),
+        M::AgentRetry(p) => to_value(Box::pin(crate::limit_resume::retry(ctx, &p.agent_id, p.subagent_id.as_deref())).await?),
+        M::AgentRefusalRetry(p) => to_value(Box::pin(crate::refusal::retry(ctx, p)).await?),
         M::AgentBrowserAttach(p) => to_value(ctx.browser.attach(client, p).await?),
         M::AgentBrowserDetach(p) => unit(ctx.browser.detach(client, &p.agent_id).await),
         M::AgentBrowserAnswer(p) => unit(ctx.browser.answer(client, p).await),
-        M::AgentSecretSend(p) => to_value(super::secrets::send(ctx, p, client).await?),
+        M::AgentSecretSend(p) => to_value(Box::pin(super::secrets::send(ctx, p, client)).await?),
         M::AgentSecrets(p) => to_value(super::secrets::list(ctx, &p.agent_id).await?),
         M::AgentSecretDelete(p) => to_value(super::secrets::delete(ctx, p).await?),
         M::AgentFollowUpsDone(p) => unit(crate::replies::follow_ups_done(ctx, p)),
@@ -229,8 +234,8 @@ pub(super) fn bridge_err(e: BridgeError) -> ApiError {
     ApiError::from(e)
 }
 
-/// Refreshes the bridge overlay (meta fields + caps) of an omp session, and re-fetches the session
-/// tree when the omp leaf moved.
+/// Refreshes the bridge overlay (meta fields + caps) of an omp session, and its session tree for
+/// whoever looks at it.
 pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
     let Some(s) = ctx.omp.session(session_id) else { return };
     let bridge = ctx.bridge.by_session(session_id);
@@ -254,38 +259,29 @@ pub fn push_meta_overlay(ctx: &Ctx, session_id: &str) {
         None => MetaOverlay::default(),
     };
     s.set_overlay(overlay);
-    if let Some(b) = bridge
-        && s.claim_tree_refresh(&b.state.leaf_id, b.state.tree_rev)
-    {
-        let handle = ctx.bridge.clone();
-        let sid = session_id.to_owned();
-        let legacy_labels = crate::tree_labels::legacy_bridge(&b.bridge_version);
-        tokio::spawn(async move {
-            let tree = handle.get_tree(&sid).await;
-            if let Err(e) = &tree {
-                tracing::debug!(session_id = %sid, "session tree fetch failed: {e:?}");
-            }
-            s.set_tree(tree.ok(), legacy_labels);
-        });
-    }
+    s.refresh_tree();
 }
 
 // ───────────────────────────── session.* ─────────────────────────────
 
-/// A session that is being loaded for the first time (its bridge just connected, tf-hostd just
-/// started) is waited for: without a row in the answer the app would drop those it shows from before.
+/// A session nothing was loaded of so far (its bridge just connected, tf-hostd just started) is
+/// waited for, its load next in line. When that takes longer, the app is told to ask again: an answer
+/// without a row reads as an empty chat, and drops the rows the app shows from before.
 async fn session_open(ctx: &Ctx, p: SessionOpenParams, client: &ClientHandle) -> Result<SessionSnapshot, ApiError> {
     let sid = session_id(ctx, &p.agent_id)?;
     let s = ctx.omp.session(&sid).ok_or_else(not_shared)?;
-    if s.is_empty() {
-        s.loaded(LOAD_WAIT).await;
+    if !s.first_loaded(LOAD_WAIT).await {
+        // `timeout`: apps before 0.10.3 re-open after a reconnect only for that, or without a connection.
+        return Err(ApiError::new("timeout", "the host is still loading this session").with_hint("Open it again in a moment").retryable());
     }
+    s.looked_at();
     push_meta_overlay(ctx, &sid);
     crate::agent_chat::open(ctx, &p.agent_id, &sid);
     // How many secrets the session has (`SessionMeta::secrets`): its presence says this host keeps them.
     super::secrets::refresh_count(ctx, &sid);
     let limit = p.limit.map(|l| l.clamp(1, 2000) as usize).unwrap_or(DEFAULT_LIMIT);
     let mut snap = s.subscribe(client, &p.agent_id, limit, p.have.as_ref());
+    s.refresh_tree();
     if snap.ui.is_none() {
         if let Some(review) = ctx.bridge.by_session(&sid).and_then(|b| b.state.plan_review) {
             snap.ui = Some(build::plan_review_ui(&review));
@@ -404,22 +400,25 @@ pub(crate) async fn prompt_live(ctx: &Ctx, p: PromptParams, client: &ClientHandl
     if a.parked.is_some() || a.archived {
         return Err(ApiError::new("parked", format!("{} is done: nothing is sent to it by itself", a.name)));
     }
-    crate::limit_resume::intervened(ctx, &p.agent_id, "prompted");
-    crate::restart::intervened(ctx, &p.agent_id);
-    crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "prompted");
+    make_way(ctx, &p.agent_id);
     deliver(ctx, p, client).await
 }
 
-/// What every prompt does first: an empty one is refused, a pending auto-resume or restart plan
-/// makes way for the user, and so do the messages an MCP reload holds for the agent; a parked
-/// agent resumes with it (`None`: the resume took it).
+/// A pending auto-resume or restart plan makes way for a message of the user's, and so do the
+/// messages an MCP reload holds for the agent.
+pub(super) fn make_way(ctx: &Ctx, agent_id: &str) {
+    crate::limit_resume::intervened(ctx, agent_id, "prompted");
+    crate::restart::intervened(ctx, agent_id);
+    crate::ops::mcp::reload::drop_held(ctx, agent_id, "prompted");
+}
+
+/// What every prompt does first: an empty one is refused, what was planned for the agent makes way
+/// ([`make_way`]); a parked agent resumes with it (`None`: the resume took it).
 async fn before_prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<Option<PromptParams>, ApiError> {
     if p.text.trim().is_empty() && p.images.is_empty() {
         return Err(ApiError::new("invalid_params", "empty prompt"));
     }
-    crate::limit_resume::intervened(ctx, &p.agent_id, "prompted");
-    crate::restart::intervened(ctx, &p.agent_id);
-    crate::ops::mcp::reload::drop_held(ctx, &p.agent_id, "prompted");
+    make_way(ctx, &p.agent_id);
     if let Some(rec) = parked_record(ctx, &p.agent_id) {
         // Prompting a parked agent resumes it; the launch path submits the prompt once linked.
         info!(agent = %p.agent_id, device = %client.info().device, "prompt resumes a parked agent");
@@ -431,15 +430,21 @@ async fn before_prompt(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Res
     Ok(Some(p))
 }
 
+/// Refuses while the agent's omp is being replaced: nothing would take a message (§3.9,
+/// `crate::restart::fresh`).
+pub(super) fn not_restarting(ctx: &Ctx, a: &Agent) -> Result<(), ApiError> {
+    if ctx.state.restarting(&a.id) {
+        return Err(ApiError::new("busy", format!("{} is restarting onto a newer omp", a.name)).with_hint("Send it again once it is back").retryable());
+    }
+    Ok(())
+}
+
 /// Hands a prompt to a live omp agent ([`hand_over`]). `agent.prompt` once no resume or restart
 /// comes first.
 pub(crate) async fn deliver(ctx: &Ctx, p: PromptParams, client: &ClientHandle) -> Result<(), ApiError> {
     linked(ctx, &p.agent_id).await;
     let a = omp_agent(ctx, &p.agent_id)?;
-    // Its omp is being replaced: nothing would take the message (§3.9, `crate::restart::fresh`).
-    if ctx.state.restarting(&p.agent_id) {
-        return Err(ApiError::new("busy", format!("{} is restarting onto a newer omp", a.name)).with_hint("Send it again once it is back").retryable());
-    }
+    not_restarting(ctx, &a)?;
     if a.state == HerdrState::Blocked && a.needs.as_ref().is_some_and(|n| n.answerable) {
         return Err(ApiError::new("agent_blocked", "the agent is waiting for an answer").with_hint("Answer the pending question first"));
     }
@@ -617,6 +622,8 @@ async fn answer(ctx: &Ctx, p: AnswerParams) -> Result<(), ApiError> {
         "Declined the form".to_string()
     } else if p.answer.chat {
         "Chat about this".to_string()
+    } else if step.and_then(|s| s.input.as_ref()).is_some_and(|i| i.kind == "password") {
+        "Gave a password".to_string()
     } else if let Some(t) = &p.answer.text {
         t.clone()
     } else {
@@ -929,49 +936,6 @@ async fn export(ctx: &Ctx, agent_id: &str) -> Result<ExportResult, ApiError> {
         }
     }
     Err(ApiError::new("timeout", "omp did not report the export path").retryable())
-}
-
-/// First bridge whose `btw` is omp's own `/btw` and takes `btwId` follow-ups.
-const BTW_FOLLOWUP_BRIDGE: &str = "1.1.0";
-
-async fn btw(ctx: &Ctx, p: BtwParams) -> Result<BtwStarted, ApiError> {
-    if p.question.trim().is_empty() {
-        return Err(ApiError::new("invalid_params", "empty question"));
-    }
-    omp_agent(ctx, &p.agent_id)?;
-    let sid = bridge_sid(ctx, &p.agent_id).ok_or_else(|| needs_bridge("Side questions"))?;
-    // omp loads its bridge once per process: a session started before bridge 1.1.0 keeps the old
-    // `btw`, which ignores `btwId` and would open a new hidden side turn instead of following up.
-    let followups = |v: &str| tf_proto::version::cmp_semver(v, BTW_FOLLOWUP_BRIDGE).is_some_and(|o| o.is_ge());
-    if p.btw_id.is_some() && ctx.bridge.by_session(&sid).is_some_and(|s| !followups(&s.bridge_version)) {
-        return Err(ApiError::new("unsupported", "this session's TeleFlock bridge can't follow up on side questions")
-            .with_hint("Restart the agent (resume its session) to load the current bridge."));
-    }
-    let started = ctx.bridge.btw(&sid, &p.question, p.btw_id.as_deref()).await.map_err(bridge_err)?;
-    // Every client (other devices too) sees the question at once; bridges before 1.1.0 stream
-    // the answer without it.
-    if let Some(s) = ctx.omp.session(&sid) {
-        s.send_extra(tf_proto::session::SessionEvent::Btw {
-            btw_id: started.btw_id.clone(),
-            turn: started.turn,
-            question: Some(p.question.clone()),
-            text: String::new(),
-            done: false,
-        });
-    }
-    Ok(started)
-}
-
-async fn btw_cancel(ctx: &Ctx, p: BtwRef) -> Result<(), ApiError> {
-    omp_agent(ctx, &p.agent_id)?;
-    let sid = bridge_sid(ctx, &p.agent_id).ok_or_else(|| needs_bridge("Side questions"))?;
-    ctx.bridge.btw_cancel(&sid, &p.btw_id).await.map_err(bridge_err)
-}
-
-async fn btw_history(ctx: &Ctx, agent_id: &str) -> Result<BtwHistory, ApiError> {
-    omp_agent(ctx, agent_id)?;
-    let sid = bridge_sid(ctx, agent_id).ok_or_else(|| needs_bridge("Side questions"))?;
-    ctx.bridge.btw_history(&sid).await.map_err(bridge_err)
 }
 
 async fn slash(ctx: &Ctx, p: SlashParams) -> Result<(), ApiError> {
@@ -1393,7 +1357,7 @@ async fn parked_snapshot(ctx: &Ctx, rec: ParkedRecord, limit: Option<u32>) -> Re
                 // file: the prompts the ledger kept stand in for the transcript. The card stays
                 // (it holds those prompts for the relaunch); only a dismissal removes it.
                 let items = kept_prompt_rows(crate::restart::kept_prompts(ctx, &rec.agent_id), rec.parked_at);
-                return Ok(SessionSnapshot { agent_id: rec.agent_id.clone(), meta: parked::parked_meta(&rec), items, has_more: false, cursor: None, ui: None, sync: None });
+                return Ok(SessionSnapshot { agent_id: rec.agent_id.clone(), meta: parked::parked_meta(&rec), items, has_more: false, cursor: None, ui: None, sync: None, cached: None });
             }
             let file = rec.session_file.clone();
             let check = tokio::task::spawn_blocking(move || parked::check_file(Path::new(&file))).await.ok();
@@ -1409,7 +1373,7 @@ async fn parked_snapshot(ctx: &Ctx, rec: ParkedRecord, limit: Option<u32>) -> Re
     let mut meta = parked::parked_meta(&rec);
     // The message board reads a parked agent's chat from its files (`session.agentChat`).
     meta.agent_chat = Some(crate::agent_chat::parked_info(rec.session_id.as_deref(), &rec.session_file));
-    Ok(SessionSnapshot { agent_id: rec.agent_id.clone(), meta, items, has_more, cursor, ui: None, sync: None })
+    Ok(SessionSnapshot { agent_id: rec.agent_id.clone(), meta, items, has_more, cursor, ui: None, sync: None, cached: None })
 }
 
 /// The user rows of the prompts an ended card's agent was given before omp saved its session.
@@ -1417,7 +1381,7 @@ fn kept_prompt_rows(prompts: Vec<String>, at: tf_proto::Millis) -> Vec<Transcrip
     prompts
         .into_iter()
         .enumerate()
-        .map(|(i, text)| TranscriptItem::User(UserItem { id: format!("kept-{i}"), at, text, images: Vec::new(), author: None, steering: false, synthetic: false }))
+        .map(|(i, text)| TranscriptItem::User(UserItem { id: format!("kept-{i}"), at, text, images: Vec::new(), author: None, steering: false, synthetic: false, from_btw: false }))
         .collect()
 }
 
@@ -1544,11 +1508,12 @@ pub fn derive_handle(seed: &str, taken: &[String]) -> String {
 
 /// How long the shell of a pane hostd made (new workspace, worktree, tab or split) may take to
 /// reach its prompt: heavy startup files on slow machines (WSL laptops) need far more than 2 s.
-const NEW_PANE_SHELL_WAIT: Duration = Duration::from_secs(45);
+/// Public, like [`INTERACTIVE_TIMEOUT`], for the app's request timeouts (tf-client `timeout_for`).
+pub const NEW_PANE_SHELL_WAIT: Duration = Duration::from_secs(45);
 /// How long the shell of an existing pane the client picked may stay busy: it should be idle already.
 const PICKED_PANE_SHELL_WAIT: Duration = Duration::from_secs(2);
 /// herdr's wait for the launched agent to become interactive (`agent.start` `timeout_ms`, ≤ 300 s).
-const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(90);
+pub const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long [`after_launch`] waits for the new agent to be idle with a live collab link.
 const LINK_WAIT: Duration = Duration::from_secs(90);
 
@@ -1894,6 +1859,9 @@ async fn after_launch(ctx: &Arc<Ctx>, agent_id: &str, plan: bool, command: Optio
                     live = true;
                     break;
                 }
+            }
+            if let Some(sid) = a.omp.and_then(|o| o.session_id) {
+                ctx.omp.awaited(&sid);
             }
         }
         // The state is checked every 250 ms; a registry poll queries every omp process over IPC,

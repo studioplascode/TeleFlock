@@ -18,8 +18,9 @@ use std::time::Duration;
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, params};
 
-/// `PRAGMA user_version` of this schema.
-pub const SCHEMA: i64 = 1;
+/// `PRAGMA user_version` of this schema, raised too when a line's docs change, so that every file is
+/// read again (2: Claude's narration is part of the reply; summaries nobody can read are none).
+pub const SCHEMA: i64 = 2;
 /// `PRAGMA application_id`: "TFSI".
 const APP_ID: i64 = 0x5446_5349;
 /// Bytes before a file's read offset kept to tell a grown file from a rewritten one.
@@ -116,19 +117,27 @@ pub fn wal_bytes(db: &Path) -> u64 {
     std::fs::metadata(companion(db, "-wal")).map_or(0, |m| m.len())
 }
 
-fn check_schema(conn: &Connection) -> Result<bool, Fault> {
+/// What an open file is.
+enum Schema {
+    /// A session index of this version.
+    Ours,
+    /// A session index an older (or newer) tf-hostd built.
+    OtherVersion(i64),
+    /// Nothing in it yet.
+    Empty,
+}
+
+fn check_schema(conn: &Connection) -> Result<Schema, Fault> {
     let app: i64 = conn.query_row("PRAGMA application_id", [], |r| r.get(0))?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if app == APP_ID && version == SCHEMA {
-        return Ok(true);
+    if app == APP_ID {
+        return Ok(if version == SCHEMA { Schema::Ours } else { Schema::OtherVersion(version) });
     }
     let tables: i64 = conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))?;
     if app == 0 && version == 0 && tables == 0 {
-        return Ok(false);
+        return Ok(Schema::Empty);
     }
-    Err(Fault::Damaged(format!(
-        "not a session index of version {SCHEMA} (application {app:#x}, version {version})"
-    )))
+    Err(Fault::Damaged(format!("not a session index (application {app:#x}, version {version})")))
 }
 
 /// Opens the index for writing, creating it (owner-only) when absent. `Damaged` when the file is
@@ -148,10 +157,14 @@ pub fn open(db: &Path) -> Result<Connection, Fault> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(5))?;
-    if !check_schema(&conn)? {
-        // auto_vacuum only takes before the first table: deletions give their pages back.
-        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")?;
-        conn.execute_batch(&format!("BEGIN; {TABLES} PRAGMA application_id = {APP_ID}; PRAGMA user_version = {SCHEMA}; COMMIT;"))?;
+    match check_schema(&conn)? {
+        Schema::Ours => {}
+        Schema::OtherVersion(v) => return Err(Fault::Damaged(format!("its version is {v}, this tf-hostd's is {SCHEMA}"))),
+        Schema::Empty => {
+            // auto_vacuum only takes before the first table: deletions give their pages back.
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL;")?;
+            conn.execute_batch(&format!("BEGIN; {TABLES} PRAGMA application_id = {APP_ID}; PRAGMA user_version = {SCHEMA}; COMMIT;"))?;
+        }
     }
     // The log is checkpointed every 1 MiB and kept at 1 MiB: it counts against the size budget.
     conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA cache_size = -4096; PRAGMA wal_autocheckpoint = 256; PRAGMA journal_size_limit = 1048576; PRAGMA temp_store = MEMORY;")?;
@@ -170,7 +183,8 @@ pub fn open_or_rebuild(db: &Path) -> Result<Connection, Fault> {
     }
 }
 
-/// A connection for queries (never writes). `None` when there is no index yet.
+/// A connection for queries (never writes). `None` when there is no index yet: searches then read the
+/// session files themselves.
 pub fn open_reader(db: &Path) -> Result<Option<Connection>, Fault> {
     if !db.exists() {
         return Ok(None);
@@ -180,8 +194,8 @@ pub fn open_reader(db: &Path) -> Result<Option<Connection>, Fault> {
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     conn.busy_timeout(Duration::from_secs(2))?;
-    if !check_schema(&conn)? {
-        // An empty file the writer is creating: nothing indexed yet.
+    // Empty while the writer creates it; another version's after an update, until the writer replaces it.
+    if !matches!(check_schema(&conn)?, Schema::Ours) {
         return Ok(None);
     }
     conn.execute_batch("PRAGMA cache_size = -8192; PRAGMA temp_store = MEMORY;")?;
@@ -466,6 +480,10 @@ mod tests {
         );
     }
 
+    fn conn_version(db: &Path, version: i64) {
+        Connection::open(db).unwrap().execute_batch(&format!("PRAGMA user_version = {version};")).unwrap();
+    }
+
     #[test]
     fn a_damaged_or_foreign_file_is_built_again() {
         let dir = tempfile::tempdir().unwrap();
@@ -482,7 +500,13 @@ mod tests {
         let conn = open_or_rebuild(&db).unwrap();
         assert!(files(&conn).unwrap().is_empty(), "a new, empty index");
         drop(conn);
-        // Another program's database (or another version) is not ours either.
+        // Another version's, after an update: built again, and until then searches read the files.
+        conn_version(&db, SCHEMA - 1);
+        assert!(open_reader(&db).unwrap().is_none());
+        assert!(matches!(open(&db), Err(Fault::Damaged(_))));
+        drop(open_or_rebuild(&db).unwrap());
+        assert!(open_reader(&db).unwrap().is_some());
+        // Another program's database is not ours either.
         remove(&db);
         Connection::open(&db)
             .unwrap()

@@ -64,6 +64,22 @@ impl Dictation {
         None
     }
 
+    /// A session listens, starts or finishes its last words.
+    pub(crate) fn listening(&self) -> bool {
+        #[cfg(feature = "voice")]
+        return self.voice.listening();
+        #[cfg(not(feature = "voice"))]
+        false
+    }
+
+    /// A speech model is on its way: after a restart the user would have to resume it.
+    pub(crate) fn downloading(&self) -> bool {
+        #[cfg(feature = "voice")]
+        return self.voice.downloading();
+        #[cfg(not(feature = "voice"))]
+        false
+    }
+
     /// The (single) page that started sessions is gone: they end without it.
     pub(crate) fn page_closed(&self) {
         #[cfg(feature = "voice")]

@@ -9,9 +9,9 @@ import type {
   ConnStatus,
   ForwardList,
   HostProfile,
-  HostState,
   NotifyReadParams,
   Settings,
+  TpsSplit,
   TranscriptItem,
   TunnelInfo,
   UiRequest,
@@ -22,7 +22,7 @@ import { onAgentMoved, onAgentsPruned, startAgentLifecycle } from "./agentLifecy
 import { core, loadActivity, pushInternal, startCore, watchActivity } from "./client";
 import { type IrcEntry, ircOf } from "./irc";
 import { resolveSuccessor } from "./store/lifecycle";
-import type { AgentView, BtwEntry, CoreState, HostActivityEvent, HostNotification, SessionStatus } from "./store/state";
+import type { AgentBeat, AgentView, BtwEntry, CoreState, HeldHostState, HostActivityEvent, HostNotification, SessionStatus } from "./store/state";
 import { coreStore } from "./store/store";
 import type { Backend } from "./transport/types";
 
@@ -121,27 +121,30 @@ export function useHosts<T>(selector?: (h: HostsView) => T): T | HostsView {
 }
 useHosts.getState = getHostsView;
 
-export function useHostState(hostId: string): HostState | undefined {
+export function useHostState(hostId: string): HeldHostState | undefined {
   return useCore((s) => s.hosts[hostId]?.state);
 }
 
-let statesCache: { hosts: CoreState["hosts"]; out: Record<string, HostState> } | null = null;
+let statesCache: { hosts: CoreState["hosts"]; out: Record<string, HeldHostState> } | null = null;
 
-function hostStates(s: CoreState): Record<string, HostState> {
-  if (statesCache?.hosts === s.hosts) return statesCache.out;
-  const out: Record<string, HostState> = {};
-  for (const [id, h] of Object.entries(s.hosts)) out[id] = h.state;
+function hostStates(s: CoreState): Record<string, HeldHostState> {
+  const was = statesCache;
+  if (was?.hosts === s.hosts) return was.out;
+  const hosts = Object.entries(s.hosts);
+  // Every patch makes a new entry (its revision), few a new state.
+  const same = was !== null && hosts.length === Object.keys(was.out).length && hosts.every(([id, h]) => was.out[id] === h.state);
+  const out = same ? was.out : Object.fromEntries(hosts.map(([id, h]) => [id, h.state]));
   statesCache = { hosts: s.hosts, out };
   return out;
 }
 
-/** Every known HostState (live or cached), keyed by host id. Stable between changes. */
-export function useHostStates(): Record<string, HostState> {
+/** Every known host state (live or cached), keyed by host id. Stable between changes. */
+export function useHostStates(): Record<string, HeldHostState> {
   return useCore(hostStates);
 }
 
-/** Non-reactive: every known HostState (event handlers outside React, e.g. Quick capture). */
-export function getHostStates(): Record<string, HostState> {
+/** Non-reactive: every known host state (event handlers outside React, e.g. Quick capture). */
+export function getHostStates(): Record<string, HeldHostState> {
   return hostStates(coreStore.getState());
 }
 
@@ -180,6 +183,29 @@ export function getWorkspacesSnapshot(): { hostId: string; ws: Workspace }[] {
 
 export function useAgent(key: string): AgentView | undefined {
   return useCore((s) => s.agents[key]);
+}
+
+/** When the agent last said something, to the second: at work it does many times in one. */
+export function useLastEventAt(key: string): number | undefined {
+  return useCore((s) => {
+    const at = s.beats[key]?.lastEventAt;
+    return at === undefined ? undefined : at - (at % 1000);
+  });
+}
+
+/** Its output rate (tok/s), over every spender. Moves several times a second: for a component of its own. */
+export function useTps(key: string): number | undefined {
+  return useCore((s) => s.beats[key]?.tps);
+}
+
+/** The same per spender. */
+export function useTpsSplit(key: string): TpsSplit | undefined {
+  return useCore((s) => s.beats[key]?.tpsSplit);
+}
+
+/** Non-reactive: the agent's beat as it is now (timers, effects, event handlers). */
+export function getBeat(key: string): AgentBeat | undefined {
+  return coreStore.getState().beats[key];
 }
 
 /**

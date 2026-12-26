@@ -1,9 +1,10 @@
 import { ArrowLeft, ClipboardList, Clock3, FolderGit2, FolderOpen, FolderSearch, History, Power, Sparkles } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { core, toApiError, useHostState } from "@/core";
+import { core, draftKey, drafts, toApiError, useFormDraft, useHostState } from "@/core";
 import type { Automation, AutomationDraft, AutomationTriggerKind, AutomationWorktreeMode, AutoAnswer, ThinkingLevel } from "@/core/gen";
 import { mainSelector, thinkingChoices } from "@/features/agentRoles/mainModel";
 import { Button, Field, Input, Select, type SelectOption, Switch, Textarea, cn, toast, toastWhile, useIsMobile } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { AgentRolesSection, rolesSummaryChip, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
 import { ModelPresetsSection } from "@/features/agentRoles/ModelPresets";
 import { launchMainText, launchOverrides } from "@/features/agentRoles/roles";
@@ -12,6 +13,7 @@ import { useHostAutoAnswer } from "@/features/autoAnswer/hooks";
 import { AutoAnswerSection, autoAnswerChip } from "@/features/autoAnswer/PolicyEditor";
 import { AgentOptions } from "@/features/workspace/shared/AgentOptions";
 import { useModelCatalog } from "@/features/workspace/shared/AgentFields";
+import { KeptNote } from "@/features/workspace/shared/KeptNote";
 import { basename, tildify } from "@/features/workspace/shared/paths";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { FolderBrowser, type FolderPick } from "@/features/worktree/FolderBrowser";
@@ -278,20 +280,26 @@ export interface AutomationEditorProps {
   onSaved(a: Automation): void;
 }
 
-/** Create / edit an automation (dialog on desktop, full-height sheet on phones). Mount per opening. */
+/**
+ * Create / edit an automation (dialog on desktop, full-height sheet on phones). Mount per opening. What is typed is a
+ * draft per host and automation (the new one has its own): closing keeps it for the next opening, which says so.
+ */
 export function AutomationEditor({ hostId, automation, timezone, worktreeModes, triggerKinds, fireCommand, hostName, open, onOpenChange, onSaved }: AutomationEditorProps) {
   const mobile = useIsMobile();
   const home = useHostState(hostId)?.info.home;
   const decides = !!useHostAutoAnswer(hostId);
   const takesRoles = useHostTakesRoles(hostId);
-  const [form, setForm] = useState<Form>(() => initialForm(automation));
+  const [start] = useState(() => initialForm(automation));
+  const formKey = draftKey("automation.editor", hostId, automation?.id ?? "new");
+  const { form, changed, patch: change, clear } = useFormDraft(formKey, start);
+  const [kept] = useState(changed);
   const [browsing, setBrowsing] = useState(false);
   const [pick, setPick] = useState<FolderPick | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<{ field: FieldKey | null; message: string } | null>(null);
   const [touched, setTouched] = useState(false);
   const patch = (p: Partial<Form>) => {
-    setForm((f) => ({ ...f, ...p }));
+    change(p);
     setError(null);
   };
 
@@ -315,7 +323,7 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
   const defaultRole = catalog?.roles.find((r) => r.role === "default")?.model;
   const modelOptions = useMemo<SelectOption[]>(() => {
     const opts: SelectOption[] = [{ value: DEFAULT, label: "Host default", hint: defaultRole ?? "omp's default role", icon: <Sparkles /> }];
-    for (const m of catalog?.models ?? []) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider });
+    for (const m of catalog?.models ?? []) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) });
     if (form.model !== DEFAULT && !opts.some((o) => o.value === form.model)) opts.push({ value: form.model, label: form.model, hint: "saved" });
     return opts;
   }, [catalog, defaultRole, form.model]);
@@ -363,11 +371,14 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
       return;
     }
     const draft = automationDraft({ ...form, thinking }, automation?.id, decides, takesRoles, modes, withTriggers);
+    const typed = drafts.get(formKey);
     setSaving(true);
     try {
       const asked = core.host(hostId).call("automation.save", draft);
       sent.current = asked;
       const saved = await asked;
+      // What was typed while the host saved is the next save's.
+      if (drafts.get(formKey) === typed) clear();
       toast({ title: automation ? `Saved “${saved.name}”` : `Created “${saved.name}”`, status: "done", duration: 2500 });
       onSaved(saved);
     } catch (e) {
@@ -447,8 +458,30 @@ export function AutomationEditor({ hostId, automation, timezone, worktreeModes, 
         </div>
       ) : (
         <div ref={formRef} className="flex flex-col gap-6 pb-1">
+          {kept && changed && (
+            <KeptNote
+              fresh={!automation}
+              onDiscard={() => {
+                const typed = drafts.get(formKey);
+                clear();
+                setError(null);
+                setTouched(false);
+                return () => drafts.set(formKey, typed);
+              }}
+            />
+          )}
           <Field label="Name" error={fieldError("name")}>
-            {(id) => <Input id={id} value={form.name} onChange={(e) => patch({ name: e.target.value })} placeholder="Nightly dependency audit" invalid={!!fieldError("name")} maxLength={80} />}
+            {(id) => (
+              <Input
+                id={id}
+                value={form.name}
+                onChange={(e) => patch({ name: e.target.value })}
+                autoFocus={!automation && !mobile}
+                placeholder="Nightly dependency audit"
+                invalid={!!fieldError("name")}
+                maxLength={80}
+              />
+            )}
           </Field>
 
           <Section title="Where it runs">

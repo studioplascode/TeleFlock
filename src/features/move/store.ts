@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { agentKey as agentKeyOf, core, getRoute, navigate, onAppEvent, parseAgentKey, refreshHost, useHosts } from "@/core";
+import { setDraftWorkBusy } from "@/core/draftFlush";
 import { type MoveChoice, type MoveOutcome, type MoveProgress, reconcileMoves, runMove } from "@/core/move";
 import { announce, toast } from "@/design";
 import { haptic } from "@/features/shell/haptics";
@@ -34,6 +35,9 @@ interface MoveStore {
 }
 
 export const useMoves = create<MoveStore>()(() => ({ moves: {}, dialogKey: null, gen: 0 }));
+
+// The updater doesn't restart the app by itself while a move runs: this page runs it, and the next one would roll it back.
+useMoves.subscribe((s) => setDraftWorkBusy("moves", Object.values(s.moves).some((m) => m.outcome === null)));
 
 function hostName(hostId: string): string {
   return useHosts.getState().profiles.find((p) => p.id === hostId)?.name ?? hostId;

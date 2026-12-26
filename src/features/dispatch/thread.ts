@@ -1,4 +1,4 @@
-import { isChat, isChatRepo } from "@/core/chats";
+import { isChat } from "@/core/chats";
 import type { Agent, BranchInfo, BranchList, HostState, Workspace } from "@/core/gen";
 import { ompCommand, ompCommandName } from "@/core/ompCommands";
 import { basename, branchSlug } from "@/features/workspace/shared/paths";
@@ -128,15 +128,6 @@ const PREFETCH_MIN_WORDS = 3;
 export function prefetchKey(draft: string): string | null {
   const t = draft.trim();
   return t.split(/\s+/).filter((w) => /[a-z0-9]/i.test(w)).length >= PREFETCH_MIN_WORDS ? t : null;
-}
-
-/**
- * What Rambler is told a dictated task is about: the thread's repository by name (`folder`: a folder
- * that is no repository); nothing for a chat, which has none.
- */
-export function rambleAbout(repo: string | null | undefined, folder = false): string | undefined {
-  if (!repo || isChatRepo(repo)) return undefined;
-  return `${folder ? "Folder" : "Repository"}: ${repo.split("/").filter(Boolean).pop() ?? repo}`;
 }
 
 /** The newest `maxEntries` entries across all threads, prompts clipped to `maxPrompt` characters (persisted copy). */

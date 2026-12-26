@@ -1,6 +1,6 @@
 import { ArrowDownUp, Bot, Check, ChevronDown, FolderGit2, FolderOpen, GitBranchPlus, GitFork, History, MessagesSquare, Plus, Send, Server } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { type ReactNode, useRef } from "react";
+import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import { navigate, useCore, useHostIds, useHosts, useUi } from "@/core";
 import type { ConnPhase, ConnStatus } from "@/core/gen";
 import { cn, type FitMeasure, formatAge, readableWidth, spring, StatusOrb, useCalmMotion, useStepFit } from "@/design";
@@ -93,36 +93,63 @@ function CreateActions() {
   );
 }
 
+/** The page around `inside` was last scrolled down, not up: the person reads on. */
+function useReadsOn(inside: RefObject<HTMLElement | null>): boolean {
+  const [readsOn, setReadsOn] = useState(false);
+  useEffect(() => {
+    const page = inside.current?.closest("[data-page-scroll]");
+    if (!page) return;
+    let at = 0;
+    const onScroll = () => {
+      const by = page.scrollTop - at;
+      if (Math.abs(by) < 8) return;
+      at += by;
+      setReadsOn(by > 0);
+    };
+    // It opens where it was left, maybe far down.
+    onScroll();
+    page.addEventListener("scroll", onScroll, { passive: true });
+    return () => page.removeEventListener("scroll", onScroll);
+  }, [inside]);
+  return readsOn;
+}
+
 /**
  * Flock "+" button: floats above the bottom nav in the thumb zone and opens the create sheet.
- * Steps aside while a multi-select bar or the soft keyboard owns the bottom of the screen.
+ * Steps aside while a multi-select bar or the soft keyboard owns the bottom of the screen, and
+ * while the list is scrolled down: it would lie on a row's own button. Scrolled up it is back.
  */
 export function FlockFab() {
   const picking = useBoard((s) => s.picked.length > 0);
   const calm = useCalmMotion();
+  const inPage = useRef<HTMLSpanElement>(null);
+  const readsOn = useReadsOn(inPage);
   return (
-    <AnimatePresence initial={false}>
-      {!picking && (
-        <motion.button
-          key="fab"
-          type="button"
-          aria-label="Create"
-          aria-haspopup="dialog"
-          data-toast-anchor
-          onClick={() => {
-            haptic("tick");
-            openSheet({ title: "Create", description: "Start something on your flock", content: <CreateActions /> });
-          }}
-          initial={calm ? { opacity: 0 } : { opacity: 0, scale: 0.6, y: 24 }}
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          exit={calm ? { opacity: 0 } : { opacity: 0, scale: 0.6, y: 24 }}
-          transition={calm ? { duration: 0.12 } : spring.bouncy}
-          className="fixed right-3.5 bottom-[calc(66px+env(safe-area-inset-bottom))] z-sticky grid size-13 place-items-center rounded-[18px] bg-accent text-on-accent shadow-[0_14px_34px_-8px_color-mix(in_srgb,var(--color-accent)_70%,transparent),inset_0_1px_0_rgb(255_255_255/0.25)] pressable focus-ring in-data-[kb=open]:hidden [&_svg]:size-6"
-        >
-          <Plus strokeWidth={2.4} />
-        </motion.button>
-      )}
-    </AnimatePresence>
+    <>
+      <span ref={inPage} hidden />
+      <AnimatePresence initial={false}>
+        {!picking && !readsOn && (
+          <motion.button
+            key="fab"
+            type="button"
+            aria-label="Create"
+            aria-haspopup="dialog"
+            data-toast-anchor
+            onClick={() => {
+              haptic("tick");
+              openSheet({ title: "Create", description: "Start something on your flock", content: <CreateActions /> });
+            }}
+            initial={calm ? { opacity: 0 } : { opacity: 0, scale: 0.6, y: 24 }}
+            animate={{ opacity: 1, scale: 1, y: 0 }}
+            exit={calm ? { opacity: 0 } : { opacity: 0, scale: 0.6, y: 24 }}
+            transition={calm ? { duration: 0.12 } : spring.bouncy}
+            className="fixed right-3.5 bottom-[calc(66px+env(safe-area-inset-bottom))] z-sticky grid size-13 place-items-center rounded-[18px] bg-accent text-on-accent shadow-[0_14px_34px_-8px_color-mix(in_srgb,var(--color-accent)_70%,transparent),inset_0_1px_0_rgb(255_255_255/0.25)] pressable focus-ring in-data-[kb=open]:hidden [&_svg]:size-6"
+          >
+            <Plus strokeWidth={2.4} />
+          </motion.button>
+        )}
+      </AnimatePresence>
+    </>
   );
 }
 

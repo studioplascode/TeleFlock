@@ -25,10 +25,13 @@ export { CoreError, apiError, isApiError, toApiError } from "./errors";
 export { pulseBus, termBus } from "./buses";
 export type { PulseListener, PulseAllListener, TermListener } from "./buses";
 export type {
+  AgentBeat,
   AgentView,
   BtwEntry,
   BtwTurnView,
   CoreState,
+  HeldAgent,
+  HeldHostState,
   HostActivityEvent,
   HostEntry,
   HostNotification,
@@ -39,6 +42,7 @@ export {
   DEFAULT_SETTINGS,
   createdAtOf,
   getAgentViews,
+  getBeat,
   getHostStates,
   getWorkspacesSnapshot,
   loadOlderActivity,
@@ -64,11 +68,14 @@ export {
   useIsMuted,
   useInbox,
   useIrcEntries,
+  useLastEventAt,
   useNotifications,
   useSession,
   useSessionItem,
   useSettings,
   useSuccessor,
+  useTps,
+  useTpsSplit,
   useTunnels,
   useForwards,
   useBrowser,
@@ -129,12 +136,13 @@ export {
   useAiNaming,
   useAiSuggestion,
 } from "./ai";
-export type { AgentRenameInput, AiCallOptions, AiFailure, AiOutcome, AiTask, RambleInput } from "./ai";
+export type { AgentRenameInput, AiCallOptions, AiFailure, AiOutcome, AiTask } from "./ai";
+export type { RambleInput } from "./ramblePrompt";
 export { createRambler } from "./rambler";
 export type { RambleOptions, RambleResult, RambleState, Rambler } from "./rambler";
-export { DRAFT_LIMITS, draftKey, draftKeyParts, drafts, flushDrafts, pruneDrafts, startDrafts, useDraft, useDraftState, useDrafts } from "./drafts";
+export { DRAFT_LIMITS, draftKey, draftKeyParts, drafts, flushDrafts, formChanges, pruneDrafts, startDrafts, useDraft, useDraftState, useDrafts, useFormDraft, withChanges } from "./drafts";
 export { answerFlushRequests, flushAll, trackDraftWork } from "./draftFlush";
-export type { DraftEntry, DraftLimits, DraftSetter } from "./drafts";
+export type { DraftEntry, DraftLimits, DraftSetter, FormChanges, FormDraft } from "./drafts";
 export { useDraftImages } from "./draftImages";
 export type { DraftImage } from "./draftImages";
-export { ANSWER_SCOPE, answerDraftKey, startDraftSweep } from "./draftSweep";
+export { ANSWER_SCOPE, answerDraftKey, clearAnswerDrafts, startDraftSweep } from "./draftSweep";

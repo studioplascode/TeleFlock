@@ -18,76 +18,135 @@ export interface WsTransportOptions {
   token?: string;
 }
 
-const TERM_OPEN_TIMEOUT = 20_000;
 /**
- * Methods the core gives 180 s (`tf-client` `link::timeout_for`), so this safety net sits just
- * above it: those that may launch an omp agent wait for it on the host (a slow pane shell, omp
- * becoming interactive), account changes for omp's logout and a fresh quota report, and copying a
- * host's omp setup (`hostSync.*`: several omp commands on each host).
+ * What the core gives a method beyond its 30 s, in seconds, arm by arm as in `tf-client`'s `link::timeout_for`, which
+ * says why: change both. The host goes on with what it began however long the app waits, so this safety net must never
+ * be the first to give up.
  */
-const LONG_METHODS: Record<string, true> = {
-  "agent.start": true,
-  "agent.resume": true,
-  "agent.archive": true,
-  "agent.prompt": true,
-  "host.resume": true,
-  "worktree.create": true,
-  "automation.run": true,
-  "agent.autoResumeNow": true,
-  "accounts.unlink": true,
-  "accounts.prefer": true,
-  "hostSync.export": true,
-  "hostSync.plan": true,
-  "hostSync.seal": true,
-  "hostSync.apply": true,
-  // The core gives rule changes 90 s: omp checks the file and lists the rules again on the host.
-  "rules.save": true,
-  "rules.remove": true,
-  "rules.setEnabled": true,
-  "rules.setBuiltin": true,
-  // 90 s too: the agent stops what it runs before the message goes.
-  "agent.undoMessage": true,
-};
-const LONG_TIMEOUT = 185_000;
-/**
- * Skill and plugin installs the core gives 300 s (`link::timeout_for`): omp downloads from the
- * registry, npm or git, clones marketplaces, and a package plugin's removal or switch can run bun.
- */
-const PLUGIN_METHODS: Record<string, true> = {
-  "skills.install": true,
-  "skills.update": true,
-  "skills.installArchive": true,
-  "plugins.install": true,
-  "plugins.remove": true,
-  "plugins.setEnabled": true,
-  "plugins.upgrade": true,
-  "plugins.marketplaceAdd": true,
-  "plugins.marketplaceUpdate": true,
-};
-const PLUGIN_TIMEOUT = 305_000;
-/** What omp does to a whole session, which the core gives 610 s (`link::timeout_for`): it answers when omp is done. */
-const SESSION_WORK_METHODS: Record<string, true> = {
-  "agent.compact": true,
-  "agent.handoff": true,
-  "agent.fork": true,
-  "agent.branch": true,
-  "agent.navigate": true,
-  "agent.newSession": true,
-  "agent.export": true,
-};
-const SESSION_WORK_TIMEOUT = 615_000;
+const CORE_LIMITS: readonly [seconds: number, methods: readonly string[]][] = [
+  [45, ["term.open"]],
+  [
+    300,
+    [
+      "agent.start",
+      "agent.resume",
+      "agent.archive",
+      "agent.prompt",
+      "host.resume",
+      "pulls.send",
+      "prFeedback.send",
+      "agent.answer",
+      "agent.retry",
+      "agent.autoResumeNow",
+      "agent.useAccount",
+      "move.abort",
+    ],
+  ],
+  [610, ["worktree.create", "automation.run", "automation.save", "automation.delete"]],
+  [300, ["git.commit", "git.push", "gh.prCreate", "gh.prMerge", "pulls.merge", "worktree.remove", "cleanup.remove"]],
+  [300, ["accounts.link", "accounts.unlink", "accounts.prefer"]],
+  [180, ["hostSync.export", "hostSync.plan", "hostSync.seal"]],
+  [610, ["hostSync.apply"]],
+  [
+    300,
+    [
+      "skills.install",
+      "skills.update",
+      "skills.installArchive",
+      "skills.remove",
+      "skills.removeUploaded",
+      "skills.setEnabled",
+      "plugins.install",
+      "plugins.remove",
+      "plugins.setEnabled",
+      "plugins.upgrade",
+      "plugins.marketplaceAdd",
+      "plugins.marketplaceRemove",
+      "plugins.marketplaceUpdate",
+    ],
+  ],
+  [
+    180,
+    [
+      "rules.save",
+      "rules.remove",
+      "rules.setEnabled",
+      "rules.setBuiltin",
+      "mcp.save",
+      "mcp.remove",
+      "mcp.setEnabled",
+      "mcp.signOut",
+      "mcp.reload",
+      "mcp.reloadSession",
+      "plugins.reload",
+      "omp.settingsSet",
+      "omp.recommendApply",
+      "omp.recommendDecline",
+    ],
+  ],
+  [
+    90,
+    [
+      "agent.undoMessage",
+      "agent.stop",
+      "agent.secretSend",
+      "agent.slash",
+      "agent.refusalRetry",
+      "move.finish",
+      "host.setupApply",
+      "services.stop",
+      "services.kill",
+      "services.restart",
+      "cleanup.idleShellsClose",
+    ],
+  ],
+  [610, ["agent.compact", "agent.handoff", "agent.fork", "agent.branch", "agent.navigate", "agent.newSession", "agent.export"]],
+  [
+    180,
+    [
+      "git.status",
+      "git.diff",
+      "git.show",
+      "git.branches",
+      "gh.prStatus",
+      "gh.authStatus",
+      "glab.authStatus",
+      "pulls.get",
+      "pulls.diff",
+      "pulls.image",
+      "forge.refs",
+      "forge.items",
+      "forge.issue",
+      "suggest.work",
+      "session.vocabulary",
+      "cleanup.plan",
+      "cleanup.prunePlan",
+      "move.check",
+      "move.probe",
+      "accounts.list",
+      "host.limits",
+      "host.models",
+      "omp.settings",
+      "skills.list",
+    ],
+  ],
+];
+const CORE_LIMIT_S = new Map(CORE_LIMITS.flatMap(([seconds, methods]) => methods.map((m) => [m, seconds] as const)));
 
 /**
- * `ai.complete` / `ai.wait`: the host holds the request for its own `timeoutMs` (default 20 s, clamped to 2–60 s:
- * `tf_proto::ai_request_ms`; a call that outlives it answers `pending`), the core's link allows that plus 5 s
- * (`link::host_request_timeout`), and this safety net another 5 s. `ai.prewarm` and `ai.cancel` answer at once (the
- * core allows 10 s). Undefined for every other method.
+ * How long a request may take before the page gives up on it: 5 s more than the core gives it (`ordinary`: a method
+ * without a limit of its own). `ai.complete` / `ai.wait`: the host holds the request for its own `timeoutMs` (default
+ * 20 s, clamped to 2–60 s: `tf_proto::ai_request_ms`; a call that outlives it answers `pending`), the core's link allows
+ * that plus 5 s (`link::host_request_timeout`). `ai.prewarm` and `ai.cancel` answer at once (the core allows 10 s).
  */
-export function aiRequestTimeout(method: string, params: unknown): number | undefined {
+export function requestTimeout(method: string, params: unknown, ordinary = 35_000): number {
   if (method === "ai.prewarm" || method === "ai.cancel") return 15_000;
-  if (method !== "ai.complete" && method !== "ai.wait") return undefined;
-  const asked = (params as { timeoutMs?: unknown } | null | undefined)?.timeoutMs;
-  return Math.min(Math.max(typeof asked === "number" ? asked : 20_000, 2_000), 60_000) + 10_000;
+  if (method === "ai.complete" || method === "ai.wait") {
+    const asked = (params as { timeoutMs?: unknown } | null | undefined)?.timeoutMs;
+    return Math.min(Math.max(typeof asked === "number" ? asked : 20_000, 2_000), 60_000) + 10_000;
+  }
+  const limit = CORE_LIMIT_S.get(method);
+  return limit === undefined ? ordinary : (limit + 5) * 1000;
 }
 
 const listenerFailed = failureReporter("core event listener (ws)");
@@ -192,20 +251,13 @@ export function createWsTransport(opts: WsTransportOptions): CoreTransport {
     call(hostId, method, params) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
-        const timeout =
-          method === "term.open"
-            ? TERM_OPEN_TIMEOUT
-            : Object.hasOwn(LONG_METHODS, method)
-              ? LONG_TIMEOUT
-              : Object.hasOwn(PLUGIN_METHODS, method)
-                ? PLUGIN_TIMEOUT
-                : Object.hasOwn(SESSION_WORK_METHODS, method)
-                  ? SESSION_WORK_TIMEOUT
-                  : (aiRequestTimeout(method, params) ?? opts.timeoutMs ?? 35_000);
-        const timer = setTimeout(() => {
-          pending.delete(id);
-          reject(apiError("timeout", `${method} timed out`, { retryable: true }));
-        }, timeout);
+        const timer = setTimeout(
+          () => {
+            pending.delete(id);
+            reject(apiError("timeout", `${method} timed out`, { retryable: true }));
+          },
+          requestTimeout(method, params, opts.timeoutMs),
+        );
         pending.set(id, { resolve, reject, timer });
         const frame: Record<string, unknown> = { id, method, params: params ?? {} };
         if (hostId !== null) frame.hostId = hostId;

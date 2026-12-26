@@ -46,7 +46,6 @@ hostd="$(readlink -f "$hostd")" devserver="$(readlink -f "$devserver")" ui="$(re
 root="/tmp/tf-lab-$lab"
 session="tf-lab-$lab"
 mock_port=18811 dev_port=7511 relay=47811
-token="stall-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 for p in "$mock_port" "$dev_port" "$relay"; do
@@ -54,6 +53,7 @@ for p in "$mock_port" "$dev_port" "$relay"; do
 done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 home="$root/home" agent="$root/omp-agent" logs="$root/logs" data="$root/devserver" work="$root/home/src/stall-lab"
 mkdir -p "$agent" "$logs" "$data" "$root/pinned" "$work"
 # Pinned copies: a rebuild of the target mid-run must not swap the binaries under the lab.
@@ -96,7 +96,7 @@ fi
 start mock "$logs/mock.out" env "MOCK_LOG=$logs/mock.log" "MOCK_PORT=$mock_port" bun "$here/mock.ts"
 wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 start devserver "$logs/devserver.log" "$root/pinned/tf-devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" \
-  --hostd-bin "$root/pinned/tf-hostd" --token "$token" --static "$root/pinned/ui"
+  --hostd-bin "$root/pinned/tf-hostd" --token-file "$root/devserver.token" --static "$root/pinned/ui"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 wait_for "tf-hostd (the devserver deploys and starts it)" 90 test -S "$root/teleflock/run/hostd.sock"
 

@@ -12,8 +12,8 @@ export type HapticKind = "tick" | "select" | "success" | "warning" | "heavy";
 export function haptic(kind?: HapticKind): void;           // Android plugin via core when present, else navigator.vibrate, else no-op
 
 // @/features/shell/PullToRefresh
-export function PullToRefresh(props: { onRefresh?: () => Promise<unknown>; children: ReactNode; className?: string }): JSX.Element;
-// default onRefresh = refreshAll(). The shell already wraps scrolling phone screens; only use it for your own nested scrollers.
+export function PullToRefresh(props: { page: string; onRefresh?: () => Promise<unknown>; children: ReactNode; className?: string }): JSX.Element;
+// default onRefresh = refreshAll(); `page` opens again where it was left (scrollMemory.ts). The shell already wraps scrolling phone screens; only use it for your own nested scrollers.
 
 // @/features/shell/MobileHeader
 export function MobileHeader(props: { title: ReactNode; subtitle?: ReactNode; back?: boolean; actions?: ReactNode }): JSX.Element;
@@ -49,9 +49,18 @@ export function OmpAreaFrame(props: { current: OmpAreaPage; hostId?: string; mob
 - Routes are FrontCore's (`navigate`/`useRoute`); `src/app/routes.tsx` maps them to screens.
 - Full-bleed screens (session, terminal, review, desktop board and wall, browser) get an `h-full` box and manage their own scroll.
 - Focus mode (the session's and the wall's `F`) hides the sidebar and split on desktop; the title bar stays.
+- A panel beside the page (`SplitHeaderRow {agentKey}`) names the agent it belongs to: it stays when the page goes on to
+  another one, and the name then stands out and leads back. Full screen the name follows the title (`FullTitle`).
 - Every other screen is wrapped in the shell's scroll container (phones: `PullToRefresh`, default `refreshAll`;
   desktop: a stable scrollbar gutter, so a page that scrolls sits exactly where one that doesn't would).
   Don't add your own outer scroller or pull-to-refresh; render `MobileHeader` yourself on phones.
+- Lists open where they were left, at the same cards, for as long as the app runs (`scrollMemory.ts`). A page is drawn anew
+  each time it opens: the shell's containers remember their place by route (`PageScroll`, `PullToRefresh`), and what scrolls
+  inside a full-bleed page calls `useScrollMemory(ref, key)` itself (the board's lanes and columns). Coming back keeps up
+  with a list that is still filling, until somebody else scrolls it (the person, a link to a row). On phones a tap on the
+  tab one is on goes back to its top.
+- A phone's soft keyboard (`softKeyboard.ts`) is on `<html>` as `data-kb="open"`, and `data-composing` while it types into a
+  session's composer: `kb:` and `composing:` styles step aside for it (`src/design/README.md`). Tests: `softKeyboard.test.ts`.
 - The phone bottom nav is in-flow below the view (never overlaps content). Pushed screens keep their parent tab
   lit: everything opened from More (Hosts, Settings, Usage and its Flock Wrapped, Activity, Automations and the omp
   area) lights More. A sub-page (`parentRoute`: Flock Wrapped in Usage, a page of Settings) lights its parent in the
@@ -78,19 +87,21 @@ Browser (not on Android), evenly spread across the width (fits at the 220 px min
 `aria-label` = the view's label, `aria-current` and a tinted accent pill when active; in the 64 px rail they stack in a column
 like the other icons) · WORKSPACES tree (all remaining height) · footer ⚙ Settings + collapse. Labels, keys and
 tooltips come from `vocab.ts`. Hosts are not in the sidebar: the title bar's host pill (`HostPill`, `TitleBarParts.tsx`) is the one
-place for them. Its menu has a row per host (colour swatch · name · latency, with CPU sparkline + RAM bar while online; ✓ when
+place for them. Its menu has a row per host (colour swatch · name · latency, with CPU, RAM and disk while online; ✓ when
 the flock is filtered to it): clicking filters to that host (again: back to all hosts), a host that isn't online shows its
 phase and verb (Connect / Retry / Sign in / Verify) and clicking runs it; below: Connect/Disconnect and Edit for the filtered host,
 Add host…, Manage hosts (Ctrl 5).
 
-**Live host load in the title bar** (`HostLoad`, `TitleBarParts.tsx`, right of the host pill; from `xl` = 1280 px up, hidden
-below). It replaces the sidebar's CPU/RAM rows and reads the same data (`useHostStates()` health, history via
-`healthHistory.ts`'s `useHealthHistory`, the same `Sparkline` and RAM bar): per online host a colour swatch, a CPU sparkline,
-CPU % and a RAM bar (amber from 90 %). Filtered to a host: that host; "All hosts": the first online host below `2xl` (1536 px)
-plus "+k", three from `2xl` plus "+k" (hosts keep their own order so numbers never swap places). Fixed widths and tabular
-digits: no layout shift. A host that isn't online shows no numbers (a filtered one that is down says "‹name› offline").
-Hover/focus: CPU % and cores, RAM used/total, load, latency; click opens Hosts. The sparkline and bar animate only in
-Lively with the window active (the design system's motion gates), so reduced motion / Calm just jump.
+**Live host load in the title bar** (`BarStatus`, `TitleBarParts.tsx`): the free room between the host pill and the actions
+(`TitleBar`'s `room`, a query container `/bar`) shows how loaded the hosts are, then the global heartbeat. Per online host a
+colour swatch and its metrics in their order (`features/hosts` `hostMetrics`: cpu, ram, disk, load, swap, io, traffic,
+temperature), as many as fit its share of the room; what doesn't is in its tooltip with everything else. Filtered to a host:
+that host; "All hosts": the first online one plus "+k", three side by side where there is room (hosts keep their own order so
+numbers never swap places). `BESIDE` says from which width the meters, the heartbeat and its words show beside the numbers:
+CPU, memory and disk of every host shown come first. Figures keep the room of their widest: no layout shift. A host that isn't
+online shows no numbers (a filtered one that is down says "‹name› offline"). Click opens Hosts. The sparkline and bars animate
+only in Lively with the window active (the design system's motion gates), so reduced motion / Calm just jump. What the metrics
+leave free drags the window.
 
 **Multi-selection.** Ctrl/⌘-click on an agent row toggles it in the selection (the board's `useBoard.picked`, so the board's
 cards and its floating SelectionBar show the same set) without opening it; Shift-click selects the range from the anchor
@@ -108,21 +119,27 @@ sidebar: everything about the agent and omp's tiny model's summary (`features/pe
 leave out their native tooltip where the card is.
 
 **WORKSPACES tree.** Repo → worktree/folder → its agents and shells. A worktree or folder with exactly one row (one agent,
-or one shell: `soleRow` in `sidebarTree.ts`) takes one line: that pane's row carries the worktree's name (branch, else
-label), the pane's own name muted after it (left out when the name already says it, `foldedPaneLabel`), the uncommitted count
+or one shell: `soleRow` in `sidebarTree.ts`) takes one line: an agent's name, or for a shell the worktree's (branch, else
+label), with the other muted after it (left out when both say the same, `sameName`), the uncommitted count
 ●N, and the pane's state; clicking opens the pane. Its right-click menu (long-press on touch) is the pane's own items
 (open, answer, beside, Mark done / Close shell…) followed by the worktree's `WorkspaceActionsMenu` items under a "Worktree · …" label (New agent here,
 New shell, Review, Remove worktree…, …); the pane's own open/close entries are not repeated (`leadingPanes`). Two or more
-rows keep the worktree row with its panes under it (the worktree row's click opens Review, as before). Rows truncate; the
-branch keeps its width before the pane name does.
+rows keep the worktree row with its panes under it (the worktree row's click opens Review, as before). What is muted takes
+the room that is left and goes first (`SpareText`); an agent's name gives way in its middle (`CutName`: "harden-ssh… -careful"),
+since a fan-out's names differ at their ends.
 
 ## Keyboard (desktop, spec §6)
 `SHORTCUTS` in `keyboard.ts` feeds the `?` sheet and is built from `vocab.ts` (`ACTIONS`, `VIEWS`, `SEND_KEYS`);
 the sheet ends with the glossary's Terms.
-Global: `Ctrl+K` palette · `Ctrl+J` answer next · `Ctrl+1…6` board/inbox/activity/usage/hosts/settings ·
-`Ctrl+\` split · `Ctrl+B` sidebar · `D` new task · `N` new worktree · `?` shortcuts · `Esc` close overlay →
+Global: `Ctrl+K` palette · `Ctrl+J` answer next · `Ctrl+1…8` board/inbox/activity/usage/hosts/settings/automations/omp
+settings · `Ctrl+\` split · `Ctrl+B` sidebar · `D` new task · `N` new worktree · `?` shortcuts · `Esc` close overlay →
 leave focus mode → stop turn. Message boxes: `Enter` send/steer · `Shift+Enter` newline · `Alt+Enter`
 follow-up while the agent works; multi-field forms submit with `Ctrl+Enter`.
+Where a global key works (`keyboard.ts`, tested): Ctrl+K and Ctrl+J everywhere. The views', the split's and the sidebar's
+close the palette or Answer next and do their work; under any other dialog they do nothing, so the page stays put behind it
+(a full-screen viewer goes with its page: the views' work there). A terminal leaves Ctrl+K, Ctrl+1…8 and Ctrl+\ to the app
+(`leavesTerminal`); everything else is its shell's.
 Board-local keys (`J/K`, `H/L`, `Enter`, `A`, `T`, `X`) belong to the board; session keys (`Esc` stop turn,
 `1…9`, Other = N+1, `Alt+↑/↓` the agent's previous / next message, `Alt+Shift+↑/↓` the user's) to the session. Global
-single-key shortcuts are ignored while typing in inputs.
+single-key shortcuts are ignored while typing in inputs and while a menu or a list is open, which takes letters itself. A
+control inside a card keeps `Enter` and `Space` from the card and lets every other key through (`ownPress`, `@/design`).

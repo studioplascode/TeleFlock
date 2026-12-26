@@ -8,6 +8,7 @@
  * … `:::` directives (callouts, folds, tabs, columns, cards, steps, stats, trees), `> [!NOTE] Title`
  * alerts and `<details>` folds; `[INFERENCE]` is an inline tag.
  */
+import { REF_PATTERN, SECRET_PATTERN } from "@/core/ompRefs";
 
 export type Block =
   | { t: "p"; src: string; text: string }
@@ -1260,9 +1261,9 @@ export function definedTags(text: string): string {
 /** What an omp reference (`$$IMG1$$`) names. */
 export type RefKind = "IMG" | "VID" | "ATT" | "MDL" | "SEC";
 /** An omp reference, matched where it starts (omp's `REFERENCE_RE`, sticky). */
-const REF_RE = /\$\$(IMG|VID|ATT|MDL|SEC)([1-9][0-9]{0,8})\$\$/y;
+const REF_RE = new RegExp(REF_PATTERN, "y");
 /** omp's keyed secret placeholder (`PLACEHOLDER_RE`: an optional friendly name, a key of 4+ characters, a case hint), sticky. */
-const SECRET_RE = /\$\$(?:([A-Z0-9]+)_)?[A-Z0-9]{4,}(?::[ULCM])?\$\$/y;
+const SECRET_RE = new RegExp(SECRET_PATTERN, "y");
 
 /*
  * Inline parsing takes time linear in the text, whatever it holds. An opener that never closes

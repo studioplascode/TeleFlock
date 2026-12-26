@@ -2,11 +2,15 @@
 //! must not be reachable by other web origins (CSWSH), via DNS rebinding, or by other machines.
 //!
 //! * Every request must carry an allow-listed `Host` (defeats DNS rebinding).
-//! * `/ws` needs the per-launch token, as `?token=<t>` or the subprotocol `teleflock.<t>`.
+//! * `/ws` needs the token, as `?token=<t>` or the subprotocol `teleflock.<t>`. Nothing the server
+//!   answers holds it: every account of this computer reaches a loopback port. The page has it from
+//!   the address the start-up line prints.
 //! * `/ws` rejects any `Origin` other than the served origin (or an explicit `--allow-origin`).
 //! * Binding a non-loopback address requires `--allow-remote`.
 
+use std::io::Read;
 use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
 
 use axum::http::{HeaderMap, StatusCode, Uri, header};
 
@@ -14,26 +18,42 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 pub const TOKEN_QUERY: &str = "token";
 /// Subprotocol prefix carrying the token: `Sec-WebSocket-Protocol: teleflock.<t>`.
 pub const TOKEN_SUBPROTOCOL_PREFIX: &str = "teleflock.";
-/// `<meta name>` injected into the served `index.html`.
-pub const TOKEN_META: &str = "tf-token";
-/// Shortest accepted `--token` (22 base64url chars = 132 bits).
+/// Shortest accepted token (22 base64url chars = 132 bits).
 pub const MIN_TOKEN_LEN: usize = 22;
 
-/// A fresh 256-bit token from the OS RNG, hex encoded (URL-, header- and HTML-attribute safe).
+/// A fresh 256-bit token from the OS RNG, hex encoded (URL- and header-safe).
 pub fn generate_token() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Validates a user-supplied `--token`: long enough, and only `[A-Za-z0-9_-]` so it is safe in a
-/// URL query, a subprotocol name and an HTML attribute without escaping.
+/// The token in `path` (`--token-file`). On Unix a file others can read is refused: whoever has the
+/// token has every host.
+pub fn read_token(path: &Path) -> Result<String, String> {
+    let bad = |e: std::io::Error| format!("--token-file {}: {e}", path.display());
+    let mut file = std::fs::File::open(path).map_err(bad)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().map_err(bad)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!("--token-file {}: other accounts can read it (mode {mode:o}); chmod 600 it", path.display()));
+        }
+    }
+    let mut token = String::new();
+    file.read_to_string(&mut token).map_err(bad)?;
+    Ok(token.trim().to_string())
+}
+
+/// Validates a user-supplied token: long enough, and only `[A-Za-z0-9_-]` so it is safe in a URL
+/// query and a subprotocol name without escaping.
 pub fn validate_token(token: &str) -> Result<(), String> {
     if token.len() < MIN_TOKEN_LEN {
-        return Err(format!("--token must be at least {MIN_TOKEN_LEN} characters"));
+        return Err(format!("the token must be at least {MIN_TOKEN_LEN} characters"));
     }
     if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-        return Err("--token may only contain A-Z, a-z, 0-9, `-` and `_`".into());
+        return Err("the token may only contain A-Z, a-z, 0-9, `-` and `_`".into());
     }
     Ok(())
 }
@@ -131,16 +151,6 @@ impl Access {
                     (Some(p), None) => p == 80 || p == 443,
                 }
         })
-    }
-
-    /// Whether `authority` names this machine's loopback (as opposed to an `--allow-host` name that
-    /// may be a reverse proxy in front of the devserver).
-    pub fn is_loopback_host(authority: &str) -> bool {
-        let lower = authority.to_ascii_lowercase();
-        match split_authority(&lower) {
-            Some((host, _)) => host == "localhost" || parse_ip_host(host).is_some_and(|ip| ip.to_canonical().is_loopback()),
-            None => false,
-        }
     }
 
     /// `Origin` must be the origin the request was addressed to (`http[s]://<Host>`) or an explicit
@@ -248,33 +258,6 @@ fn parse_ip_host(host: &str) -> Option<IpAddr> {
     }
 }
 
-/// Inserts `<meta name="tf-token" content="…">` right after `<head …>` (else after `<html …>`,
-/// else at the start). `token` must be HTML-attribute safe (see [`validate_token`]).
-pub fn inject_token_meta(html: &str, token: &str) -> String {
-    let meta = format!(r#"<meta name="{TOKEN_META}" content="{token}">"#);
-    let lower = html.to_ascii_lowercase();
-    let at = tag_end(&lower, "<head").or_else(|| tag_end(&lower, "<html")).unwrap_or(0);
-    let mut out = String::with_capacity(html.len() + meta.len());
-    out.push_str(&html[..at]);
-    out.push_str(&meta);
-    out.push_str(&html[at..]);
-    out
-}
-
-/// Byte offset just past the `>` of the first `tag` open tag (`<head>` but not `<header>`).
-fn tag_end(lower: &str, tag: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(i) = lower[from..].find(tag) {
-        let start = from + i + tag.len();
-        match lower.as_bytes().get(start) {
-            Some(b'>') => return Some(start + 1),
-            Some(c) if c.is_ascii_whitespace() || *c == b'/' => return lower[start..].find('>').map(|j| start + j + 1),
-            _ => from = start,
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -317,6 +300,24 @@ mod tests {
         assert!(validate_token("aaaaaaaaaaaaaaaaaaaa a").is_err());
         assert!(validate_token("AZaz09-_AZaz09-_AZaz09").is_ok());
         assert!(Access::new("short".into(), "127.0.0.1:1".parse().unwrap(), &[], &[]).is_err());
+    }
+
+    /// `--token-file`: its line without the newline; refused when other accounts can read it.
+    #[cfg(unix)]
+    #[test]
+    fn token_files_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        assert!(read_token(&path).unwrap_err().contains("--token-file"));
+        std::fs::write(&path, format!("{TOK}\n")).unwrap();
+        for (mode, ok) in [(0o600, true), (0o400, true), (0o644, false), (0o640, false), (0o602, false)] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            match read_token(&path) {
+                Ok(t) => assert!(ok && t == TOK, "{mode:o}"),
+                Err(e) => assert!(!ok && e.contains("chmod 600") && !e.contains(TOK), "{mode:o}: {e}"),
+            }
+        }
     }
 
     #[test]
@@ -421,28 +422,5 @@ mod tests {
             StatusCode::MISDIRECTED_REQUEST
         );
         assert_eq!(status(a.authorize_ws(&HeaderMap::new(), &with_token)), StatusCode::MISDIRECTED_REQUEST);
-    }
-
-    #[test]
-    fn meta_injection() {
-        let m = format!(r#"<meta name="tf-token" content="{TOK}">"#);
-        assert_eq!(
-            inject_token_meta("<!doctype html><html><HEAD lang=x><title>t</title></head></html>", TOK),
-            format!("<!doctype html><html><HEAD lang=x>{m}<title>t</title></head></html>")
-        );
-        assert_eq!(
-            inject_token_meta("<html><body><header>h</header></body></html>", TOK),
-            format!("<html>{m}<body><header>h</header></body></html>")
-        );
-        assert_eq!(inject_token_meta("plain", TOK), format!("{m}plain"));
-    }
-
-    #[test]
-    fn loopback_host_names() {
-        assert!(Access::is_loopback_host("localhost:7420"));
-        assert!(Access::is_loopback_host("127.0.0.1:7420"));
-        assert!(Access::is_loopback_host("[::1]:7420"));
-        assert!(!Access::is_loopback_host("dev.example:7420"));
-        assert!(!Access::is_loopback_host("100.64.1.2:7420"));
     }
 }

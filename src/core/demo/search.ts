@@ -375,7 +375,7 @@ function rowParts(item: TranscriptItem): Part[] {
       add("other", item.source);
       break;
     case "compaction":
-      add("summary", item.summary);
+      if (!item.noSummary) add("summary", item.summary);
       break;
     case "mode":
       add("other", item.text);

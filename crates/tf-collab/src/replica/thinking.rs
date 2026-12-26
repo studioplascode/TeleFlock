@@ -12,7 +12,7 @@
 use serde_json::Value;
 use tf_proto::Millis;
 
-use super::util::{arr, f, s};
+use super::util::{arr, b, clip, f, s};
 
 /// Characters a second no model writes at: a thought that came faster was sent whole once it was
 /// over, so how long it took to arrive is not how long the model thought.
@@ -66,6 +66,13 @@ impl Request {
     pub(super) fn is_quiet(self, now: Millis) -> bool {
         matches!(self, Request::Reply { quiet: Some(at), .. } if now - at >= QUIET_MS)
     }
+}
+
+/// What a thought is about, by the newest of the short titles the provider writes in place of a
+/// summary (omp's `thinkingTitles`: the block's text, one title per line).
+pub(super) fn title(part: &Value) -> Option<String> {
+    let titles = s(part, "thinking").filter(|_| b(part, "titles"))?;
+    titles.lines().rev().map(str::trim).find(|l| !l.is_empty()).map(|l| clip(l, 120))
 }
 
 /// Whether a part holds anything: providers open text parts that stay empty.

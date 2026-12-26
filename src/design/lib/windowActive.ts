@@ -9,10 +9,10 @@ import { isAndroid, isTauri } from "./platform";
  * app, while the native window is minimized or hidden to the tray: WebView2 keeps reporting a
  * visible document then, so it is asked (`isVisible` / `isMinimized`) every 2 s while the window
  * has no focus. While hidden, the shared clocks stop (time texts and sparkline sampling freeze,
- * clock.ts) and the board's live terminal tile detaches.
+ * clock.ts) and the Wall lets go of its sessions.
  *
  * Active: visible and focused. An unfocused window (another app in front, a board watched on a
- * second monitor) keeps its clocks and the live tile, but decorative loops, scrolling heartbeats
+ * second monitor) keeps its clocks and the Wall, but decorative loops, scrolling heartbeats
  * and ambient drift pause (html[data-active="false"], see motion.css) and motion's transform and
  * layout animations jump to their end (MotionProvider).
  */

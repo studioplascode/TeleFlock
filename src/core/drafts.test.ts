@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import { flushAll } from "./draftFlush";
 import { type DraftImageBackend, getDraftImages, hydrateDraftImages, setDraftImageBackend, setDraftImages, type StoredDraft, updateDraftImages } from "./draftImages";
-import { adoptStored, type DraftEntry, draftKey, drafts, pruneDrafts, startDrafts, useDrafts } from "./drafts";
+import { adoptStored, type DraftEntry, draftKey, drafts, type FormChanges, formChanges, pruneDrafts, startDrafts, useDrafts, withChanges } from "./drafts";
 import { type MirrorRecord, setMirrorBackend } from "./mirrored";
 import { answerDraftKey, staleAnswerDrafts } from "./draftSweep";
 import type { CoreState } from "./store/state";
@@ -58,25 +58,49 @@ describe("drafts", () => {
   });
 });
 
+describe("a form's draft", () => {
+  type Form = { name: string; plan: boolean; policy?: { after: number }; tags: string[] };
+  const saved: Form = { name: "Nightly", plan: false, policy: { after: 5 }, tags: ["a"] };
+  const stored = (form: Form) => JSON.parse(JSON.stringify(formChanges(saved, form))) as FormChanges;
+
+  test("holds the changed fields only, so an untouched one shows what was saved meanwhile", () => {
+    const changes = stored({ ...saved, name: "Weekly" });
+    expect(changes).toEqual([["name", "Weekly"]]);
+    expect(withChanges({ ...saved, plan: true, tags: ["b"] }, changes)).toEqual({ name: "Weekly", plan: true, policy: { after: 5 }, tags: ["b"] });
+  });
+
+  test("is empty once everything is back as saved, a list by its contents", () => {
+    expect(formChanges(saved, { ...saved, tags: ["a"], policy: { after: 5 } })).toEqual([]);
+  });
+
+  test("keeps that a field was emptied", () => {
+    const changes = stored({ ...saved, policy: undefined });
+    expect(withChanges(saved, changes)).toEqual({ ...saved, policy: undefined });
+    expect(withChanges(saved, changes).policy).toBeUndefined();
+  });
+});
+
 describe("staleAnswerDrafts", () => {
   const key = (agent: string, req: string) => answerDraftKey(agent, req, "other");
   const online = { phase: "online" as const, since: 0 };
   const state = {
     status: { h: online, off: { phase: "offline" as const, since: 0 } },
     hosts: { h: {}, off: {} },
-    agents: { "h::a": { needs: { requestId: "r1" } }, "off::b": {} },
+    agents: { "h::a": { needs: { requestId: "r1" } }, "h::c": { replies: { ask: { requestId: "reply:t2" } } }, "off::b": {} },
   } as unknown as Pick<CoreState, "agents" | "hosts" | "status">;
 
   test("prunes answers whose request is gone from an online host, after a grace period", () => {
     const entries = {
       [key("h::a", "r1")]: { at: 0 },
       [key("h::a", "r0")]: { at: 0 },
+      [key("h::c", "reply:t2")]: { at: 0 },
+      [key("h::c", "reply:t1")]: { at: 0 },
       [key("h::gone", "r9")]: { at: 0 },
       [key("h::a", "r2")]: { at: 99_000 },
       [key("off::b", "r5")]: { at: 0 },
       [draftKey("composer", "h::gone")]: { at: 0 },
     };
-    expect(staleAnswerDrafts(state, entries, 100_000).sort()).toEqual([key("h::a", "r0"), key("h::gone", "r9")].sort());
+    expect(staleAnswerDrafts(state, entries, 100_000).sort()).toEqual([key("h::a", "r0"), key("h::c", "reply:t1"), key("h::gone", "r9")].sort());
   });
 });
 

@@ -1,6 +1,6 @@
 import { type ReactNode, type SyntheticEvent, useState } from "react";
 import { useCore } from "@/core";
-import { BottomSheet, cn, Popover, PopoverContent, PopoverTrigger, Tooltip, useIsMobile } from "@/design";
+import { BottomSheet, cn, ownPress, Popover, PopoverContent, PopoverTrigger, Tooltip, useIsMobile } from "@/design";
 import type { AgentRadar } from "./match";
 import { RadarPanel, sideName } from "./RadarPanel";
 import { useAgentRadar } from "./store";
@@ -63,7 +63,7 @@ export function RadarChip({ agentKey, className, symbol = false }: { agentKey: s
         if (mobile) setOpen(true);
       }}
       onPointerDown={stop}
-      onKeyDown={stop}
+      onKeyDown={ownPress}
       className={cn("focus-ring relative inline-flex max-w-[14rem] min-w-0 shrink touch-hit-tight items-center rounded-full px-1.5 py-px font-mono text-2xs font-bold whitespace-nowrap", TONE[words.tone], className)}
     >
       <span className="truncate">{symbol ? words.symbol : words.label}</span>
@@ -71,7 +71,7 @@ export function RadarChip({ agentKey, className, symbol = false }: { agentKey: s
   );
   const panel: ReactNode = (
     // Its clicks bubble through the portal to the card underneath otherwise.
-    <div onClick={stop} onPointerDown={stop} onKeyDown={stop}>
+    <div onClick={stop} onPointerDown={stop}>
       <RadarPanel agentKey={agentKey} radar={radar} />
     </div>
   );

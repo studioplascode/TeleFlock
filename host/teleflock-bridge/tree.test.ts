@@ -29,6 +29,24 @@ const caption = (id: string, parentId: string | null, reply: string, extra: obje
 const labels = (entries: Entry[]) => Object.fromEntries(buildTree(entries, null).nodes.map(n => [n.id, n.label]));
 
 describe("session tree labels", () => {
+	test("a tree built again shows what changed since: a caption that landed, an entry omp rewrote", () => {
+		const reply = { role: "assistant", content: [{ type: "text", text: "Done" }] };
+		const entries = [user("u", null, "go"), assistant("a", "u", [call("bash", { command: "ls" })]), { ...assistant("b", "a", []), message: reply }];
+		expect(labels(entries)).toEqual({ u: "go", a: "bash ls", b: "Done" });
+		entries.push(caption("s", "a", "Listed files"));
+		reply.content = [{ type: "text", text: "Done, twice" }];
+		expect(labels(entries)).toEqual({ u: "go", a: "Listed files", b: "Done, twice" });
+		expect(labels(entries)).toEqual({ u: "go", a: "Listed files", b: "Done, twice" });
+	});
+
+	test("a huge text is labelled by its start, blanks before it aside", () => {
+		const l = labels([user("u", null, `${" \n".repeat(3_000)}Look at this log:\n${"line of a log\n".repeat(100_000)}`), user("v", "u", `${"x".repeat(119)}  y`)]);
+		expect(l.u).toHaveLength(120);
+		expect(l.u).toStartWith("Look at this log: line of a log");
+		expect(l.u).toEndWith("…");
+		expect(l.v).toBe(`${"x".repeat(119)}…`);
+	});
+
 	test("a text block labels the node, as before", () => {
 		const l = labels([user("u", null, "go"), assistant("a", "u", [{ type: "thinking", thinking: "hm" }, { type: "text", text: "  Fixed\n the   bug " }, call("bash", { command: "ls" })])]);
 		expect(l.u).toBe("go");

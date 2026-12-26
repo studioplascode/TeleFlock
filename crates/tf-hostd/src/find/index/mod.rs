@@ -152,7 +152,7 @@ pub fn start(paths: &Paths, cancel: CancellationToken) {
 
 fn host_busy() -> bool {
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
-    crate::ops::host::load1() > BUSY_PER_CORE * cores
+    crate::ops::health::load1() > BUSY_PER_CORE * cores
 }
 
 impl Index {

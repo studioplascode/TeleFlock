@@ -74,6 +74,15 @@ describe("assignTiles", () => {
     expect(later).toEqual(["h::a", "h::b", "h::c", "h::new-run"]);
   });
 
+  test("the tile a note is being written on stays: not for an agent that needs you, nor when its own is done", () => {
+    const prev = ["h::run", "h::rev-old", "h::rev-new", "h::fresh"];
+    const candidates = [c("h::ask", 0), c("h::run", 1), c("h::rev-new", 2, NOW - 1000), c("h::rev-old", 2, NOW - 1000)];
+    // Its agent went to Done (no candidate any more); the least important of the others makes room.
+    const tiles = assign({ prev, candidates, held: "h::fresh" });
+    expect(tiles).toEqual(["h::run", "h::ask", "h::rev-new", "h::fresh"]);
+    expect(assign({ prev: tiles, candidates })).toEqual(["h::run", "h::ask", "h::rev-new", "h::rev-old"]);
+  });
+
   test("pinned tiles are never displaced", () => {
     const tiles = assign({ pins: ["h::p1", "h::p2", "h::p3", "h::p4"], candidates: [c("h::ask", 0), c("h::p1", 2)] });
     expect(tiles).toEqual(["h::p1", "h::p2", "h::p3", "h::p4"]);

@@ -1,6 +1,7 @@
 //! `host.*` methods: health, model catalog, past sessions + resume, setup checklist + fixes,
-//! activity; plus [`probe_info`] / [`setup_status`] / [`health`] for the state store.
-//! `host.usage` lives in [`crate::ops::usage`], `host.limits` in [`crate::ops::limits`].
+//! activity; plus [`probe_info`] / [`setup_status`] for the state store. `host.health` is measured
+//! in [`crate::ops::health`], `host.usage` lives in [`crate::ops::usage`], `host.limits` in
+//! [`crate::ops::limits`].
 //!
 //! Nothing here mutates omp or herdr configuration or installs anything except [`setup_apply`],
 //! which only runs when a client calls `host.setupApply` with explicit fix ids, and
@@ -12,7 +13,7 @@ use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use tf_proto::{
@@ -27,6 +28,7 @@ use crate::clients::ClientHandle;
 use crate::ops::fs::{home_dir, resolve_path};
 use crate::ops::git::{resolve_bin_all, run_cmd, CmdOut};
 use crate::ops::install;
+use crate::ops::readings::{wait_of, Readings};
 use crate::ops::scope::{self, FIX_HERDR_SCOPE};
 use crate::ops::{herdr_err, to_value, Ctx};
 use crate::paths::Paths;
@@ -45,11 +47,13 @@ const SESSION_COUNT_MAX: u64 = 16 * 1024 * 1024;
 
 pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result<Value, ApiError> {
     match req {
-        // The agents' shares come from the state store's latest health tick (`state::loads`).
-        HostMethod::HostHealthReq(_) => to_value(HostHealth { agents: ctx.state.agent_loads(), ..health() }),
+        HostMethod::HostHealthReq(_) => to_value(health(ctx).await?),
         HostMethod::HostUsage(p) => crate::ops::usage::handle(ctx, p).await,
         HostMethod::HostLimits(p) => to_value(crate::ops::limits::limits(ctx, p.refresh.unwrap_or(false)).await?),
-        HostMethod::HostModels(_) => to_value(models().await?),
+        HostMethod::HostModels(p) => {
+            let (catalog, refreshing) = MODELS.get((), wait_of(p.wait_ms), fetch_models()).await?;
+            to_value(ModelCatalog { refreshing, ..catalog })
+        }
         HostMethod::HostSessions(p) => to_value(sessions(ctx, &p).await?),
         HostMethod::HostResume(p) => to_value(resume(ctx, p).await?),
         HostMethod::HostSetup(_) => to_value(setup_status(ctx).await),
@@ -60,9 +64,9 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         }
         HostMethod::HostWrapped(p) => crate::ops::wrapped::handle(ctx, p).await,
         HostMethod::HostToolsUpdate(_) | HostMethod::HostToolsConfig(_) => crate::ops::tools::handle(ctx, req).await,
-        HostMethod::HostAutoAnswerSet(p) => to_value(crate::autoanswer::set_default(ctx, p)?),
+        HostMethod::HostAutoAnswerSet(p) => to_value(crate::autoanswer::set_default(ctx, p).await?),
         HostMethod::HostAutoAnswerReview(p) => to_value(crate::autoanswer::review(ctx, &client.info().device, p)?),
-        HostMethod::HostAwaySet(p) => to_value(crate::autoanswer::set_away(ctx, &client.info().device, p)?),
+        HostMethod::HostAwaySet(p) => to_value(crate::autoanswer::set_away(ctx, &client.info().device, p).await?),
         HostMethod::HostAutoResume(_) => to_value(crate::recovery::config()?),
         HostMethod::HostAutoResumeSet(p) => to_value(crate::recovery::set_config(p.enabled, p.bring_back)?),
         HostMethod::HostRefusalFallback(_) => to_value(crate::refusal::config()?),
@@ -70,8 +74,10 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         HostMethod::HostAgentTools(_) => to_value(crate::agent_tools::config()?),
         HostMethod::HostAgentToolsSet(p) => to_value(crate::agent_tools::set_config(&p)?),
         HostMethod::HostAgentMesh(_) => to_value(crate::mesh::view(ctx).await?),
-        HostMethod::HostRepliesSet(p) => to_value(crate::replies::set_enabled(ctx, p)?),
-        HostMethod::HostClientSettings(_) | HostMethod::HostClientSettingsPut(_) | HostMethod::HostClientSettingsForget(_) => crate::client_settings::handle(req).await,
+        HostMethod::HostRepliesSet(p) => to_value(crate::replies::set_enabled(ctx, p).await?),
+        HostMethod::HostClientSettings(_) | HostMethod::HostClientSettingsPut(_) | HostMethod::HostClientSettingsForget(_) | HostMethod::HostClientSettingsLeave(_) => {
+            crate::client_settings::handle(req, client.info().device.clone()).await
+        }
         HostMethod::HostHerdrRestart(_) | HostMethod::HostHerdrLoad(_) | HostMethod::HostHerdrConfig(_) => {
             crate::herdr_health::handle(ctx, req).await
         }
@@ -147,150 +153,19 @@ pub(crate) fn omp_message(out: &CmdOut) -> String {
 
 // ───────────────────────────── health ─────────────────────────────
 
-/// CPU, memory, disk and uptime of the host. CPU% is measured against the previous call
-/// (the first call measures a 100 ms window). Cheap; call it every few seconds.
-pub fn health() -> HostHealth {
-    platform::health()
-}
-
-/// The host's 1-minute load average (`HostHealth::load1`), on its own: no CPU sample is taken.
-pub fn load1() -> f32 {
-    platform::load1()
-}
-
-#[cfg(target_os = "linux")]
-mod platform {
-    use super::*;
-
-    /// (busy, total) jiffies of the previous sample.
-    static LAST: LazyLock<Mutex<Option<(u64, u64)>>> = LazyLock::new(|| Mutex::new(None));
-
-    fn cpu_times() -> Option<(u64, u64)> {
-        let stat = std::fs::read_to_string("/proc/stat").ok()?;
-        let line = stat.lines().next()?.strip_prefix("cpu ")?;
-        let v: Vec<u64> = line.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-        if v.len() < 4 {
-            return None;
-        }
-        // user nice system idle iowait irq softirq steal (guest* already in user/nice)
-        let idle = v[3] + v.get(4).copied().unwrap_or(0);
-        let total: u64 = v.iter().take(8).sum();
-        Some((total - idle, total))
+/// The state store's latest sample while its ticks keep that fresh; right after a client connects,
+/// before the first one, a sample of its own (without the agents' shares).
+async fn health(ctx: &Ctx) -> Result<HostHealth, ApiError> {
+    if let Some(health) = ctx.state.health() {
+        return Ok(health);
     }
-
-    fn cpu_pct() -> f32 {
-        let mut last = LAST.lock().unwrap_or_else(|p| p.into_inner());
-        let prev = match *last {
-            Some(p) => p,
-            None => {
-                let first = cpu_times().unwrap_or((0, 0));
-                std::thread::sleep(Duration::from_millis(100));
-                first
-            }
-        };
-        let Some(now) = cpu_times() else { return 0.0 };
-        *last = Some(now);
-        let dt = now.1.saturating_sub(prev.1);
-        if dt == 0 {
-            return 0.0;
-        }
-        (now.0.saturating_sub(prev.0) as f32 / dt as f32 * 100.0).clamp(0.0, 100.0)
-    }
-
-    pub(crate) fn meminfo(text: &str) -> (u64, u64) {
-        let field = |name: &str| -> u64 {
-            text.lines()
-                .find_map(|l| l.strip_prefix(name))
-                .and_then(|r| r.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-                .unwrap_or(0)
-                * 1024
-        };
-        let total = field("MemTotal:");
-        let avail = field("MemAvailable:");
-        (total.saturating_sub(avail), total)
-    }
-
-    fn disk(path: &Path) -> (u64, u64) {
-        use std::os::unix::ffi::OsStrExt;
-        let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else { return (0, 0) };
-        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
-        // SAFETY: `c` is a valid NUL-terminated path and `st` a properly sized out-param.
-        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
-            return (0, 0);
-        }
-        let frag = st.f_frsize as u64;
-        (st.f_bavail as u64 * frag, st.f_blocks as u64 * frag)
-    }
-
-    pub fn load1() -> f32 {
-        std::fs::read_to_string("/proc/loadavg").ok().and_then(|s| s.split_whitespace().next()?.parse().ok()).unwrap_or(0.0)
-    }
-
-    pub fn health() -> HostHealth {
-        let load1 = load1();
-        let (mem_used, mem_total) = std::fs::read_to_string("/proc/meminfo").map(|s| meminfo(&s)).unwrap_or((0, 0));
-        let uptime_s = std::fs::read_to_string("/proc/uptime").ok().and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok()).unwrap_or(0.0) as u64;
-        let (disk_free, disk_total) = disk(&home_dir());
-        HostHealth {
-            at: crate::util::now_ms(),
-            cpu_pct: cpu_pct(),
-            cores: std::thread::available_parallelism().map(|n| n.get() as u32).unwrap_or(1),
-            load1,
-            mem_used,
-            mem_total,
-            disk_free,
-            disk_total,
-            uptime_s,
-            // Filled by the state store's health tick (per-agent loads).
-            agents: Vec::new(),
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-mod platform {
-    use super::*;
-    use sysinfo::{CpuRefreshKind, Disks, MemoryRefreshKind, RefreshKind, System};
-
-    static SYS: LazyLock<Mutex<(System, bool)>> = LazyLock::new(|| {
-        Mutex::new((
-            System::new_with_specifics(RefreshKind::nothing().with_cpu(CpuRefreshKind::nothing().with_cpu_usage()).with_memory(MemoryRefreshKind::everything())),
-            false,
-        ))
-    });
-
-    pub fn load1() -> f32 {
-        System::load_average().one as f32
-    }
-
-    pub fn health() -> HostHealth {
-        let mut guard = SYS.lock().unwrap_or_else(|p| p.into_inner());
-        let (sys, primed) = &mut *guard;
-        if !*primed {
-            sys.refresh_cpu_usage();
-            std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL.max(Duration::from_millis(100)));
-            *primed = true;
-        }
-        sys.refresh_cpu_usage();
-        sys.refresh_memory();
-        let home = home_dir();
-        let disks = Disks::new_with_refreshed_list();
-        // The disk holding the home directory (longest matching mount point).
-        let disk = disks.list().iter().filter(|d| home.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len());
-        HostHealth {
-            at: crate::util::now_ms(),
-            cpu_pct: sys.global_cpu_usage().clamp(0.0, 100.0),
-            cores: sys.cpus().len().max(1) as u32,
-            load1: System::load_average().one as f32,
-            mem_used: sys.used_memory(),
-            mem_total: sys.total_memory(),
-            disk_free: disk.map(|d| d.available_space()).unwrap_or(0),
-            disk_total: disk.map(|d| d.total_space()).unwrap_or(0),
-            uptime_s: System::uptime(),
-            // Filled by the state store's health tick (per-agent loads).
-            agents: Vec::new(),
-        }
-    }
+    let work = ctx.state.work_folders();
+    let measure = move || {
+        let mut host = crate::ops::health::Sampler::default();
+        host.look(&work);
+        host.sample()
+    };
+    tokio::task::spawn_blocking(measure).await.map_err(join_err)
 }
 
 // ───────────────────────────── read-only SQLite (omp's databases) ─────────────────────────────
@@ -328,24 +203,16 @@ fn uri_path(p: &Path) -> String {
 
 // ───────────────────────────── models ─────────────────────────────
 
-static MODELS: LazyLock<tokio::sync::Mutex<Option<(Instant, ModelCatalog)>>> = LazyLock::new(|| tokio::sync::Mutex::new(None));
+static MODELS: LazyLock<Readings<(), ModelCatalog>> = LazyLock::new(|| Readings::new(MODELS_TTL, 1));
 
-/// omp's model catalog and role bindings, cached for five minutes (concurrent callers
-/// share one fetch).
+/// omp's model catalog and role bindings, read at most five minutes ago.
 pub async fn models() -> Result<ModelCatalog, ApiError> {
-    let mut cache = MODELS.lock().await;
-    if let Some((at, cat)) = cache.as_ref()
-        && at.elapsed() < MODELS_TTL {
-            return Ok(cat.clone());
-        }
-    let cat = fetch_models().await?;
-    *cache = Some((Instant::now(), cat.clone()));
-    Ok(cat)
+    Ok(MODELS.get((), None, fetch_models()).await?.0)
 }
 
-/// Drops the cached catalog (next `host.models` re-fetches).
-pub async fn invalidate_models() {
-    *MODELS.lock().await = None;
+/// An account or a role changed: no catalog read before is answered any more.
+pub fn invalidate_models() {
+    MODELS.forget(&());
 }
 
 fn omp_missing() -> ApiError {
@@ -373,7 +240,7 @@ async fn fetch_models() -> Result<ModelCatalog, ApiError> {
     };
     let value = |r: Result<Value, ApiError>| r.ok().and_then(|v| v.get("value").cloned()).unwrap_or(Value::Null);
     let (roles, preset) = with_preset(value(roles), &value(preset), &value(presets));
-    Ok(ModelCatalog { models: list.iter().filter_map(parse_model).collect(), roles: parse_roles(&roles), preset })
+    Ok(ModelCatalog { models: list.iter().filter_map(parse_model).collect(), roles: parse_roles(&roles), preset, refreshing: false })
 }
 
 /// `modelRoles` as a new omp ≥ 19.6.1 session runs them on the default preset `preset` (a name in
@@ -412,16 +279,17 @@ async fn omp_config_get(bin: &Path, key: &str) -> Result<Value, ApiError> {
 
 /// Headless `omp --mode rpc --no-ui` → `get_available_models` (no LLM call, no session).
 async fn rpc_models(bin: &Path) -> Result<Vec<Value>, ApiError> {
-    let mut child = tokio::process::Command::new(bin)
-        .args(["--mode", "rpc", "--no-ui", "--no-session", "--no-extensions", "--no-skills", "--no-tools"])
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["--mode", "rpc", "--no-ui", "--no-session", "--no-extensions", "--no-skills", "--no-tools"])
         .current_dir(std::env::temp_dir())
         .env("NO_COLOR", "1")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| ApiError::new("omp_error", format!("spawn omp rpc: {e}")))?;
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let mut child = cmd.spawn().map_err(|e| ApiError::new("omp_error", format!("spawn omp rpc: {e}")))?;
     let mut stdin = child.stdin.take().ok_or_else(|| ApiError::new("internal", "rpc stdin"))?;
     let stdout = child.stdout.take().ok_or_else(|| ApiError::new("internal", "rpc stdout"))?;
     let work = async {
@@ -451,8 +319,9 @@ fn thinking_level(s: &str) -> Option<ThinkingLevel> {
     serde_json::from_value(Value::String(s.to_string())).ok()
 }
 
-/// One model from RPC `get_available_models` (`thinking: {mode, efforts}`) or
-/// `omp models --json` (`thinking: Effort[] | null`).
+/// One model from RPC `get_available_models` (`thinking: {mode, efforts, requiresEffort?, …}`) or
+/// `omp models --json` (`thinking: Effort[] | null`). `off` is among its levels unless omp says the
+/// model can't stop thinking (its `canTurnThinkingOff`; omp ≥ 19.8.8 offers no Off there either).
 pub(crate) fn parse_model(v: &Value) -> Option<ModelInfo> {
     let provider = v.get("provider")?.as_str()?.to_string();
     let id = v.get("id")?.as_str()?.to_string();
@@ -462,9 +331,13 @@ pub(crate) fn parse_model(v: &Value) -> Option<ModelInfo> {
         Some(Value::Object(o)) => o.get("efforts").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter_map(thinking_level).collect()).unwrap_or_default(),
         _ => vec![],
     };
+    let told = |key: &str| v.get("thinking").and_then(|t| t.get(key)).and_then(Value::as_bool) == Some(true);
+    let always_thinks = told("requiresEffort") && !told("suppressWhenOff");
     let mut thinking = Vec::new();
     if reasoning || !efforts.is_empty() {
-        thinking.push(ThinkingLevel::Off);
+        if !always_thinks {
+            thinking.push(ThinkingLevel::Off);
+        }
         thinking.extend(efforts.into_iter().filter(|l| *l != ThinkingLevel::Off));
     }
     Some(ModelInfo {
@@ -1467,21 +1340,6 @@ mod tests {
     }
 
     #[test]
-    fn health_is_sane() {
-        let h = health();
-        assert!(h.cores >= 1 && h.mem_total > 0 && h.mem_used <= h.mem_total);
-        assert!(h.disk_total >= h.disk_free && h.cpu_pct >= 0.0 && h.cpu_pct <= 100.0);
-        assert!(h.uptime_s > 0);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn meminfo_parse() {
-        let (used, total) = platform::meminfo("MemTotal:       1000 kB\nMemFree:  10 kB\nMemAvailable:    250 kB\n");
-        assert_eq!((used, total), (750 * 1024, 1000 * 1024));
-    }
-
-    #[test]
     fn a_default_preset_decides_the_roles_it_sets() {
         let roles = serde_json::json!({"default": "a/d", "smol": "a/s", "plan": "a/p"});
         let presets = serde_json::json!({"cheap": {"modelRoles": {"default": "b/d:low", "plan": null}, "defaultThinkingLevel": "low"}});
@@ -1503,6 +1361,13 @@ mod tests {
         assert_eq!(m.label.as_deref(), Some("GPT-6 Luna"));
         assert_eq!(m.thinking, vec![ThinkingLevel::Off, ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High, ThinkingLevel::Xhigh, ThinkingLevel::Max]);
         assert_eq!(m.context_window, Some(272000));
+        let always = |more: serde_json::Value| {
+            let mut t = serde_json::json!({"mode":"anthropic-adaptive","efforts":["low","high"],"requiresEffort":true});
+            t.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            parse_model(&serde_json::json!({"provider":"anthropic","id":"claude-opus-5-6","reasoning":true,"thinking":t})).unwrap().thinking
+        };
+        assert_eq!(always(serde_json::json!({})), vec![ThinkingLevel::Low, ThinkingLevel::High], "it can't stop thinking");
+        assert_eq!(always(serde_json::json!({"suppressWhenOff":true}))[0], ThinkingLevel::Off);
         let cli = serde_json::json!({"provider":"anthropic","id":"claude-3-5-sonnet-20240620","name":"Claude Sonnet 3.5","reasoning":false,"thinking":null,"contextWindow":200000});
         assert!(parse_model(&cli).unwrap().thinking.is_empty());
         let roles = parse_roles(&serde_json::json!({"tiny":"a/b:low","designer":"x/y","default":"anthropic/claude-opus-5-5:max","plan":"p/q"}));

@@ -2,7 +2,7 @@ import { Lock, Send } from "lucide-react";
 import { useEffect, useState } from "react";
 import { core, parseAgentKey, useAgent } from "@/core";
 import type { Delivery, SecretList } from "@/core/gen";
-import { Button, cn, DialogContent, Field, Input } from "@/design";
+import { Button, cn, DialogContent, Field, Input, useIsMobile } from "@/design";
 import { haptic } from "@/features/shell/haptics";
 import { hostCall, usePending } from "../api";
 import { SecretField } from "./SecretField";
@@ -15,6 +15,7 @@ import { MASKING_TEXT, replacedName, secretNameError, secretValueError } from ".
  * dialog's state only; it is gone when the dialog closes.
  */
 export function SecretSendContent({ agentKey, close }: { agentKey: string; close(): void }) {
+  const mobile = useIsMobile();
   const { hostId, agentId } = parseAgentKey(agentKey);
   const agent = useAgent(agentKey);
   const working = agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null;
@@ -60,7 +61,7 @@ export function SecretSendContent({ agentKey, close }: { agentKey: string; close
     >
       <div className="flex flex-col gap-4">
         <Field label="Name" hint={replaces ? `replaces ${replaces}` : undefined} error={tried ? (nameError ?? undefined) : undefined}>
-          {(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. STAGING_DB_PASSWORD" autoComplete="off" spellCheck={false} className="font-mono" autoFocus invalid={tried && !!nameError} />}
+          {(id) => <Input id={id} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. STAGING_DB_PASSWORD" autoComplete="off" spellCheck={false} className="font-mono" autoFocus={!mobile} invalid={tried && !!nameError} />}
         </Field>
         <Field label="Value" error={tried ? (valueError ?? undefined) : undefined}>
           {(id) => <SecretField id={id} value={value} onChange={setValue} multiline={multiline} onSubmit={() => void send()} />}

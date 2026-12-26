@@ -8,4 +8,13 @@ btwId: string,
 /**
  * Turn index in the conversation: 0 is the first question, then one per follow-up.
  */
-turn: number, };
+turn: number, 
+/**
+ * An aside that waits its turn: `turn` of `btw_id` is still being answered.
+ */
+queued?: boolean, 
+/**
+ * An aside the agent's run ended before: omp sent it to the agent as an ordinary message
+ * (`btw_id` is empty).
+ */
+toAgent?: boolean, };

@@ -243,18 +243,20 @@ export function retryToast(r: RetryResult, why: string): { title: string; descri
 
 // ───────────────── omp's F5 from a menu, and mid-request (`OmpInfo.retryable`, `OmpInfo.requestRestart`) ─────────────────
 
-/** What the F5 helpers read of an agent (an `AgentView` has it). */
+/** What the F5 helpers read of an agent (an `AgentView` has it; its newest event is its beat's, `lastEventAt`). */
 export interface F5Facts {
   column: string;
   needs?: unknown;
   autoResume?: unknown;
   parked?: unknown;
-  live?: { lastEventAt?: number; tool?: { name: string } };
+  live?: { tool?: { name: string } };
   omp?: { link: string; retryable?: boolean; requestRestart?: boolean; request?: RequestTrace; retry?: unknown; compaction?: unknown; jobs?: { waiting?: unknown }; turnStartedAt?: number };
 }
 
-/** Silence from which a session offers to restart its request in flight: omp's connection line warns from 30 s without data. */
+/** Silence from which a menu offers to restart a session's request in flight: omp's connection line warns from 30 s without data. */
 export const STALL_AFTER_MS = 30_000;
+/** How long omp waits before it says what a request does, where its setting for that can't be read (omp's default). */
+export const LINE_AFTER_MS = 60_000;
 
 /** When a request's current attempt went out: the request itself, or the end of its last retry's wait (ahead while that wait runs). */
 export function attemptStartedAt(r: RequestTrace): number {
@@ -270,24 +272,42 @@ export function attemptStartedAt(r: RequestTrace): number {
  * restarts it. An older bridge has only the agent's last event, which a model thinking unseen does not move. Undefined
  * otherwise.
  */
-export function stalledSince(a: F5Facts | undefined): number | undefined {
+export function requestSilentSince(a: F5Facts | undefined, lastEventAt: number | undefined): number | undefined {
   const omp = a?.omp;
   if (!a || !omp?.requestRestart || omp.link !== "live" || a.column !== "running") return undefined;
   if (a.needs || a.autoResume || a.parked || a.live?.tool || omp.compaction || omp.retry || omp.jobs?.waiting) return undefined;
   const r = omp.request;
-  if (!r) return a.live?.lastEventAt ?? omp.turnStartedAt;
+  if (!r) return lastEventAt ?? omp.turnStartedAt;
   return r.restarting ? undefined : (r.lastFrameAt ?? r.response?.at ?? attemptStartedAt(r));
 }
 
 /**
- * What a menu (card, sidebar row) offers as omp's F5 for the agent: `resume` its failed or stopped turn (the host says
- * there is one, `OmpInfo.retryable`), `restart` the request that sent nothing for `STALL_AFTER_MS`, or nothing (an
- * auto-resume ticket offers Resume now itself).
+ * When the session warns that its request is stalled: once the connection gave no sign of life for as long as omp waits
+ * with its line. A ping is one: some models think for minutes without a word (Claude Opus 5.6), and a restart throws
+ * their thoughts away. Never where omp can't see the provider's stream (`RequestTrace.untraced`): there no data is no news.
  */
-export function f5Offer(a: F5Facts | undefined, now: number): "resume" | "restart" | null {
-  if (!a?.omp || a.omp.link !== "live" || a.autoResume || a.needs || a.parked) return null;
-  if (a.column !== "running") return a.omp.retryable === true ? "resume" : null;
-  const since = stalledSince(a);
+export function stallsAt(a: F5Facts | undefined, lastEventAt: number | undefined): number | undefined {
+  const since = requestSilentSince(a, lastEventAt);
+  const r = a?.omp?.request;
+  if (since === undefined || r?.untraced) return undefined;
+  return Math.max(since, r?.lastPingAt ?? 0) + Math.max(STALL_AFTER_MS, r?.lineAfterMs ?? LINE_AFTER_MS);
+}
+
+/**
+ * Whether omp can resume the agent's failed or stopped turn: the host says there is one (`OmpInfo.retryable`). Not beside
+ * an auto-resume ticket, which offers Resume now itself.
+ */
+export function canResumeTurn(a: F5Facts): boolean {
+  return a.omp?.link === "live" && a.omp.retryable === true && a.column !== "running" && !a.autoResume && !a.needs && !a.parked;
+}
+
+/**
+ * What a menu (card, sidebar row) offers as omp's F5 for the agent: `resume` its failed or stopped turn
+ * (`canResumeTurn`), `restart` the request that sent nothing for `STALL_AFTER_MS`, or nothing.
+ */
+export function f5Offer(a: F5Facts | undefined, lastEventAt: number | undefined, now: number): "resume" | "restart" | null {
+  if (a && canResumeTurn(a)) return "resume";
+  const since = requestSilentSince(a, lastEventAt);
   return since !== undefined && now - since >= STALL_AFTER_MS ? "restart" : null;
 }
 
@@ -297,8 +317,8 @@ export function answerText(a: RequestResponse): string {
 }
 
 /**
- * The stall strip's line: "No data from the provider for 45s". omp's trace names the provider, tells a request nobody
- * answered yet ("No answer from Claude for 45s"), and `ping`: the connection's last sign of life since, "last ping 3s ago".
+ * The stall strip's line: "No data from the provider for 1:05". omp's trace names the provider, tells a request nobody
+ * answered yet ("No answer from Claude for 1:05"), and `ping`: the connection's last sign of life since, "last ping 1:01 ago".
  */
 export function stallText(silentMs: number, r?: RequestTrace, now = 0): { text: string; ping?: string } {
   if (!r) return { text: `No data from the provider for ${formatElapsed(silentMs)}` };
@@ -320,7 +340,7 @@ export function stallDetail(silentMs: number, r?: RequestTrace, now = 0): string
       : r.response
         ? `${who} took the request (${answerText(r.response)}) and has sent nothing for ${formatElapsed(silentMs)}.`
         : `omp sent the request ${formatElapsed(silentMs)} ago and ${who} has not answered yet.`;
-  return stallText(silentMs, r, now).ping ? [silence, "Pings still arrive: the connection is up, and the model may just be slow.", restart] : [silence, restart];
+  return stallText(silentMs, r, now).ping ? [silence, "Its pings stopped too: the connection looks dead.", restart] : [silence, restart];
 }
 
 /** The toast after Don't auto-resume / Don't auto-continue: the ticket stays, waiting for a hand. */

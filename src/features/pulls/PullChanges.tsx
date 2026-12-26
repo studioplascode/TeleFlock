@@ -1,7 +1,7 @@
 import { AnimatePresence } from "motion/react";
 import { PanelLeftClose, PanelLeftOpen, RefreshCw, TriangleAlert } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { core, draftKey } from "@/core";
+import { core } from "@/core";
 import type { Forge, PullRequest } from "@/core/gen";
 import { Button, Chip, EmptyState, IconButton, Tooltip, cn } from "@/design";
 import { DiffBody, DiffControls, DiffFilesRail, DiffSkeleton, MobileFilePage, ViewedProgress, useDiffKeys, useDiffReview } from "@/features/review/DiffPane";
@@ -60,7 +60,6 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
       return true;
     },
   });
-  const filterKey = draftKey("pulls.fileFilter", hostId, `${setId}#${pr.number}`);
   const files = review.files;
 
   if (diff.error)
@@ -97,7 +96,7 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
           <ViewedProgress done={review.viewed.size} total={files.length} />
         </div>
         {diff.data.truncated && <Chip tone="needs-you">Patch truncated: very large diff</Chip>}
-        <FileTree files={files} collapsed={review.collapsed} viewed={review.viewed} onSelect={review.jump} filterKey={filterKey} comfortable className="min-h-0 flex-1" />
+        <FileTree files={files} collapsed={review.collapsed} viewed={review.viewed} onSelect={review.jump} filter={review.filter} onFilter={review.setFilter} comfortable className="min-h-0 flex-1" />
       </div>
     );
   }
@@ -126,7 +125,7 @@ export function PullChanges({ hostId, setId, pr, forge, mobile, keys }: { hostId
         </Tooltip>
       </div>
       <div className="flex min-h-0 flex-1 gap-3">
-        <AnimatePresence initial={false}>{filesRail && <DiffFilesRail review={review} filterRef={filterRef} filterKey={filterKey} />}</AnimatePresence>
+        <AnimatePresence initial={false}>{filesRail && <DiffFilesRail review={review} filterRef={filterRef} />}</AnimatePresence>
         <div className="min-h-0 min-w-0 flex-1">
           <DiffBody review={review} markdown={markdown} media={media} busy={diff.loading} />
         </div>

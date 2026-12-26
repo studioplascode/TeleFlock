@@ -7,8 +7,8 @@
 use serde::Deserialize as _;
 use serde_json::Value;
 use tf_proto::{
-    AskQuestion, AskView, BashView, ContextUsage, DiffView, FileDiff, FileStatus, ImageView, PresentKind, PresentedArtifact, Presenter, ReadView,
-    SearchHit, SearchView, ShellScript, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolCommand,
+    AskNote, AskQuestion, AskView, BashView, ContextUsage, DiffView, FileDiff, FileStatus, ImageView, PresentKind, PresentedArtifact, Presenter, ReadView,
+    SearchHit, SearchView, ShellScript, Subagent, SubagentStatus, TaskView, TodoPhase, TodoStatus, TodoTask, TodoView, ToolCommand, ToolJob,
     ToolStatus, ToolView, WebSource, WebView,
 };
 
@@ -40,16 +40,26 @@ pub(crate) fn reply_write(name: &str, args: &Value) -> Option<bool> {
     }
 }
 
-/// What omp calls a tool command: `server/tool` for an MCP tool (`mcp__<server>_<tool>`), else its name.
-fn command_label(name: &str) -> String {
-    name.strip_prefix("mcp__").and_then(|rest| rest.split_once('_')).map_or_else(|| name.to_owned(), |(server, tool)| format!("{server}/{tool}"))
+/// What omp calls an MCP tool: `server/tool`, by the names its result carries (`serverName`,
+/// `mcpToolName`), else as its own name reads (`mcp__<server>_<tool>`: up to the first `_`). The
+/// command of a server with many tools (`mcp-<server>`, omp ≥ 19.8), where it ran none of them, is
+/// that server's. None for any other tool.
+pub(crate) fn mcp_label(name: &str, details: Option<&Value>) -> Option<String> {
+    if let Some(server) = name.strip_prefix("mcp-") {
+        return Some(clip(&format!("{server} MCP"), 200));
+    }
+    let rest = name.strip_prefix("mcp__")?;
+    let told = details.and_then(|d| Some((non_empty(d, "serverName")?, non_empty(d, "mcpToolName")?)));
+    told.or_else(|| rest.split_once('_')).map(|(server, tool)| clip(&format!("{server}/{tool}"), 200))
 }
 
-/// Whether `command` is one simple invocation of `tool` (omp's `isSoleInvocation`): no pipes,
-/// lists, redirections or substitutions outside single quotes.
+/// Whether `command` is one simple invocation of `tool` (omp's `isSoleInvocation`), or of an MCP
+/// tool through its server's command (`mcp-github issues list …`, omp ≥ 19.8): no pipes, lists,
+/// redirections or substitutions outside single quotes.
 fn sole_invocation(command: &str, tool: &str) -> bool {
     let line = command.trim();
-    if line != tool && !line.starts_with(&format!("{tool} ")) && !line.starts_with(&format!("{tool}\t")) {
+    let program = line.split([' ', '\t']).next().unwrap_or(line);
+    if program != tool && !(program.starts_with("mcp-") && tool.starts_with("mcp__")) {
         return false;
     }
     let mut quote: Option<char> = None;
@@ -103,7 +113,7 @@ fn tool_commands(command: &str, details: Option<&Value>, output: &str) -> Option
                 let result = serde_json::json!({ "content": content, "details": d.get("inner").cloned().unwrap_or(Value::Null) });
                 view(&tool, &args, Some(&result), Some(exit_code != 0))
             };
-            Some(ToolCommand { label: command_label(&tool), tool, help, exit_code, args, view, sole: sole.then_some(true), mcp })
+            Some(ToolCommand { label: mcp_label(&tool, d.get("inner")).unwrap_or_else(|| tool.clone()), tool, help, exit_code, args, view, sole: sole.then_some(true), mcp })
         })
         .collect::<Vec<_>>();
     (!commands.is_empty()).then_some(commands)
@@ -156,6 +166,7 @@ fn first_string_arg(args: &Value) -> Option<String> {
 pub(crate) fn title(name: &str, args: &Value) -> String {
     let t = match name {
         "bash" => non_empty(args, "command").map(|c| clip(first_line(c), 160)),
+        "write" if super::settings::setting_write(args).is_some() => super::settings::setting_write(args).map(|c| c.path),
         "read" | "write" => non_empty(args, "path").map(str::to_owned),
         "edit" | "ast_edit" => edit_path(args),
         "grep" | "ast_grep" => non_empty(args, "pattern").map(|p| match non_empty(args, "path") {
@@ -245,14 +256,35 @@ fn plain_text(html: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What to call a tool where its name isn't it ([`ToolItem::label`](tf_proto::ToolItem)).
+pub(crate) fn call_label(name: &str, args: &Value, details: Option<&Value>) -> Option<String> {
+    let resource = name == "read" && s(args, "path").is_some_and(|p| p.starts_with("mcp://"));
+    if resource { Some("MCP resource".into()) } else { mcp_label(name, details) }
+}
+
 /// Liveness label, e.g. `bun test src/board` or `edit src/App.tsx`.
-pub(crate) fn label(name: &str, _args: &Value, title: &str) -> String {
+pub(crate) fn label(name: &str, args: &Value, title: &str) -> String {
     match name {
         "bash" => clip(title, 80),
         "video_read" => clip(&format!("Video read {title}"), 80),
-        _ if title == name => name.to_owned(),
-        _ => clip(&format!("{name} {title}"), 80),
+        "write" if super::settings::setting_write(args).is_some() => clip(&format!("Setting {title}"), 80),
+        _ => {
+            let shown = call_label(name, args, None).unwrap_or_else(|| name.to_owned());
+            if title == name { shown } else { clip(&format!("{shown} {title}"), 80) }
+        }
     }
+}
+
+/// The background jobs a call left running (`details.backgroundJobs` of a bash or eval call), and
+/// the one omp made of an eval call itself (`details.async`).
+pub(crate) fn jobs(name: &str, details: Option<&Value>) -> Option<Vec<ToolJob>> {
+    let d = details.filter(|_| matches!(name, "bash" | "eval"))?;
+    let own = d.get("async").filter(|job| name == "eval" && s(job, "state") == Some("running")).and_then(|job| non_empty(job, "jobId"));
+    let left = arr(d, "backgroundJobs").iter().filter_map(|job| {
+        Some(ToolJob { id: non_empty(job, "id")?.to_owned(), label: non_empty(job, "label").map(|l| clip(first_line(l), 200)) })
+    });
+    let jobs: Vec<ToolJob> = own.map(|id| ToolJob { id: id.to_owned(), label: None }).into_iter().chain(left).collect();
+    (!jobs.is_empty()).then_some(jobs)
 }
 
 pub(crate) fn status(_name: &str, text: &str, _details: Option<&Value>, is_error: bool) -> ToolStatus {
@@ -267,6 +299,13 @@ pub(crate) fn status(_name: &str, text: &str, _details: Option<&Value>, is_error
     } else {
         ToolStatus::Error
     }
+}
+
+/// The todo list a `todo` call left the session with (omp's `committedTodoPhases`); none for one
+/// that failed or only looked.
+pub(crate) fn todo_change(name: &str, details: Option<&Value>, is_error: bool) -> Option<Vec<TodoPhase>> {
+    let changed = !is_error && details.is_some_and(|d| s(d, "op") != Some("view"));
+    todo_phases(name, details).filter(|_| changed)
 }
 
 pub(crate) fn todo_phases(name: &str, details: Option<&Value>) -> Option<Vec<TodoPhase>> {
@@ -403,6 +442,8 @@ pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: O
             };
             (!files.is_empty()).then_some(ToolView::Diff(DiffView { files }))
         }
+        // A setting (`super::settings`), or a word to a background job: no file.
+        "write" if super::settings::setting_write(args).is_some() || s(args, "path").is_some_and(|p| p.starts_with("proc://")) => None,
         "write" => {
             let path = non_empty(args, "path")?.to_owned();
             let content = s(args, "content").unwrap_or("");
@@ -513,17 +554,24 @@ pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: O
         }
         "ask" if args.get("html").is_some_and(Value::is_string) => {
             // omp ≥ 18.18's form ask: its result's `details.answers` (omp's `formAnswers`), each
-            // field's question and its answer as omp shows it (option labels, the typed text).
+            // field's question and its answer as omp shows it (option labels, the typed text), and
+            // `details.notes`, on its options or a deck's card.
             let answers = details.map(|d| arr(d, "answers")).unwrap_or(&[]);
             if answers.is_empty() {
                 return None;
             }
+            let notes = details.map(|d| arr(d, "notes")).unwrap_or(&[]);
             let questions = answers
                 .iter()
                 .map(|a| AskQuestion {
                     question: non_empty(a, "question").or_else(|| s(a, "name")).unwrap_or("").to_owned(),
                     options: Vec::new(),
                     answer: non_empty(a, "answer").map(str::to_owned),
+                    notes: notes
+                        .iter()
+                        .filter(|n| s(n, "name") == s(a, "name") && s(n, "question") == s(a, "question"))
+                        .filter_map(|n| Some(AskNote { option: s(n, "option").unwrap_or("").to_owned(), text: non_empty(n, "text")?.to_owned() }))
+                        .collect(),
                 })
                 .collect();
             Some(ToolView::Ask(AskView { questions }))
@@ -547,6 +595,7 @@ pub(crate) fn view(name: &str, args: &Value, result: Option<&Value>, is_error: O
                         options: arr(q, "options").iter().filter_map(|o| s(o, "label").or_else(|| o.as_str())).map(str::to_owned).collect(),
                         answer: res.and_then(ask_answer),
                         question,
+                        notes: Vec::new(),
                     }
                 })
                 .collect();
@@ -593,6 +642,18 @@ fn ask_answer(r: &Value) -> Option<String> {
     }
 }
 
+/// What a subagent does by omp's `AgentProgress`, and between two of its calls what it did last, as
+/// omp's own lists show it: its intent, else the call that runs or ended last, else its last output.
+pub(super) fn activity(p: &Value) -> Option<String> {
+    let call = |tool: Option<&str>, args: Option<&str>| tool.map(|t| format!("{t} {}", args.unwrap_or("")).trim().to_owned());
+    non_empty(p, "currentToolIntent")
+        .or_else(|| non_empty(p, "lastIntent"))
+        .map(str::to_owned)
+        .or_else(|| call(non_empty(p, "currentTool"), s(p, "currentToolArgs")))
+        .or_else(|| arr(p, "recentTools").first().and_then(|last| call(non_empty(last, "tool"), s(last, "args"))))
+        .or_else(|| arr(p, "recentOutput").last().and_then(Value::as_str).map(|o| clip(o, 120)))
+}
+
 fn progress_agent(p: &Value) -> Subagent {
     let status = match s(p, "status") {
         Some("completed") => SubagentStatus::Done,
@@ -603,17 +664,14 @@ fn progress_agent(p: &Value) -> Subagent {
     Subagent {
         id: s(p, "id").unwrap_or("").to_owned(),
         name: s(p, "id").or_else(|| s(p, "agent")).unwrap_or("").to_owned(),
-        description: non_empty(p, "assignment").or_else(|| non_empty(p, "description")).map(|d| clip(d, 300)),
+        description: non_empty(p, "assignment").or_else(|| non_empty(p, "description")).map(|d| clip(d, super::TASK_SHOWN)),
         status,
         started_at: None,
         ended_at: None,
         cost_usd: f(p, "cost"),
         tokens: u(p, "tokens"),
         model: non_empty(p, "resolvedModel").map(str::to_owned),
-        line: non_empty(p, "currentToolIntent")
-            .or_else(|| non_empty(p, "lastIntent"))
-            .map(str::to_owned)
-            .or_else(|| arr(p, "recentOutput").last().and_then(Value::as_str).map(|o| clip(o, 120))),
+        line: activity(p),
         completion_pct: completion_pct(p, status),
         // When the estimate changed: the replica knows (`Replica::tool_view`).
         completion_at: None,
@@ -746,6 +804,17 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn a_subagent_between_two_calls_still_says_what_it_did_last() {
+        let said = |p: Value| activity(&p);
+        let ended = json!([{ "tool": "bash", "args": "cargo test -p tf-collab" }, { "tool": "read", "args": "src/lib.rs" }]);
+        assert_eq!(said(json!({ "currentTool": "eval", "currentToolArgs": "", "recentTools": ended })).as_deref(), Some("eval"));
+        assert_eq!(said(json!({ "recentTools": ended, "recentOutput": ["ok"] })).as_deref(), Some("bash cargo test -p tf-collab"));
+        assert_eq!(said(json!({ "lastIntent": "Running the tests", "recentTools": ended })).as_deref(), Some("Running the tests"));
+        assert_eq!(said(json!({ "recentTools": [], "recentOutput": ["reading"] })).as_deref(), Some("reading"));
+        assert_eq!(said(json!({ "recentTools": [] })), None);
+    }
+
+    #[test]
     fn unified_from_omp_diff() {
         let (p, a, r) = to_unified(" 1|alpha\n-2|beta\n+2|BETA-EDITED\n 3|gamma", "notes.txt", FileStatus::Modified);
         assert_eq!(p, "--- a/notes.txt\n+++ b/notes.txt\n@@ -1,3 +1,3 @@\n alpha\n-beta\n+BETA-EDITED\n gamma\n");
@@ -788,12 +857,21 @@ mod tests {
         let result = json!({ "content": [{ "type": "text", "text": "User answers:\n{}" }], "details": { "answers": [
             { "name": "store", "question": "Session store", "answer": "SQLite: one file, no new service" },
             { "name": "ttl_days", "question": "Session lifetime (days)", "answer": "" },
+            { "name": "badge", "question": "Badge count lags", "answer": "" },
+        ], "notes": [
+            { "name": "store", "question": "Session store", "option": "Redis", "unchosen": true, "text": "if we ever run two" },
+            { "name": "badge", "question": "Badge count lags", "option": "Skip", "text": "ask ana first" },
+            { "name": "gone", "question": "Not asked", "option": "Yes", "text": "nowhere to show" },
         ] } });
         let Some(ToolView::Ask(v)) = view("ask", &args, Some(&result), Some(false)) else { panic!("no ask view") };
         assert_eq!(v.questions.iter().map(|q| (q.question.as_str(), q.answer.as_deref())).collect::<Vec<_>>(), [
             ("Session store", Some("SQLite: one file, no new service")),
             ("Session lifetime (days)", None),
+            ("Badge count lags", None),
         ]);
+        // Each note with its question, on an option that was not picked or on a card left out too.
+        let notes: Vec<Vec<(&str, &str)>> = v.questions.iter().map(|q| q.notes.iter().map(|n| (n.option.as_str(), n.text.as_str())).collect()).collect();
+        assert_eq!(notes, [vec![("Redis", "if we ever run two")], vec![], vec![("Skip", "ask ana first")]]);
     }
 
     #[test]
@@ -858,5 +936,105 @@ mod tests {
         assert_eq!(video, "vid_1 12–20.5 s");
         assert_eq!(label("video_read", &json!({}), &video), "Video read vid_1 12–20.5 s");
         assert_eq!(title("video_read", &json!({ "action": "metadata" })), "metadata of the attached video");
+    }
+
+    fn row(call: serde_json::Value, result: serde_json::Value) -> tf_proto::ToolItem {
+        let assistant = json!({ "type": "message", "id": "e1", "parentId": null, "timestamp": "2026-12-22T10:00:00.000Z", "message": { "role": "assistant", "content": [call], "stopReason": "toolUse", "timestamp": 1_000 } });
+        let mut message = json!({ "role": "toolResult", "toolCallId": "c1", "isError": false, "timestamp": 2_000 });
+        message.as_object_mut().unwrap().extend(result.as_object().unwrap().clone());
+        let result = json!({ "type": "message", "id": "e2", "parentId": "e1", "timestamp": "2026-12-22T10:00:01.000Z", "message": message });
+        match super::super::transcript_page(&format!("{assistant}\n{result}")).items.remove(0) {
+            tf_proto::TranscriptItem::Tool(t) => t,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn call(name: &str, args: serde_json::Value) -> serde_json::Value {
+        json!({ "type": "toolCall", "id": "c1", "name": name, "arguments": args })
+    }
+
+    /// The commands of a bash call, by what the app shows of them.
+    fn commands(command: &str, dispatches: serde_json::Value, output: &str, failed: bool) -> Vec<(String, bool, Option<bool>, Option<tf_proto::McpFailureKind>)> {
+        let result = json!({ "toolName": "bash", "isError": failed, "content": [{ "type": "text", "text": output }], "details": { "toolCommands": dispatches } });
+        let Some(ToolView::Bash(b)) = row(call("bash", json!({ "command": command })), result).view else { panic!("no bash view") };
+        b.tool_commands.unwrap().into_iter().map(|c| (c.label, c.help, c.sole, c.mcp.map(|m| m.kind))).collect()
+    }
+
+    /// omp ≥ 19.8 mounts a server with many tools as one command (`mcp-<server> <group> <command>`).
+    #[test]
+    fn an_mcp_tool_run_through_its_servers_command_is_that_tool() {
+        let inner = json!({ "serverName": "github_work", "mcpToolName": "issues_list", "isError": false });
+        let dispatch = |tool: &str, mode: &str, exit: i32, inner: serde_json::Value| json!([{ "tool": tool, "mode": mode, "exitCode": exit, "args": { "state": "open" }, "inner": inner }]);
+        let ran = commands("mcp-github_work issues list --state open", dispatch("mcp__github_work_issues_list", "execute", 0, inner), "[]", false);
+        assert_eq!(ran, [("github_work/issues_list".into(), false, Some(true), None)]);
+        let block = "MCP failure\nserver: github_work\ntool: issues_list\ntransport: http\nstage: connect\nfailure: connect\nretryable: yes\nmessage: ECONNREFUSED: Unable to connect.\nnext: Check the server.";
+        let down = json!({ "serverName": "github_work", "mcpToolName": "issues_list", "isError": true });
+        let failed = commands("mcp-github_work issues list --state open", dispatch("mcp__github_work_issues_list", "execute", 1, down), block, true);
+        assert_eq!(failed, [("github_work/issues_list".into(), false, Some(true), Some(tf_proto::McpFailureKind::Unreachable))]);
+        // Its own help, and a command it doesn't have.
+        assert_eq!(commands("mcp-github_work --help", dispatch("mcp-github_work", "help", 0, json!(null)), "usage", false), [("github_work MCP".into(), true, None, None)]);
+        assert_eq!(commands("mcp-github_work isues", dispatch("mcp-github_work", "help", 2, json!(null)), "unknown command", true)[0].0, "github_work MCP");
+        // Two commands in one call: neither has the output for itself.
+        let two = commands("mcp-github_work issues list | head", dispatch("mcp__github_work_issues_list", "execute", 0, json!(null)), "[]", false);
+        assert_eq!(two, [("github/work_issues_list".into(), false, None, None)], "without the server's name in the result, the name as it reads");
+    }
+
+    #[test]
+    fn mcp_calls_say_their_server_and_tool() {
+        let details = json!({ "serverName": "linear_app", "mcpToolName": "create_issue" });
+        let t = row(call("mcp__linear_app_create_issue", json!({ "title": "x" })), json!({ "toolName": "mcp__linear_app_create_issue", "content": [], "details": details }));
+        assert_eq!((t.tool.as_str(), t.label.as_deref()), ("mcp__linear_app_create_issue", Some("linear_app/create_issue")));
+        let read = row(call("read", json!({ "path": "mcp://notes://today" })), json!({ "toolName": "read", "content": [{ "type": "text", "text": "Buy milk" }] }));
+        assert_eq!((read.label.as_deref(), read.title.as_str()), (Some("MCP resource"), "mcp://notes://today"));
+        assert_eq!(row(call("read", json!({ "path": "src/a.rs" })), json!({ "toolName": "read", "content": [] })).label, None);
+        // A cell that called the server through omp's namespace and failed on it.
+        let block = "MCP failure\nserver: github\ntool: search_issues\ntransport: http\nstage: receive\nfailure: timeout\nretryable: no\nmessage: Request timeout after 30000ms\nnext: Check the server.";
+        let eval = |events: serde_json::Value, text: &str| {
+            let cell = json!({ "index": 0, "code": "await github.search_issues({})", "output": text, "status": "error", "statusEvents": events });
+            row(call("eval", json!({ "language": "js", "code": "await github.search_issues({})" })), json!({ "toolName": "eval", "isError": true, "content": [{ "type": "text", "text": text }], "details": { "cells": [cell], "isError": true } })).mcp
+        };
+        let text = format!("ToolError: {block}\n    at <cell>:1:1");
+        let f = eval(json!([{ "op": "read", "path": "a", "chars": 3 }, { "op": "github.search_issues", "error": block }]), &text).unwrap();
+        assert_eq!((f.server.as_str(), f.tool.as_str(), f.kind), ("github", "search_issues", tf_proto::McpFailureKind::Timeout));
+        assert_eq!(eval(json!([{ "op": "github.search_issues", "error": block }]), "TypeError: x is undefined"), None, "it went on and failed over something else");
+        assert_eq!(eval(json!([{ "op": "github.search_issues", "error": block }, { "op": "read", "error": "ENOENT" }]), &text), None);
+    }
+
+    /// Jobs a call left running, and the eval call that became one itself.
+    #[test]
+    fn calls_name_the_jobs_they_left_running() {
+        let ids = |name: &str, details: serde_json::Value| row(call(name, json!({ "command": "x", "code": "x" })), json!({ "toolName": name, "content": [], "details": details })).jobs.map(|jobs| jobs.into_iter().map(|j| (j.id, j.label)).collect::<Vec<_>>());
+        let published = json!([{ "id": "vite-7", "token": 1, "label": "bun run dev\nmore", "observeOnly": false, "streams": true }, { "token": 2 }]);
+        assert_eq!(ids("bash", json!({ "backgroundJobs": published })), Some(vec![("vite-7".into(), Some("bun run dev".into()))]));
+        assert_eq!(ids("eval", json!({ "backgroundJobs": [{ "id": "b1", "label": "sleep 60" }], "async": { "state": "running", "jobId": "eval-3", "type": "eval" } })), Some(vec![("eval-3".into(), None), ("b1".into(), Some("sleep 60".into()))]));
+        assert_eq!(ids("eval", json!({ "async": { "state": "completed", "jobId": "eval-3", "type": "eval" } })), None);
+        // A bash call's own job is on its view.
+        assert_eq!(ids("bash", json!({ "async": { "state": "running", "jobId": "bg-1", "type": "bash" } })), None);
+    }
+
+    /// A write to omp's settings is a setting, said in omp's words; `sessionEdit` (omp ≥ 19.8) and a
+    /// preset keep a save out of the settings file.
+    #[test]
+    fn a_write_to_omps_settings_is_a_setting() {
+        let write = |path: &str, cfg: serde_json::Value| {
+            let t = row(call("write", json!({ "path": path, "content": "off" })), json!({ "toolName": "write", "content": [{ "type": "text", "text": "ok" }], "details": { "cfg": cfg } }));
+            assert_eq!(t.view, None, "no file");
+            (t.title, t.setting.unwrap())
+        };
+        let cfg = |more: serde_json::Value| {
+            let mut c = json!({ "path": "task.perCallModel", "save": true, "previous": "on", "value": "off", "outcome": "applied" });
+            c.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            c
+        };
+        let (title, session) = write("cfg://task/perCallModel", cfg(json!({ "save": false })));
+        assert_eq!((title.as_str(), session.previous.as_deref(), session.value.as_str(), session.outcome.as_deref(), session.saved), ("task.perCallModel", Some("on"), "off", Some("applied"), false));
+        assert!(write("cfg://task.perCallModel/save", cfg(json!({}))).1.saved);
+        assert!(!write("CFG://modelRoles/save", cfg(json!({ "path": "modelRoles", "sessionEdit": true }))).1.saved);
+        let (_, preset) = write("cfg://modelRoles/save", cfg(json!({ "path": "modelRoles", "presetEdit": "cheap" })));
+        assert_eq!((preset.saved, preset.preset.as_deref()), (false, Some("cheap")));
+        // While omp asks, and when the write failed, the row says what was asked for.
+        let failed = row(call("write", json!({ "path": "cfg://task/perCallModel", "content": "maybe" })), json!({ "toolName": "write", "isError": true, "content": [{ "type": "text", "text": "Expected a boolean" }] }));
+        assert_eq!((failed.setting.map(|s| (s.value, s.outcome)), failed.error.as_deref()), (Some(("maybe".into(), None)), Some("Expected a boolean")));
+        assert_eq!(row(call("write", json!({ "path": "proc://bg-1/kill", "content": "" })), json!({ "toolName": "write", "content": [] })).view, None, "nor is a word to a job a file");
     }
 }

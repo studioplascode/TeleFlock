@@ -4,7 +4,7 @@ import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalList
 import { CSS } from "@dnd-kit/utilities";
 import { ArrowDown, ArrowUp, Check, Copy, Eye, GitMerge, GitPullRequestClosed, GripVertical, MessageSquareWarning, Send, TriangleAlert, Undo2 } from "lucide-react";
 import { useMemo, useState } from "react";
-import { core, navigate, toApiError } from "@/core";
+import { core, draftKey, navigate, toApiError, useDraft, useFormDraft } from "@/core";
 import type { Forge, MergeMethod, PullInstructions, PullRequest, PullSet, PullSetView } from "@/core/gen";
 import { Button, Dialog, DialogContent, Select, StatusOrb, Switch, Textarea, Tooltip, cn, formatAge, toast, useNow } from "@/design";
 import { copyText } from "@/features/hosts/CopyCommand";
@@ -302,13 +302,13 @@ export function TellAgent({
   onCancel?: () => void;
 }) {
   const forge = view.set.forge;
-  const [ins, setIns] = useState<PullInstructions>(() => defaultInstructions(view.repo, forge));
-  const [message, setMessage] = useState("");
+  // Kept per set until the message went out: Cancel, another page and the next version of the set lose nothing.
+  const { form: ins, patch: set, clear: clearIns } = useFormDraft<PullInstructions>(draftKey("pulls.instructions", hostId, view.set.id), defaultInstructions(view.repo, forge));
+  const [message, setMessage] = useDraft(draftKey("pulls.message", hostId, view.set.id));
   const [preview, setPreview] = useState<string | null>(null);
   const [busy, setBusy] = useState<"preview" | "send" | null>(null);
   const counts = verdictCounts(view);
   const methods: MergeMethod[] = mergeMethods(view.repo, forge);
-  const set = (patch: Partial<PullInstructions>) => setIns((i) => ({ ...i, ...patch }));
   const call = async (dryRun: boolean) => {
     setBusy(dryRun ? "preview" : "send");
     try {
@@ -317,6 +317,8 @@ export function TellAgent({
       if (dryRun) setPreview(r.text);
       else {
         setPreview(null);
+        clearIns();
+        setMessage((m) => (m === message ? "" : m));
         if (r.set) onSent(r.set);
         toast({
           title: `Sent your review to ${agentName}`,

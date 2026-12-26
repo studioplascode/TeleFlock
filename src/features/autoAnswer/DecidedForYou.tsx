@@ -3,8 +3,10 @@ import { motion } from "motion/react";
 import { type KeyboardEvent, type RefObject, useEffect, useId, useMemo, useRef, useState } from "react";
 import { agentKey, draftKey, useCore, useDraftState, useHosts } from "@/core";
 import type { Agent } from "@/core/gen";
-import { AgentGlyph, AnimatePresence, Badge, BottomSheet, Button, cn, formatAge, Input, Spinner, useNow } from "@/design";
+import { AgentGlyph, AnimatePresence, Badge, BottomSheet, Button, cn, formatAge, Spinner, useNow } from "@/design";
 import { openAgent } from "@/features/board/agentActions";
+import { DictatedField, useFieldText } from "@/features/dictation/DictatedField";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { openPastSessions } from "@/features/history/PastSessionsDialog";
 import { HostBadge } from "@/features/hosts/HostBadge";
 import { SectionHeader } from "@/features/inbox/SectionHeader";
@@ -236,24 +238,34 @@ function ChangeAnswer({
   onTelling: (on: boolean) => void;
 }) {
   const sent = useMemo(() => sentChoice(d), [d]);
-  const [{ labels, other, otherOn }, setChange, clearChange] = useDraftState(draftKey("decision.change", d.hostId, d.id), {
+  const key = draftKey("decision.change", d.hostId, d.id);
+  const [{ labels, other, otherOn }, setChange, clearChange] = useDraftState(key, {
     labels: sent.labels,
     other: sent.text ?? "",
     otherOn: !d.multi && sent.labels.length === 0 && !!sent.text,
   });
   const pending = useDecisionPending(d);
   const group = useId();
-  const otherRef = useRef<HTMLInputElement>(null);
-  const choice: AnswerChoice = d.multi ? { labels, text: other } : otherOn ? { labels: [], text: other } : { labels: labels.slice(0, 1) };
+  const words = useFieldText(key);
+  // What is being said is an answer of one's own, wherever the pick stands.
+  const speaking = words.voice !== null;
+  const choiceOf = (text: string): AnswerChoice => (d.multi ? { labels, text } : otherOn || speaking ? { labels: [], text } : { labels: labels.slice(0, 1) });
+  const choice = choiceOf(other);
   const changed = choiceChanged(d, choice);
   const send = () => {
-    if (!changed || pending) return;
-    onTelling(true);
-    void changeDecisionAnswer(d, agent, choice).then((ok) => {
-      onTelling(false);
-      if (!ok) return;
-      clearChange();
-      onClose();
+    if (pending || !(changed || speaking)) return;
+    words.take("send", (said = other) => {
+      const next = choiceOf(said);
+      if (!choiceChanged(d, next)) return;
+      const learn = lessonFor(key, said);
+      onTelling(true);
+      void changeDecisionAnswer(d, agent, next).then((ok) => {
+        onTelling(false);
+        if (!ok) return;
+        learn();
+        clearChange();
+        onClose();
+      });
     });
   };
   const pick = (label: string, on: boolean) =>
@@ -289,20 +301,29 @@ function ChangeAnswer({
             checked={otherOn}
             onChange={() => {
               setChange((c) => ({ ...c, otherOn: true }));
-              otherRef.current?.focus();
+              words.field.current?.focus();
             }}
             className={input}
           />
           <span className="text-sm font-semibold text-ink">Other</span>
         </label>
       )}
-      <Input
-        ref={otherRef}
+      <DictatedField
+        ref={words.field}
+        onVoice={words.onVoice}
+        target={{ hostId: d.hostId, agentId: agent.id }}
+        about={`Another answer to the agent's question: ${d.question}`}
+        say="Say your answer…"
+        draftKey={key}
+        mobile={mobile}
+        sent={pending}
         value={other}
-        onChange={(e) => {
-          const text = e.target.value;
-          setChange((c) => ({ ...c, other: text, otherOn: !d.multi && (text.trim() !== "" || c.otherOn) }));
-        }}
+        setValue={(update) =>
+          setChange((c) => {
+            const text = update(c.other);
+            return { ...c, other: text, otherOn: !d.multi && (text.trim() !== "" || c.otherOn) };
+          })
+        }
         onKeyDown={(e) => {
           if (e.key === "Enter" && !e.nativeEvent.isComposing) {
             e.preventDefault();
@@ -311,7 +332,8 @@ function ChangeAnswer({
         }}
         placeholder={d.multi ? "Other (optional): anything to add" : "Other: type your own answer"}
         aria-label="Other answer"
-        boxClassName={cn("mt-1", mobile ? "h-11" : "h-9")}
+        rootClassName="mt-1"
+        boxClassName={mobile ? "h-11" : "h-9"}
       />
     </fieldset>
   );
@@ -321,12 +343,17 @@ function ChangeAnswer({
     </p>
   );
   const sendButton = (
-    <Button variant="primary" size={mobile ? "md" : "sm"} icon={<Send />} loading={pending} disabled={!changed} onClick={send} className={mobile ? "flex-[2]" : undefined}>
+    <Button variant="primary" size={mobile ? "md" : "sm"} icon={<Send />} loading={pending || words.held !== undefined} disabled={!changed && !speaking} onClick={send} className={mobile ? "flex-[2]" : undefined}>
       Send
     </Button>
   );
+  // An answer already on its way goes on; one that still waits for the words being tidied doesn't.
+  const close = () => {
+    words.drop();
+    onClose();
+  };
   const cancel = (
-    <Button variant="ghost" size={mobile ? "md" : "sm"} onClick={onClose} className={mobile ? "flex-1" : undefined}>
+    <Button variant="ghost" size={mobile ? "md" : "sm"} onClick={close} className={mobile ? "flex-1" : undefined}>
       {pending ? "Close" : "Cancel"}
     </Button>
   );
@@ -335,10 +362,9 @@ function ChangeAnswer({
     return (
       <BottomSheet
         open={open}
-        onOpenChange={(o) => !o && onClose()}
+        onOpenChange={(o) => !o && close()}
         title={`Change ${agent.name}'s answer`}
         description={d.question}
-        autoFocus={false}
         footer={
           <div className="flex w-full gap-2">
             {cancel}
@@ -356,7 +382,7 @@ function ChangeAnswer({
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key !== "Escape") return;
     e.stopPropagation();
-    onClose();
+    close();
   };
   return (
     <motion.div

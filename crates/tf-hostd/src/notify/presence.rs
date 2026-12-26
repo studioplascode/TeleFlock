@@ -11,11 +11,20 @@ pub struct Device {
     pub session: String,
     /// Its last report; `None` before the first one, and always for apps without `presence`.
     pub presence: Option<Presence>,
+    /// It was sent what it missed.
+    pub caught_up: bool,
 }
 
 impl Device {
     pub fn capable(&self) -> bool {
         self.client.features().presence
+    }
+
+    /// Whether it lists what it missed without alerting. An app before 0.10.3 alerts for whatever
+    /// it is sent while it doesn't share its presence, and then reports `idle` whatever its user
+    /// does: one that reports anything else does share it.
+    pub fn lists_missed(&self) -> bool {
+        self.client.features().notify_missed || self.presence.as_ref().is_some_and(|p| p.state != PresenceState::Idle)
     }
 
     pub fn view(&self, me: bool) -> DevicePresence {

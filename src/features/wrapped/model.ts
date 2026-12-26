@@ -1,6 +1,7 @@
 import { forgeWords, prForge } from "@/core/forge";
 import type { Forge, UsageSpan, WrappedModel, WrappedPr, WrappedReport, WrappedSubagent } from "@/core/gen";
 import { formatCompact } from "@/design/lib/format";
+import { providerName } from "@/features/accounts/providers";
 
 /*
  * Flock Wrapped: the week's card, from every host's `host.wrapped` answer. Hosts send additive
@@ -351,7 +352,7 @@ export function buildCard(f: WrappedFacts, week: Week, hosts: number): WrappedCa
       key: "fastest",
       label: "Fastest model",
       value: fast ? shortModel(fast.model) : "—",
-      detail: fast ? `${formatCount(Math.round(fast.tps))} tok/s · ${fast.provider}` : "Not enough requests yet",
+      detail: fast ? `${formatCount(Math.round(fast.tps))} tok/s · ${providerName(fast.provider)}` : "Not enough requests yet",
       empty: !fast,
     },
     {

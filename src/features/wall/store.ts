@@ -19,6 +19,8 @@ export interface WallState extends WallPrefs {
   shown: (string | null)[];
   /** Candidates of the last `sync`, reused when the arrangement changes in between. */
   candidates: WallCandidate[];
+  /** The agent whose note is being written on its tile, as of the last `sync`. */
+  held: string | null;
   setSize(size: WallSize): void;
   setAuto(on: boolean): void;
   /** Show `key` in tile `index` (trades places with the tile already showing it). */
@@ -31,8 +33,8 @@ export interface WallState extends WallPrefs {
   remove(index: number): void;
   /** No pins, nothing hidden. */
   reset(): void;
-  /** New candidates (agents changed state) or the clock moved on (lingering tiles may be due). */
-  sync(candidates: WallCandidate[], now: number): void;
+  /** New candidates (agents changed state), a note opened or closed on a tile, or the clock moved on (lingering tiles may be due). */
+  sync(candidates: WallCandidate[], now: number, held?: string | null): void;
   /** A parked agent resumed under a new id. */
   rename(from: string, to: string): void;
   /** Agents whose omp session was deleted. */
@@ -44,7 +46,7 @@ const DEFAULTS: WallPrefs = { size: 4, pins: normalizePins([]), hidden: [], auto
 /** Recompute `shown` after a change of prefs or candidates (the same array while nothing moved). */
 function arrange(s: WallState, patch: Partial<WallState>, now = Date.now()): Partial<WallState> {
   const next = { ...s, ...patch };
-  const shown = assignTiles({ size: next.size, pins: next.pins, prev: s.shown, candidates: next.candidates, hidden: next.hidden, auto: next.auto, now });
+  const shown = assignTiles({ size: next.size, pins: next.pins, prev: s.shown, candidates: next.candidates, hidden: next.hidden, auto: next.auto, held: next.held, now });
   const same = shown.length === s.shown.length && shown.every((k, i) => k === s.shown[i]);
   return { ...patch, shown: same ? s.shown : shown };
 }
@@ -55,6 +57,7 @@ export const useWall = create<WallState>()(
       ...DEFAULTS,
       shown: [],
       candidates: [],
+      held: null,
       setSize: (size) => set((s) => arrange(s, { size })),
       setAuto: (auto) => set((s) => arrange(s, { auto })),
       place: (index, key) => set((s) => arrange(s, { pins: placeAgent(s.pins, s.shown, index, key), hidden: s.hidden.filter((k) => k !== key) })),
@@ -71,7 +74,7 @@ export const useWall = create<WallState>()(
           return arrange(s, { pins, hidden: key && !s.hidden.includes(key) ? [...s.hidden, key] : s.hidden });
         }),
       reset: () => set((s) => arrange(s, { pins: normalizePins([]), hidden: [] })),
-      sync: (candidates, now) => set((s) => arrange(s, { candidates }, now)),
+      sync: (candidates, now, held = null) => set((s) => arrange(s, { candidates, held }, now)),
       rename: (from, to) =>
         set((s) => {
           if (!s.pins.includes(from) && !s.hidden.includes(from) && !s.shown.includes(from)) return s;

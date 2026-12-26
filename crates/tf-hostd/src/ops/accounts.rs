@@ -638,7 +638,7 @@ pub(crate) fn forget_disabled(db: &Path, provider: &str, credential_id: i64) -> 
 /// can use (`host.models`, cached five minutes: a new login brings its provider's models).
 async fn accounts_changed() {
     limits::invalidate().await;
-    crate::ops::host::invalidate_models().await;
+    crate::ops::host::invalidate_models();
 }
 
 /// argv of a throwaway headless omp for RPC commands: no session, nothing else loaded.
@@ -1478,6 +1478,7 @@ mod tests {
             status: LimitStatus::Ok,
             amount: None,
             limit: None,
+            remaining: None,
             unit: "percent".into(),
             notes: vec![],
             samples: vec![],

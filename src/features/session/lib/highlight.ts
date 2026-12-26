@@ -503,35 +503,93 @@ export function languageFor(hint: string | undefined): string | undefined {
   return undefined;
 }
 
-const tokenCache = lruMemo(4000, (key) => {
+/** Lines a run of tokens has at least: about what is read and drawn again when a long text grows at its end. */
+const RUN_LINES = 40;
+
+/** Source text as tokens, in runs of whole lines (one run for a short text); run `i` ends at `ends[i]` in `code`. */
+export interface TokenRuns {
+  code: string;
+  lang: string | undefined;
+  runs: Token[][];
+  ends: number[];
+}
+
+const runsCache = lruMemo(4000, (key) => {
   const sep = key.indexOf("\u0000");
-  return tokenize(key.slice(sep + 1), key.slice(0, sep));
+  return readRuns(key.slice(sep + 1), key.slice(0, sep) || undefined);
 });
 
-/** Tokenise source text (memoised; treat the result as immutable). Unknown languages return one plain token. */
-export function highlight(code: string, lang: string | undefined): Token[] {
-  if (!lang || !LANGS[lang]) return [{ text: code, kind: "plain" }];
-  return tokenCache(`${lang}\u0000${code}`);
+/**
+ * Tokenise source text (memoised; treat the result as immutable). Unknown languages give plain text.
+ * `prev`: the runs of a text that `code` may go on from, as a block does while it streams in. Its runs
+ * but the last two are then kept as they are, so a chunk costs the newest lines and not the whole
+ * block, and its versions stay out of the memo.
+ */
+export function highlightRuns(code: string, lang: string | undefined, prev?: TokenRuns): TokenRuns {
+  return prev && prev.lang === lang && code.startsWith(prev.code) ? readRuns(code, lang, prev) : runsCache(`${lang ?? ""}\u0000${code}`);
 }
 
-function tokenize(code: string, lang: string): Token[] {
-  const g = LANGS[lang];
-  if (!g) return [{ text: code, kind: "plain" }];
-  const out: Token[] = [];
+/** The tokens of `highlightRuns` as one list, for short texts. */
+export function highlight(code: string, lang: string | undefined): Token[] {
+  const { runs } = highlightRuns(code, lang);
+  return runs.length === 1 ? (runs[0] as Token[]) : runs.flat();
+}
+
+function readRuns(code: string, lang: string | undefined, prev?: TokenRuns): TokenRuns {
+  // Whatever the end of `prev` cut off (a comment still open, half a word) is in its last run: every rule reads an unclosed
+  // text to the end. The one before it goes too, for a rule that looks a few characters ahead.
+  const kept = Math.max(0, (prev?.runs.length ?? 0) - 2);
+  const runs = prev?.runs.slice(0, kept) ?? [];
+  const ends = prev?.ends.slice(0, kept) ?? [];
+  const from = ends[kept - 1] ?? 0;
+  let run: Token[] = [];
+  let lines = 0;
+  const close = (at: number) => {
+    runs.push(run);
+    ends.push(at);
+    run = [];
+    lines = 0;
+  };
   const push: Push = (text, kind) => {
     if (!text) return;
-    const prev = out[out.length - 1];
-    if (prev && prev.kind === kind) prev.text += text;
-    else out.push({ text, kind });
+    const last = run[run.length - 1];
+    if (last && last.kind === kind) last.text += text;
+    else run.push({ text, kind });
+    for (let i = text.indexOf("\n"); i >= 0; i = text.indexOf("\n", i + 1)) lines++;
   };
-  tokenizeInto(code, g, push, 0);
-  return out;
+  const g = lang ? LANGS[lang] : undefined;
+  if (g) {
+    // A full run ends with its last line, between two tokens of the text itself (not of the code inside a template string):
+    // it is drawn as a block of its own, so the next line's indentation goes with the next run.
+    tokenizeInto(code, g, push, 0, from, (at) => {
+      const last = lines < RUN_LINES ? undefined : run[run.length - 1];
+      if (last?.kind !== "plain") return;
+      const cut = last.text.lastIndexOf("\n") + 1;
+      const rest = last.text.slice(cut);
+      if (cut === 0 || rest.trim()) return;
+      last.text = last.text.slice(0, cut);
+      close(at - rest.length);
+      push(rest, "plain");
+    });
+  } else {
+    let at = from;
+    for (let nl = code.indexOf("\n", at); nl >= 0; nl = code.indexOf("\n", at)) {
+      push(code.slice(at, nl + 1), "plain");
+      at = nl + 1;
+      if (lines >= RUN_LINES && at < code.length) close(at);
+    }
+    push(code.slice(at), "plain");
+  }
+  if (run.length > 0 || runs.length === 0) close(code.length);
+  return { code, lang, runs, ends };
 }
 
-function tokenizeInto(code: string, g: Grammar, push: Push, depth: number): void {
-  let i = 0;
+/** Reads `code` from `from` on with `g`; `between` hears where each token of its own (not of nested code) starts. */
+function tokenizeInto(code: string, g: Grammar, push: Push, depth: number, from = 0, between?: (at: number) => void): void {
+  let i = from;
   const n = code.length;
   while (i < n) {
+    between?.(i);
     const ch = code.charCodeAt(i);
     // whitespace fast path
     if (ch === 32 || ch === 9 || ch === 10 || ch === 13) {

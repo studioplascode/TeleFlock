@@ -32,7 +32,9 @@ const UNTRACKED_PATCH_FILES: usize = 200;
 const UNTRACKED_TEXT_MAX: u64 = 1024 * 1024;
 const QUICK: Duration = Duration::from_secs(10);
 const SLOW: Duration = Duration::from_secs(60);
-const NETWORK: Duration = Duration::from_secs(180);
+/// `git commit` and `git push`: both run the user's hooks (linters, tests), a push the network too.
+/// Public for the app's request timeouts (tf-client `timeout_for`), which must outlast it.
+pub const HOOKS_TIMEOUT: Duration = Duration::from_secs(180);
 /// Bytes one `git.show` answers by default and at most (as `fs.read`).
 const SHOW_DEFAULT: u64 = 512 * 1024;
 const SHOW_MAX: u64 = 8 * 1024 * 1024;
@@ -1570,7 +1572,7 @@ pub async fn commit(p: &GitCommitParams) -> Result<GitCommitResult, ApiError> {
     if p.all {
         git_ok(&root, &["add", "-A"], SLOW).await?;
     }
-    let out = git_with_input(&root, &["commit", "-F", "-"], Some(p.message.as_bytes()), SLOW).await?;
+    let out = git_with_input(&root, &["commit", "-F", "-"], Some(p.message.as_bytes()), HOOKS_TIMEOUT).await?;
     if !out.ok() {
         return Err(git_failure(&out, "commit"));
     }
@@ -1596,7 +1598,7 @@ pub async fn push(cwd: &Path) -> Result<CommandOutput, ApiError> {
     let args = push_args(local.as_deref(), upstream.as_ref().map(|(r, m)| (r.as_str(), m.as_str())), &remotes).ok_or_else(|| {
         ApiError::new("git_error", "this repository has no remote").with_hint("Add a remote first: git remote add origin <url>.")
     })?;
-    let out = git(&root, &args, NETWORK).await?;
+    let out = git(&root, &args, HOOKS_TIMEOUT).await?;
     if !out.ok() {
         return Err(git_failure(&out, "push"));
     }

@@ -1,10 +1,10 @@
-import type { BashView, ToolCommand, ToolItem } from "@/core/gen";
+import type { BashView, ToolCommand, ToolItem, ToolJob } from "@/core/gen";
 
 /*
  * Tools the agent ran as commands inside a bash call (`BashView.toolCommands`, omp's
  * `details.toolCommands`: MCP tools, extension tools omp mounts as commands, TeleFlock's own
  * `teleflock_*` tools), each drawn as its tool's card inside the bash card, as omp's bash card
- * nests them; and the facts omp's bash footer shows besides the clock.
+ * nests them; and the facts omp's footer shows besides the clock.
  */
 
 /** A command's arguments on one line, `number=7 repo="infra team"` (bare strings unquoted), cut at `max`. */
@@ -44,7 +44,8 @@ export function commandItem(call: ToolItem, c: ToolCommand, index: number, count
   };
 }
 
-/** omp's bash footer facts besides the clock: what the run did through omp's shell (`execute`) and the background job it became (`Job bg-3`). */
-export function bashFacts(view: BashView): string[] {
-  return [view.access, view.job && `Job ${view.job}`].filter((f): f is string => !!f);
+/** omp's footer facts besides the clock: what a bash run did through omp's shell (`execute`), the background job it became and those it left running. */
+export function callFacts(item: ToolItem): { access?: string; jobs: ToolJob[] } {
+  const view = item.view?.type === "bash" ? item.view : undefined;
+  return { access: view?.access, jobs: [...(view?.job ? [{ id: view.job }] : []), ...(item.jobs ?? [])] };
 }

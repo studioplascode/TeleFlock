@@ -3,8 +3,9 @@
  * table of variables; whatever a theme leaves out keeps TeleFlock's default from tokens.css.
  * `presets.test.ts` checks every one for legibility (contrast of text on its surfaces).
  *
- * The sunset (needs you) keeps white text (`--color-on-sun`) in every theme but High contrast: its
- * own decorations are white, so its colours stay saturated enough to carry white text.
+ * The sunset (needs you) keeps white text (`--color-on-sun`) in every theme but High contrast, on
+ * its deep stops (`--color-sun-deep-*`: 4.95:1, so secondary text at 94 % clears 4.5:1). High
+ * contrast has black text on the bright ones.
  */
 
 import { THEME_VARS } from "./vars";
@@ -114,6 +115,8 @@ const DAYLIGHT: ThemePreset = {
     "color-on-run": "#ffffff",
     "color-sun-1": "#cf560a",
     "color-sun-2": "#e0245e",
+    "color-sun-deep-1": "#be4c00",
+    "color-sun-deep-2": "#d91858",
     "color-on-sun": "#ffffff",
     "color-sun-ink": "#a8410a",
     "color-review": "#0a7894",
@@ -224,7 +227,10 @@ const CONTRAST: ThemePreset = {
     "color-on-run": "#000000",
     "color-sun-1": "#ff8c42",
     "color-sun-2": "#ff6f9c",
+    "color-sun-deep-1": "#ff8c42",
+    "color-sun-deep-2": "#ff6f9c",
     "color-on-sun": "#000000",
+    "color-sun-well": "#ffffff",
     "color-sun-ink": "#ffc3a1",
     "color-review": "#5ee8ff",
     "color-review-2": "#38bdf8",
@@ -329,6 +335,8 @@ const NORD: ThemePreset = {
     "color-on-run": "#242933",
     "color-sun-1": "#d68c74",
     "color-sun-2": "#e17f8b",
+    "color-sun-deep-1": "#a35d47",
+    "color-sun-deep-2": "#af5260",
     "color-on-sun": "#ffffff",
     "color-sun-ink": "#e9b29b",
     "color-review": "#8fbcbb",
@@ -428,6 +436,8 @@ const DRACULA: ThemePreset = {
     "color-on-run": "#1d1e27",
     "color-sun-1": "#f2783a",
     "color-sun-2": "#fa65a8",
+    "color-sun-deep-1": "#bd4d01",
+    "color-sun-deep-2": "#c7357d",
     "color-on-sun": "#ffffff",
     "color-sun-ink": "#ffc89a",
     "color-review": "#8be9fd",
@@ -527,6 +537,8 @@ const CATPPUCCIN: ThemePreset = {
     "color-on-run": "#1e1e2e",
     "color-sun-1": "#e8743f",
     "color-sun-2": "#e86595",
+    "color-sun-deep-1": "#bd4d0e",
+    "color-sun-deep-2": "#c04073",
     "color-on-sun": "#ffffff",
     "color-sun-ink": "#fab387",
     "color-review": "#89dceb",
@@ -626,6 +638,8 @@ const GRUVBOX: ThemePreset = {
     "color-on-run": "#282828",
     "color-sun-1": "#f47a18",
     "color-sun-2": "#f2604a",
+    "color-sun-deep-1": "#b25504",
+    "color-sun-deep-2": "#cb3b28",
     "color-on-sun": "#ffffff",
     "color-sun-ink": "#fdb57a",
     "color-review": "#8ec07c",

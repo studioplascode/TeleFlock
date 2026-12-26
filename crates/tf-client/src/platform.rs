@@ -7,7 +7,8 @@ use tf_proto::{ApiError, HostProfile, Notification, PowerState};
 /// How a notification should be presented (derived from settings + quiet hours).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct NotifyStyle {
-    /// Play the platform sound (`settings.notifySound` and not in quiet hours).
+    /// Play the platform sound, on a phone with vibration and heads-up (`settings.notifySound`, not in
+    /// quiet hours, and of several questions that come together only the first).
     pub sound: bool,
     /// Quiet hours: post silently (no heads-up / toast popup, no sound); keep it in the shade.
     pub silent: bool,
@@ -46,10 +47,13 @@ pub type PowerChanged = Arc<dyn Fn() + Send + Sync>;
 /// for long (dispatch to the UI thread internally if needed).
 pub trait Platform: Send + Sync + 'static {
     /// Show an OS notification. Called only after the engine applied the notification
-    /// settings (`notifyNeeds`/`notifyFinished`/`notifyErrors`). `n.actions` holds at most 3
-    /// actions; route activations back through [`crate::Engine::notification_action`] and
-    /// user dismissals through [`crate::Engine::notification_dismissed`]. Keep at most one
-    /// notification per (host, agent): a newer one replaces the older.
+    /// settings (`notifyNeeds`/`notifyFinished`/`notifyErrors`), or to say that an answer given on
+    /// one wasn't sent. `n.actions` holds at most 3 actions; route them and replies back through
+    /// [`crate::Engine::toast_action`] (a platform that tells the user itself how it went:
+    /// [`crate::Engine::notification_action`]), a click on the notification through
+    /// [`crate::Engine::open_notification`] and user dismissals through
+    /// [`crate::Engine::notification_dismissed`]. Keep at most one notification per (host, agent):
+    /// a newer one replaces the older.
     /// `host` is `None` only for `app.notifyTest`.
     fn notify(&self, host: Option<&HostProfile>, n: &Notification, style: NotifyStyle);
     /// Remove the OS notification posted for `n` (handled elsewhere: its request was resolved,

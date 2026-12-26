@@ -18,9 +18,9 @@ export const SHOWN = 8;
 /**
  * Where the section ranks among the palette's groups, on the fuzzy scale of `fuzzy.ts`: above a
  * group whose best command only matched in the middle of a word or as scattered letters, below
- * one whose command starts with the query.
+ * one with a word or a keyword that starts with the query.
  */
-export const SECTION_RANK = 600;
+export const SECTION_RANK = 500;
 
 export interface HostHits {
   hostId: string;

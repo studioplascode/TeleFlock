@@ -1,17 +1,15 @@
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
-import { type BoardSort, draftKey, drafts } from "@/core";
+import type { BoardSort } from "@/core";
 import { deviceStorage } from "@/core/deviceStorage";
 import { pickRangeTo, togglePicked } from "./selection";
-
-/** The board's "Filter agents…" text, kept as a draft so it survives navigation and reload. */
-const FILTER_DRAFT = draftKey("board.filter");
 
 export type GroupBy = "status" | "repo";
 
 interface BoardState {
   /** Repo name filter (`null` = all repos). Host filter lives in core (`useHosts().filter`). */
   repo: string | null;
+  /** The "Filter agents…" text: kept while the app runs, never over a restart (a fan-out's would hide the next day's agents). */
   q: string;
   groupBy: GroupBy;
   /** Card order inside each lane (desktop and phone); kept on this device (localStorage "tf.board"). */
@@ -46,7 +44,7 @@ export const useBoard = create<BoardState>()(
   persist(
     (set) => ({
       repo: null,
-      q: drafts.get(FILTER_DRAFT),
+      q: "",
       groupBy: "status",
       sort: "lane",
       doneOpen: false,
@@ -54,10 +52,7 @@ export const useBoard = create<BoardState>()(
       anchor: null,
       order: [],
       setRepo: (repo) => set({ repo }),
-      setQ: (q) => {
-        drafts.set(FILTER_DRAFT, q);
-        set({ q });
-      },
+      setQ: (q) => set({ q }),
       setGroupBy: (groupBy) => set({ groupBy }),
       setSort: (sort) => set({ sort }),
       toggleDone: () => set((s) => ({ doneOpen: !s.doneOpen })),

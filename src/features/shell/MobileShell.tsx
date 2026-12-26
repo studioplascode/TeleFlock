@@ -96,8 +96,9 @@ function BottomNav() {
       openTerminalTab(route, host.id);
       return;
     }
-    if (tab === active && tab === route.name) return;
-    navigate({ name: tab });
+    // The tab one is on: back to its top.
+    if (tab === route.name) document.querySelector("[data-page-scroll]")?.scrollTo({ top: 0, behavior: "smooth" });
+    else navigate({ name: tab });
   };
 
   return (

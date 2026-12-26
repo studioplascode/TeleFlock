@@ -9,7 +9,10 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tf_proto::{ApiError, AppEvent, BrowserConfig, BrowserFallback, BrowserState, BrowserStatus, HostProfile, Notification};
+use tf_proto::{
+    ApiError, AppEvent, BrowserAttachment, BrowserConfig, BrowserFallback, BrowserInstall, BrowserScope, BrowserState, BrowserStatus, HostProfile,
+    Notification,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -93,6 +96,50 @@ async fn until(e: &Engine, what: &str, ok: impl Fn(&BrowserStatus) -> bool) -> B
         assert!(tokio::time::Instant::now() < deadline, "{what}: still {s:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// An unattended update waits for the browser while it is open in its own window or an attached
+/// agent used it in the last minutes (or was only just let in); not for an agent that is attached
+/// but long done with it, nor for a mode the stopped browser would start in.
+#[tokio::test]
+async fn in_use_while_shown_in_its_own_window_or_driven_by_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (e, _rx) = engine(dir.path()).await;
+    let off = status(&e).await;
+    const NOW: i64 = 100 * 60_000;
+    let used = |s: &BrowserStatus| super::in_use(s, NOW).is_some();
+    assert!(!used(&off));
+    assert_eq!(e.in_use(), None);
+
+    for state in [BrowserState::Starting, BrowserState::Running] {
+        assert!(used(&BrowserStatus { state, headed: true, ..off.clone() }), "{state:?}");
+        assert!(!used(&BrowserStatus { state, headed: false, ..off.clone() }), "{state:?}, for the panel");
+    }
+    assert!(!used(&BrowserStatus { state: BrowserState::Off, headed: true, ..off.clone() }));
+
+    let downloading = |error: Option<&str>| BrowserInstall { version: "1".into(), progress: Some(40), error: error.map(str::to_owned) };
+    assert!(used(&BrowserStatus { install: Some(downloading(None)), ..off.clone() }));
+    assert!(!used(&BrowserStatus { install: Some(downloading(Some("the download stalled"))), ..off.clone() }));
+
+    let agent = |since_min: i64, active_min: Option<i64>| BrowserStatus {
+        state: BrowserState::Running,
+        attachments: vec![BrowserAttachment {
+            host_id: "h".into(),
+            agent_id: "a".into(),
+            agent_name: "ada".into(),
+            since: NOW - since_min * 60_000,
+            host_port: 9300,
+            scope: BrowserScope::Session,
+            connections: 1,
+            active_at: active_min.map(|m| NOW - m * 60_000),
+        }],
+        ..off.clone()
+    };
+    assert!(used(&agent(60, Some(4))));
+    assert!(!used(&agent(60, Some(5))), "still attached, but done with it for a while");
+    assert!(used(&agent(1, None)), "just let in, no command yet");
+    assert!(!used(&agent(60, None)));
+    e.shutdown().await;
 }
 
 /// A DevTools connection to the browser target, as a page of `origin` opens it.
@@ -234,6 +281,7 @@ async fn real_browser_lifecycle() {
     drop(cdp);
     let prefs: Value = serde_json::from_slice(&std::fs::read(profile.join("Default/Preferences")).unwrap()).unwrap();
     assert_eq!(prefs["session"]["restore_on_startup"], json!(1), "the profile continues where it left off");
+    assert_eq!(prefs["net"]["network_prediction_options"], json!(2), "and preloads nothing");
 
     // Stop and start: both cookies are still there, and the page sends them.
     let stopped: BrowserStatus = serde_json::from_value(call(&e, "browser.stop", json!({})).await.unwrap()).unwrap();

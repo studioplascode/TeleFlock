@@ -1,15 +1,16 @@
-import { ArrowLeft, MessageCircle, Mic, MicOff, PenLine, Send } from "lucide-react";
+import { ArrowLeft, MessageCircle, PenLine, Send } from "lucide-react";
 import { motion, useIsPresent } from "motion/react";
 import { type FormEvent, type KeyboardEvent as ReactKeyboardEvent, useEffect, useRef, useState } from "react";
-import { create } from "zustand";
-import { answerDraftKey, openSession, parseAgentKey, useAgent, useCore, useDraft } from "@/core";
+import { answerDraftKey, openSession, useAgent, useCore, useDraft } from "@/core";
 import type { Answer, NeedsOption } from "@/core/gen";
-import { AnimatePresence, Kbd, cn, popIn, spring } from "@/design";
-import { useRamblerDictation } from "@/features/dictation/useRamblerDictation";
-import { lessonFor } from "@/features/dictation/dictionaryLedger";
+import { AnimatePresence, Kbd, cn, ownPress, popIn, spring } from "@/design";
+import { DictatedField, useFieldText } from "@/features/dictation/DictatedField";
+import { AddCardNote, AnswerText, CardNoteField, answerField, useAnswerText, useCardNote } from "@/features/inbox/AnswerFields";
 import { FormActions, type OptionSkin, OptionTile, SendingSpinner, SkipButton, isTyping } from "@/features/inbox/AnswerParts";
-import { askGoesOn, formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "@/features/inbox/answers";
-import { byOption, give, useGiven } from "@/features/inbox/given";
+import { formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel, textEntry } from "@/features/inbox/answers";
+import { askText } from "@/features/inbox/askText";
+import { byOption, giveAnswer, useGiven } from "@/features/inbox/given";
+import { earlierChoices, useTicks } from "@/features/inbox/ticks";
 import { useHostsBrowser } from "@/features/browser/RequestCard";
 import { SecretQuickAnswer } from "@/features/session/secrets/SecretAnswer";
 import { answerAgent, openAgent, openAnswerHud, openTerminal } from "./agentActions";
@@ -26,7 +27,7 @@ const CHIP: Record<QuickAnswerAppearance, { base: string; action: string; neutra
   hero: {
     base: "min-h-8 rounded-md px-3 py-1.5 text-xs font-bold text-left",
     action: "bg-white text-[#d21a5a] shadow-[0_8px_20px_-6px_rgb(80_0_30/0.5)] hover:bg-white/90",
-    neutral: "bg-[rgb(40_0_20/0.24)] text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.18)] hover:bg-[rgb(40_0_20/0.36)]",
+    neutral: "bg-sun-well/24 text-on-sun shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_18%,transparent)] hover:bg-sun-well/36",
   },
   big: {
     base: "min-h-11 rounded-lg px-3.5 py-2.5 text-sm font-bold text-left",
@@ -35,21 +36,18 @@ const CHIP: Record<QuickAnswerAppearance, { base: string; action: string; neutra
   },
 };
 
-/** What is ticked on a multi-select, by agent: its question leaves the HUD as it is answered, and is back with its ticks when the answer didn't get through. */
-const useTicks = create<Readonly<Record<string, { requestId: string; ids: string[] }>>>()(() => ({}));
-
 export interface QuickAnswerProps {
   agentKey: string;
   appearance?: QuickAnswerAppearance;
   /** Show at most this many options; a "+N more" chip opens the HUD on this agent. */
   max?: number;
-  /** Roomy surface (Inbox, HUD): full descriptions, a textarea for input requests, Skip. */
+  /** Roomy surface (Inbox, HUD): full descriptions, the field of a text question, Skip. */
   full?: boolean;
   /** 1…N badges, Other = N+1; the keys work while focus is inside the controls. */
   numbered?: boolean;
-  /** 1–9 answer from anywhere (the HUD: one question on screen). */
+  /** 1–9 answer from anywhere, Enter sends the ticks of a multi-select (the HUD's question, the Inbox's keyed one). */
   hotkeys?: boolean;
-  /** Keys answer nothing yet: the question took another one's place a moment ago (the HUD). */
+  /** Keys answer nothing yet: the question took another one's place a moment ago. */
   paused?: boolean;
   mobile?: boolean;
   /** Offer "Chat about this" when the ask allows it (off on dense surfaces; the session has it). */
@@ -64,10 +62,12 @@ export interface QuickAnswerProps {
  * Inline answer controls for an agent's pending request (spec §1.2 "unblock in one gesture"),
  * drawn with the shared option model (`features/inbox/AnswerParts`): options with their
  * descriptions, multi-select, "Other…" free text, "Chat about this", Confirm / Cancel for bare
- * confirms, a textarea for input requests on roomy surfaces ("Answer…" → HUD on cards), or the
- * terminal when the dialog isn't answerable in-app. A multi-question ask shows "Question 2 of 3" and
- * Back (`needs.step`); a question Back brought up again shows the answer it had. A secret request
- * (`needs.secret`) gets the hidden field instead: the host refuses a Confirm without the secret.
+ * confirms, the field of a text question on roomy surfaces ("Answer…" → HUD on cards), a note on a
+ * deck's card (roomy and phone surfaces), or the terminal when the dialog isn't answerable in-app.
+ * The fields have a microphone where the answer can be said (`DictatedField`); a send waits for the
+ * words still on their way. A multi-question ask shows "Question 2 of 3" and Back (`needs.step`); a
+ * question Back brought up again shows the answer it had. A secret request (`needs.secret`) gets the
+ * hidden field instead: the host refuses a Confirm without the secret.
  */
 export function QuickAnswer(props: QuickAnswerProps) {
   const secret = useAgent(props.agentKey)?.needs?.secret;
@@ -98,98 +98,81 @@ function QuickAnswerControls({
   const controls = formControls(step);
   // The answer this question already has (Back brought it up again): its options show picked, else
   // its typed text fills Other.
-  const earlier = step?.choices?.filter((id) => needs?.options.some((o) => o.id === id)) ?? [];
+  const earlier = needs ? earlierChoices(needs) : [];
   const given = useGiven(agentKey, requestId || undefined);
   const busy = given !== undefined && !given.taken;
   const answered = given?.taken === true;
-  // the control whose answer is on its way
-  const pending = busy ? given.by : undefined;
+  // The one field that shows (Other, a text question's, a card's note): a send waits for the words still on their way into it.
+  const words = useFieldText(requestId);
+  // the control whose answer is on its way, or waits for its words
+  const pending = words.held ?? (busy ? given.by : undefined);
   // Per request (cards outlive their questions); null = untouched: the "Other…" field shows on its own when a typed answer is waiting
   const [otherState, setOtherState] = useState<{ requestId: string; open: boolean } | null>(null);
   const otherOpen = otherState?.requestId === requestId ? otherState.open : null;
   const otherKey = answerDraftKey(agentKey, requestId, "other");
-  const [otherText, setOtherText, clearOther] = useDraft(otherKey, earlier.length === 0 ? (step?.text ?? "") : "");
-  const ticks = useTicks((s) => s[agentKey]);
-  const setPicked = (ids: string[]) => useTicks.setState({ [agentKey]: { requestId, ids } });
-  const picked = ticks?.requestId === requestId ? ticks.ids : needs?.multi ? earlier : [];
-  const otherRef = useRef<HTMLInputElement>(null);
-  // Dictation into "Other…", tidied by Rambler when it is on (Settings → Dictation).
-  const ramble = useRamblerDictation({
-    hostId: parseAgentKey(agentKey).hostId,
-    // The asking agent's flock vocabulary biases the speech recognizer and goes to Rambler.
-    target: parseAgentKey(agentKey),
-    ...(needs?.title ? { about: `Agent question: ${needs.title}` } : {}),
-    text: otherText,
-    setText: setOtherText,
-    field: otherRef,
-    mobile,
-    ...(appearance === "hero" ? { tone: "sun" as const } : {}),
-    // What dictation puts in is remembered with the draft, so the answer learns the person's corrections (Your words).
-    box: otherKey,
-  });
-  const dictation = ramble.dictation;
+  const [otherText, setOtherText] = useDraft(otherKey, earlier.length === 0 ? (step?.text ?? "") : "");
+  const [picked, setPicked] = useTicks(agentKey, requestId, needs?.multi ? earlier : []);
   // a HUD card sliding out keeps its props; only the one on screen takes number keys
   const present = useIsPresent();
   const editor = !!needs && needs.kind === "input" && needs.options.length === 0;
-  const textarea = full && editor && live;
+  const textField = full && editor && live;
   // Input requests prefill with the dialog's default text, which only the session carries.
   const ui = useCore((s) => s.sessions[agentKey]?.ui);
-  const [text, setText, clearText] = useDraft(answerDraftKey(agentKey, requestId, "text"), ui && ui.id === requestId ? (ui.initial ?? "") : "");
+  const entry = textEntry(step?.input);
+  const [text, setText] = useAnswerText(agentKey, requestId, entry, ui && ui.id === requestId ? (ui.initial ?? "") : "");
   useEffect(() => {
-    if (textarea) return openSession(agentKey);
-  }, [textarea, agentKey]);
+    if (textField) return openSession(agentKey);
+  }, [textField, agentKey]);
+  const note = useCardNote(agentKey, requestId, step);
+  const root = useRef<HTMLDivElement>(null);
+  const optionsRef = useRef<HTMLDivElement>(null);
 
   // An agent's request for the user's browser: Deny only where this device can't allow it.
   const hostsBrowser = useHostsBrowser();
   const options: readonly NeedsOption[] = needs ? needsOptions(needs, hostsBrowser) : [];
 
-  /** Answers the request with the control `by`; true once it was delivered. */
-  const send = async (by: string, label: string, answer: Partial<Answer>): Promise<boolean> => {
-    if (!live || given) return false;
-    const sent = answerAgent(agentKey, requestId, { choices: [], cancel: false, chat: false, ...answer }).then(
-      () => true,
-      // answerAgent told why; the controls are open again
-      () => false,
+  /** Answers the request with the control `by`. */
+  const send = async (by: string, label: string, answer: Partial<Answer>) => {
+    if (!live) return;
+    words.drop();
+    const delivered = await giveAnswer(agentKey, { requestId, step, by, label, answer }, (full) =>
+      answerAgent(agentKey, requestId, full).then(
+        () => true,
+        // answerAgent told why; the controls are open again
+        () => false,
+      ),
     );
-    if (!(await give(agentKey, { requestId, by, label, goesOn: askGoesOn(step, answer) }, sent))) return false;
-    clearOther();
-    clearText();
-    if (!answer.back) onAnswered?.();
-    return true;
+    if (delivered && !answer.back) onAnswered?.();
+  };
+  /** `send` for what a deck's card is left with: its note goes along, once the words on their way into it are in. */
+  const sendCard = (by: string, label: string, answer: Partial<Answer>) => {
+    if (step?.card && !answer.cancel && !answer.decline) words.take(by, () => void send(by, label, answer));
+    else void send(by, label, answer);
   };
   // On a multi-select, a typed answer replaces the ticks (the host takes text only without choices).
   const showOther = !!needs?.allowOther && (otherOpen ?? otherText !== "");
-  // Closing "Other…" (Esc, an answer, the question going) takes the mic's only stop button with it: listening stops
-  // too (once), and what was said lands in the field's draft, as typed text stays there.
-  const otherShown = showOther && live && !answered && !editor;
-  const stopAsked = useRef(false);
-  useEffect(() => {
-    if (!dictation.listening) stopAsked.current = false;
-    else if (!otherShown && !stopAsked.current) {
-      stopAsked.current = true;
-      dictation.toggle();
-    }
-  }, [otherShown, dictation]);
   // A single-select's earlier answer shows picked (a tap on any option answers, that one included).
   const chosen = !needs?.multi && !showOther ? earlier[0] : undefined;
   const onOption = (o: NeedsOption) => {
-    if (!needs?.multi) void send(byOption(o.id), o.label, optionAnswer(o.id));
+    if (!needs?.multi) sendCard(byOption(o.id), o.label, optionAnswer(o.id));
     else if (!showOther) setPicked(picked.includes(o.id) ? picked.filter((x) => x !== o.id) : [...picked, o.id]);
   };
   const openOther = () => {
     setOtherState({ requestId, open: true });
     setPicked([]);
-    window.setTimeout(() => otherRef.current?.focus(), 0);
+    window.setTimeout(() => words.field.current?.focus(), 0);
   };
+  const goBack = () => sendCard("back", "Back", { back: true });
+  const sendTicks = () => void send("submit", `${picked.length} selected`, { choices: picked });
   /** 1…N picks an option, N+1 opens Other, ← goes back (Back ends this request; the previous question arrives as a new one). */
   const pickByKey = (key: string): boolean => {
     if (!live || given || paused) return false;
     if ((key === "s" || key === "S") && controls?.skip) {
-      void send("skipQuestion", "Skipped", { skip: true });
+      sendCard("skipQuestion", "Skipped", { skip: true });
       return true;
     }
     if (key === "ArrowLeft" && canBack) {
-      void send("back", "Back", { back: true });
+      goBack();
       return true;
     }
     if (!/^[1-9]$/.test(key)) return false;
@@ -206,10 +189,17 @@ function QuickAnswerControls({
     // Capture phase: the HUD's question wins over a session ask card underneath.
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.repeat || e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
-      if (pickByKey(e.key)) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
+      // A dialog or a menu over these controls has the keys.
+      const over = e.target instanceof Element ? e.target.closest("[role='dialog'],[role='menu'],[role='listbox']") : null;
+      if (over && !over.contains(root.current)) return;
+      if (e.key === "Enter") {
+        // On a button (Skip, Submit) Enter presses it, unless it is one of the options: Space ticks those.
+        const onButton = e.target instanceof HTMLButtonElement && !e.target.hasAttribute("aria-pressed");
+        if (!live || given || paused || picked.length === 0 || showOther || onButton) return;
+        sendTicks();
+      } else if (!pickByKey(e.key)) return;
+      e.preventDefault();
+      e.stopPropagation();
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
@@ -237,14 +227,14 @@ function QuickAnswerControls({
   if (answered) {
     if (given.by === "back") {
       return (
-        <div className={cn("flex items-center gap-2 text-xs font-bold", appearance === "hero" ? "text-white" : "text-mute", className)}>
+        <div className={cn("flex items-center gap-2 text-xs font-bold", appearance === "hero" ? "text-on-sun" : "text-mute", className)}>
           <SendingSpinner size={12} label="Going back" />
           Back to the previous question…
         </div>
       );
     }
     return (
-      <motion.div {...popIn} className={cn("flex items-center gap-2 text-xs font-bold", appearance === "hero" ? "text-white" : "text-ink", className)}>
+      <motion.div {...popIn} className={cn("flex items-center gap-2 text-xs font-bold", appearance === "hero" ? "text-on-sun" : "text-ink", className)}>
         <motion.span
           className="grid size-5 place-items-center rounded-full bg-done text-on-done"
           initial={{ scale: 0, rotate: -90 }}
@@ -261,8 +251,13 @@ function QuickAnswerControls({
   }
 
   const onRootKey = (e: ReactKeyboardEvent) => {
-    e.stopPropagation();
-    if (numbered && !hotkeys && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target) && pickByKey(e.key)) e.preventDefault();
+    ownPress(e);
+    // From one option to the next; in the HUD around it Tab goes to the next question.
+    if (e.key === "Tab") e.stopPropagation();
+    if (numbered && !hotkeys && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey && !isTyping(e.target) && pickByKey(e.key)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
   };
   const skin: OptionSkin = appearance === "card" ? (full ? "panel" : "card") : appearance;
   const describe = full ? "full" : "clamp";
@@ -276,16 +271,28 @@ function QuickAnswerControls({
   // Skip cancels, which omp reads as Deny / No: approvals and confirms have those as options, and omp refuses to dismiss a plan review remotely.
   const skip = full && skipOffered(needs.kind) && (needs.options.length > 0 || editor) && !controls?.form;
   // A form's own row: roomy and phone surfaces (the board's cards keep their chips).
-  const formRow = rowed && (controls?.form || controls?.decline) ? <FormActions step={step} disabled={busy} pending={pending} className="justify-end" onAnswer={(by, label, a) => void send(by, label, a)} /> : null;
+  const formRow = rowed && (controls?.form || controls?.decline) ? <FormActions step={step} disabled={busy} pending={pending} className="ml-auto justify-end" onAnswer={sendCard} /> : null;
+  const field = {
+    agentKey,
+    requestId,
+    question: askText({ title: needs.title, message: needs.question, command: needs.command, approval: needs.kind === "approval" }).headline,
+    words,
+    mobile,
+    sent: busy,
+  };
 
   const submitOther = (e: FormEvent) => {
     e.preventDefault();
-    const answer = otherAnswer(otherText);
-    if (!answer.text) return;
-    // What the person corrected in dictated words joins their words (Your words) once the answer is delivered.
-    const lesson = lessonFor(otherKey, otherText);
-    void send("other", answer.text, answer).then((ok) => {
-      if (ok) lesson();
+    words.take("other", (said = "") => {
+      const answer = otherAnswer(said);
+      if (answer.text) void send("other", answer.text, answer);
+    });
+  };
+  const submitText = () => {
+    const spoken = words.voice !== null;
+    words.take("submit", (said = text) => {
+      // An empty answer is one the person leaves empty, not one the microphone missed.
+      if (!spoken || said.trim()) void send("submit", "Submitted", { text: said });
     });
   };
 
@@ -306,7 +313,7 @@ function QuickAnswerControls({
   );
 
   return (
-    <div className={cn("flex flex-col gap-1.5", className)} onClick={stop} onPointerDown={stop} onKeyDown={onRootKey}>
+    <div ref={root} className={cn("flex flex-col gap-1.5", className)} onClick={stop} onPointerDown={stop} onKeyDown={onRootKey}>
       {step && (stepLabel(step) || canBack) && (
         <div className={cn("flex flex-wrap items-center gap-x-2 gap-y-1 font-bold", rowed ? "text-xs" : "text-2xs")}>
           {stepLabel(step) && <span className="text-mute tabular">{stepLabel(step)}</span>}
@@ -314,7 +321,7 @@ function QuickAnswerControls({
             <button
               type="button"
               disabled={busy}
-              onClick={() => void send("back", "Back", { back: true })}
+              onClick={goBack}
               title={hotkeys || numbered ? "Previous question (←)" : "Previous question"}
               className={cn(chip.base, chip.neutral, "pressable focus-ring inline-flex items-center gap-1.5", pending !== "back" && "disabled:opacity-50", appearance === "big" && "min-h-9 py-1.5")}
             >
@@ -324,27 +331,14 @@ function QuickAnswerControls({
           )}
         </div>
       )}
-      {textarea ? (
+      {textField ? (
         <div className="flex flex-col gap-1.5">
-          <textarea
-            value={text}
-            onChange={(e) => setText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                e.preventDefault();
-                void send("submit", "Submitted", { text });
-              }
-            }}
-            rows={mobile ? 4 : 5}
-            aria-label="Your answer"
-            placeholder="Type your answer…"
-            className={cn("well w-full resize-y rounded-md px-3 py-2.5 font-mono text-xs leading-relaxed text-ink outline-none placeholder:text-mute-2 focus-ring", mobile && "text-sm")}
-          />
+          <AnswerText {...field} entry={entry} value={text} setValue={setText} onSubmit={submitText} />
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               disabled={busy}
-              onClick={() => void send("submit", "Submitted", { text })}
+              onClick={submitText}
               className={cn(chip.base, chip.action, "pressable focus-ring flex items-center gap-1.5", pending !== "submit" && "disabled:opacity-60")}
             >
               {pending === "submit" ? <SendingSpinner /> : <Send className="size-3.5" aria-hidden />}
@@ -352,7 +346,12 @@ function QuickAnswerControls({
             </button>
             {!mobile && (
               <span className="text-2xs font-semibold text-mute-2">
-                <Kbd>Ctrl</Kbd> <Kbd>Enter</Kbd>
+                {entry.multiline && (
+                  <>
+                    <Kbd>Ctrl</Kbd>{" "}
+                  </>
+                )}
+                <Kbd>Enter</Kbd>
               </span>
             )}
             {skip && <SkipButton className="ml-auto" disabled={busy} pending={pending === "skip"} onClick={() => void send("skip", "Skipped", { cancel: true })} />}
@@ -368,10 +367,13 @@ function QuickAnswerControls({
       ) : (
         <>
           <div
+            ref={optionsRef}
+            // Takes the focus from the note, for the number keys.
+            tabIndex={note.offered ? -1 : undefined}
             role="group"
             aria-label="Options"
             className={cn(
-              "gap-1.5",
+              "gap-1.5 outline-none",
               full && appearance === "card"
                 ? "grid grid-cols-1 sm:grid-cols-2"
                 : appearance === "big"
@@ -415,7 +417,7 @@ function QuickAnswerControls({
               <button
                 type="button"
                 disabled={busy || picked.length === 0 || showOther}
-                onClick={() => void send("submit", `${picked.length} selected`, { choices: picked })}
+                onClick={sendTicks}
                 className={cn(chip.base, chip.action, "pressable focus-ring inline-flex items-center gap-1.5", pending !== "submit" && "disabled:opacity-50")}
               >
                 {pending === "submit" && <SendingSpinner />}
@@ -426,45 +428,47 @@ function QuickAnswerControls({
           <AnimatePresence initial={false}>
             {showOther && (
               <motion.form
-                key="other"
+                key={otherKey}
                 onSubmit={submitOther}
                 initial={{ opacity: 0, height: 0 }}
                 animate={{ opacity: 1, height: "auto" }}
                 exit={{ opacity: 0, height: 0 }}
                 transition={spring.snappy}
-                className="flex flex-wrap gap-1.5 overflow-hidden"
+                // room for the field's focus ring inside what the animation cuts off
+                className="-m-1 overflow-hidden p-1"
               >
-                {ramble.panel && <div className="basis-full">{ramble.panel}</div>}
-                <input
-                  ref={otherRef}
+                <DictatedField
+                  {...answerField(agentKey, requestId, field.question, "other")}
+                  ref={words.field}
+                  onVoice={words.onVoice}
+                  value={otherText}
+                  setValue={setOtherText}
+                  mobile={mobile}
+                  {...(appearance === "hero" ? { tone: "sun" as const } : {})}
+                  sent={busy}
                   autoFocus={otherOpen === true}
-                  value={dictation.listening && dictation.interim ? `${otherText}${otherText && !otherText.endsWith(" ") ? " " : ""}${dictation.interim}` : otherText}
-                  onChange={(e) => setOtherText(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.key !== "Escape") return;
                     e.stopPropagation();
-                    if (e.key === "Escape") setOtherState({ requestId, open: false });
+                    words.drop();
+                    setOtherState({ requestId, open: false });
                   }}
                   placeholder={needs.multi ? "Your own answer (replaces the ticks)…" : "Type your own answer…"}
                   aria-label="Your answer"
+                  bare
+                  boxClassName="gap-1.5"
                   className={cn(
-                    "min-w-0 flex-1 rounded-sm px-2.5 text-xs font-semibold outline-none focus-ring",
-                    appearance === "hero" ? "bg-white/90 text-[#3a0a1c] placeholder:text-[#3a0a1c]/50" : "well text-ink placeholder:text-mute-2",
+                    "rounded-sm px-2.5 text-xs font-semibold outline-none focus-ring",
+                    appearance === "hero" ? "bg-white/90 text-[#3a0a1c] placeholder:text-[#3a0a1c]/65" : "well text-ink placeholder:text-mute-2",
                     appearance === "big" ? "min-h-11 text-sm" : "h-8",
                   )}
+                  micClassName={cn(chip.base, chip.neutral, "h-auto w-auto px-2 touch-hit-tight [&_svg]:size-3.5")}
+                  trailing={
+                    <button type="submit" disabled={busy || !(otherText.trim() || words.voice)} className={cn(chip.base, chip.action, "pressable focus-ring", pending !== "other" && "disabled:opacity-50")}>
+                      {pending === "other" ? <SendingSpinner /> : "Send"}
+                    </button>
+                  }
                 />
-                {dictation.supported && (
-                  <button
-                    type="button"
-                    aria-label={dictation.listening ? "Stop dictation" : "Dictate"}
-                    onClick={dictation.toggle}
-                    className={cn(chip.base, chip.neutral, "pressable focus-ring grid shrink-0 place-items-center px-2", dictation.listening && "tf-loop animate-breathe [--tf-breath:1.1s]")}
-                  >
-                    {dictation.listening ? <MicOff className="size-3.5" /> : <Mic className="size-3.5" />}
-                  </button>
-                )}
-                <button type="submit" disabled={busy || !otherText.trim()} className={cn(chip.base, chip.action, "pressable focus-ring", pending !== "other" && "disabled:opacity-50")}>
-                  {pending === "other" ? <SendingSpinner /> : "Send"}
-                </button>
               </motion.form>
             )}
           </AnimatePresence>
@@ -473,7 +477,13 @@ function QuickAnswerControls({
               <SkipButton disabled={busy} pending={pending === "skip"} onClick={() => void send("skip", "Skipped", { cancel: true })} />
             </div>
           )}
-          {formRow}
+          {rowed && note.shown && <CardNoteField {...field} note={note} onLeave={() => optionsRef.current?.focus()} />}
+          {(formRow || (rowed && note.offered && !note.shown)) && (
+            <div className="flex flex-wrap items-center gap-1">
+              {rowed && <AddCardNote note={note} disabled={busy} />}
+              {formRow}
+            </div>
+          )}
         </>
       )}
     </div>

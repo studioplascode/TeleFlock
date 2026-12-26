@@ -286,7 +286,7 @@ const safeLocalStorage: StateStorage = {
 
 export const useDispatch = create<DispatchState>()(
   persist(
-    (set) => ({
+    (set, get) => ({
       threads: {},
       lastHost: null,
       lastRepo: {},
@@ -321,11 +321,12 @@ export const useDispatch = create<DispatchState>()(
         }),
       setOptions: (options) => set({ options }),
       trust: (key) => set((s) => ({ trusted: { ...s.trusted, [key]: true } })),
-      learnRemotes: (found) =>
-        set((s) => {
-          const changed = Object.entries(found).filter(([k, v]) => s.remotes[k] !== v);
-          return changed.length ? { remotes: { ...s.remotes, ...Object.fromEntries(changed) } } : s;
-        }),
+      // Called on every update of any host. `persist` saves the whole store after each `set`, one that changes nothing too.
+      learnRemotes: (found) => {
+        const { remotes } = get();
+        const changed = Object.entries(found).filter(([k, v]) => remotes[k] !== v);
+        if (changed.length) set({ remotes: { ...remotes, ...Object.fromEntries(changed) } });
+      },
       add: (key, entry) => set((s) => ({ threads: { ...s.threads, [key]: [...(s.threads[key] ?? []), entry].slice(-MAX_ENTRIES) } })),
       patch: (key, id, patch) =>
         set((s) => {

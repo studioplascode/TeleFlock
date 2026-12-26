@@ -1,6 +1,6 @@
 import { ArrowUpRight, Brain, GitBranch, MessagesSquare, Sparkles, SquareTerminal } from "lucide-react";
 import type { ReactNode } from "react";
-import { type AgentView, useAgent, useCore, useHostStale, useSession } from "@/core";
+import { type AgentView, useAgent, useCore, useHostStale, useLastEventAt, useSession } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Subagent } from "@/core/gen";
 import { AgentGlyph, Button, Elapsed, formatAge, formatCompact, formatElapsed, formatUsd, ProgressRing, Shimmer, Skeleton, StatusOrb, StatusPill, useNow } from "@/design";
@@ -15,13 +15,13 @@ import { RetryLine } from "@/features/board/RetryLine";
 import { retryOf } from "@/features/board/retry";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
-import { herdrAgentWord, herdrOrbStatus } from "@/features/hosts/herdrHealth";
-import { agentStatus } from "@/features/session/api";
+import { herdrAgentWord } from "@/features/hosts/herdrHealth";
+import { useShownStatus } from "@/features/session/api";
 import { StateWord } from "@/features/session/header/SessionHeader";
 import { ProgressLine } from "@/features/session/header/ProgressLine";
 import { useSessionUi } from "@/features/session/state";
 import { SubagentMeters } from "@/features/session/subagents/SubagentMeters";
-import { SUB_LABEL, SUB_STATUS } from "@/features/session/subagents/Subagents";
+import { SUB_LABEL, SUB_STATUS, SubagentActivity } from "@/features/session/subagents/Subagents";
 import { AgentNote } from "@/features/notes/AgentNote";
 import { ACTIONS, agentStateId, NEEDS_WORD } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
@@ -96,7 +96,7 @@ function SummaryBlock({ view }: { view: SummaryView }) {
 function Times({ agent }: { agent: AgentView }) {
   const state = agentStateId(agent);
   const now = useNow(state === "running" || state === "needs" ? 1000 : 30_000);
-  const last = agent.live.lastEventAt;
+  const last = useLastEventAt(agent.key);
   return (
     <>
       <span className="tabular">{stateClock(agent, now)}</span>
@@ -136,8 +136,8 @@ export function AgentPeek({ agentKey, focus }: { agentKey: string; focus: boolea
   const heavy = useNotableLoad(agentKey);
   const worktree = useCore((s) => (agent ? s.hosts[hostId]?.state.workspaces.find((w) => w.id === agent.workspaceId)?.worktree : undefined));
   const summary = useSummary(agent ? { kind: "agent", agent } : null);
+  const status = useShownStatus(agent);
   if (!agent) return <p className="p-3.5 text-xs text-mute">This agent is gone.</p>;
-  const status = herdr ? herdrOrbStatus(herdr) : agentStatus(agent);
   const omp = agent.omp;
   const live = !stale && !herdr;
   const running = agent.column === "running" && live;
@@ -299,7 +299,7 @@ export function SubagentPeek({ agentKey, subId, focus }: { agentKey: string; sub
       <SummaryBlock view={summary} />
 
       <section aria-label="Now" className="flex flex-col gap-2 px-3.5">
-        {sub.line && <p className="truncate font-mono text-[11px] text-mute">{running ? <Shimmer>{sub.line}</Shimmer> : sub.line}</p>}
+        <SubagentActivity sub={sub} className="block truncate font-mono text-[11px] text-mute" />
         <SubagentMeters sub={sub} size="md" />
       </section>
 

@@ -1,6 +1,6 @@
 import type { FormAnswer } from "@/core/formAnswer";
 import type { PresentKind, PresentedArtifact } from "@/core/gen";
-import { CARD_FLIGHT_WEBM, CHIMES_WAV, Q3_BOARD_PACK_ZIP, Q3_REPORT_PDF } from "./presentedMedia";
+import { cardFlightWebm, chimesWav, q3BoardPackZip, q3ReportPdf } from "./presentedMedia";
 import { written } from "./richContent";
 import { DATA_FOLDER_PNG } from "./screenshots";
 import { bash, say, type Step, think } from "./scripts";
@@ -26,7 +26,7 @@ interface PresentedDoc {
    * working directory, `~` to its home); absent for inline `content`.
    */
   source?: string;
-  /** The snapshot: the document's text, or the file's bytes. */
+  /** The snapshot: the document's text, or the file's bytes (a getter: they are made when first read). */
   body: string | Uint8Array;
   /** The files the document loads, by their path relative to it (what the bridge copies): text, or an image's bytes. */
   assets: Record<string, string | Uint8Array>;
@@ -612,11 +612,47 @@ const REPORT_1: PresentedDoc = {
   assets: { "report.css": REPORT_CSS, "logo.svg": LOGO_SVG, "grid.svg": GRID_SVG },
 };
 const REPORT_2: PresentedDoc = { ...REPORT_1, version: 2, body: REPORT_PAGE_2 };
-const REPORT_PDF: PresentedDoc = { title: "Q3 report (PDF)", kind: "pdf", version: 1, source: "~/finance/q3-report/q3-report.pdf", body: Q3_REPORT_PDF, assets: {} };
-const BOARD_PACK: PresentedDoc = { title: "Q3 board pack data", kind: "file", version: 1, source: "~/finance/q3-report/q3-board-pack.zip", body: Q3_BOARD_PACK_ZIP, assets: {} };
+const REPORT_PDF: PresentedDoc = {
+  title: "Q3 report (PDF)",
+  kind: "pdf",
+  version: 1,
+  source: "~/finance/q3-report/q3-report.pdf",
+  get body() {
+    return q3ReportPdf();
+  },
+  assets: {},
+};
+const BOARD_PACK: PresentedDoc = {
+  title: "Q3 board pack data",
+  kind: "file",
+  version: 1,
+  source: "~/finance/q3-report/q3-board-pack.zip",
+  get body() {
+    return q3BoardPackZip();
+  },
+  assets: {},
+};
 const PIPELINE_DOC: PresentedDoc = { title: "Board pack pipeline", kind: "mermaid", version: 1, body: PIPELINE, assets: {} };
-const CHIMES: PresentedDoc = { title: "Notification chimes", kind: "audio", version: 1, source: "docs/media/notification-chimes.wav", body: CHIMES_WAV, assets: {} };
-const CARD_FLIGHT: PresentedDoc = { title: "Card flight", kind: "video", version: 1, source: "docs/media/card-flight.webm", body: CARD_FLIGHT_WEBM, assets: {} };
+const CHIMES: PresentedDoc = {
+  title: "Notification chimes",
+  kind: "audio",
+  version: 1,
+  source: "docs/media/notification-chimes.wav",
+  get body() {
+    return chimesWav();
+  },
+  assets: {},
+};
+const CARD_FLIGHT: PresentedDoc = {
+  title: "Card flight",
+  kind: "video",
+  version: 1,
+  source: "docs/media/card-flight.webm",
+  get body() {
+    return cardFlightWebm();
+  },
+  assets: {},
+};
 const PRESENTED = [NOTES_1, NOTES_2, REPORT_1, REPORT_2, REPORT_PDF, BOARD_PACK, PIPELINE_DOC, CHIMES, CARD_FLIGHT, IDEAS_DOC];
 
 /** The kinds whose snapshot has an extension of its own; the others keep the source's (a file without a usable one: `bin`). */
@@ -752,7 +788,7 @@ export function q3ReportSteps(): Step[] {
     presentStep(REPORT_2),
     say("Version 2 adds the regional breakdown and puts Q2 next to Q3 in the chart. APAC grew fastest (+36.2%) since the Singapore region opened in July; the Americas are still 54% of revenue."),
     { t: "user", text: "The board pack wants it as a PDF, with the numbers behind it so finance can check them. And draw how it all fits together, for the wiki." },
-    bash("cd ~/finance/q3-report && chromium --headless --no-pdf-header-footer --print-to-pdf=q3-report.pdf report-print.html", [`${Q3_REPORT_PDF.length} bytes written to file q3-report.pdf`], 3100),
+    bash("cd ~/finance/q3-report && chromium --headless --no-pdf-header-footer --print-to-pdf=q3-report.pdf report-print.html", [`${q3ReportPdf().length} bytes written to file q3-report.pdf`], 3100),
     presentStep(REPORT_PDF),
     bash(
       "cd ~/finance/q3-report && zip -0 q3-board-pack.zip q3-revenue-by-plan.csv q3-revenue-by-region.csv README.txt",
@@ -767,17 +803,17 @@ export function q3ReportSteps(): Step[] {
 
 /** Back to the docs: the notifications page gets TeleFlock's four chimes as a file anyone can play, the board page a card's flight as a clip. */
 export function docsMediaSteps(): Step[] {
-  const seconds = ((CHIMES_WAV.length - 44) / 2 / 16_000).toFixed(1);
+  const seconds = ((chimesWav().length - 44) / 2 / 16_000).toFixed(1);
   const kb = (bytes: Uint8Array) => Math.round(bytes.length / 1024);
   return [
     { t: "user", text: "Last ones for the docs: the notifications page should let people hear the chimes, and the board page could show a card moving lanes. Make both and show me." },
     bash(
       "bun scripts/render-chimes.ts --out docs/media/notification-chimes.wav",
-      ["needs you · finished · presented · error", `4 chimes, ${seconds} s, 16 kHz mono: docs/media/notification-chimes.wav (${kb(CHIMES_WAV)} KB)`],
+      ["needs you · finished · presented · error", `4 chimes, ${seconds} s, 16 kHz mono: docs/media/notification-chimes.wav (${kb(chimesWav())} KB)`],
       1400,
     ),
     presentStep(CHIMES),
-    bash("bun scripts/record-board.ts --flight --size 256x144 --out docs/media/card-flight.webm", [`2.5 s, 256×144, 12 fps, VP8: docs/media/card-flight.webm (${kb(CARD_FLIGHT_WEBM)} KB)`], 2600),
+    bash("bun scripts/record-board.ts --flight --size 256x144 --out docs/media/card-flight.webm", [`2.5 s, 256×144, 12 fps, VP8: docs/media/card-flight.webm (${kb(cardFlightWebm())} KB)`], 2600),
     presentStep(CARD_FLIGHT),
     say("Both are in the cards above. The chimes play in order: **needs you** (rising), **finished** (falling), **a presented document** (a soft rise) and **an error** (low). The clip is a card flying from the first lane to the last, 2.5 s, small enough to sit in the docs as it is."),
   ];

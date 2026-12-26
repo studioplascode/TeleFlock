@@ -42,8 +42,9 @@ use tf_proto::model::{
 };
 use tf_proto::{ApiError, Millis};
 
-use crate::bridge::{BridgeCaps, BridgeHandle};
+use crate::bridge::{BridgeCaps, BridgeError, BridgeHandle};
 use crate::clients::ClientHandle;
+use crate::load_turns::{Turn, Turns};
 use crate::sends::Unsent;
 use crate::sync::{Fanout, Tree};
 use crate::state::persist::Persist;
@@ -56,6 +57,12 @@ const FLUSH_EVERY: Duration = Duration::from_millis(50);
 /// At most one `meta` event per session this often; the latest state always goes out, the ones
 /// in between are folded into it.
 const META_EVERY: Duration = Duration::from_millis(500);
+/// How long an app that shows the session tree is taken to look at it; it says so again meanwhile
+/// ([`OmpSession::watch_tree`]).
+const TREE_LOOK: Duration = Duration::from_secs(30);
+/// The session tree is fetched no more often than this while omp works: omp goes through the whole
+/// session for it, and a turn moves it on every few seconds.
+const TREE_EVERY: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(5) };
 const POLL_EVERY: Duration = Duration::from_millis(1500);
 /// A failed join is retried after 2 s, doubled per consecutive failure up to 60 s (±25 %), for as
 /// long as the room stays published: a slow host is never given up on.
@@ -128,6 +135,8 @@ pub struct OmpView {
     pub turn_active: bool,
     /// Nothing of the reply the model works on arrived so far (`Replica::awaiting_reply`).
     pub awaiting_reply: bool,
+    /// The newest reply's first and newest event (`Replica::heard`).
+    pub heard: Option<(Millis, Millis)>,
     /// omp compacts the session by its own events (`Replica::compaction`).
     pub compaction: Option<tf_proto::CompactionRun>,
     /// When the newest conversation row started (`Replica::last_turn_row_at`): idle recaps older
@@ -170,11 +179,18 @@ pub struct BoardMeta {
 /// ([`OmpView::undo`]): omp dropped it, or it became no message (a command).
 const SENT_LANDS: Millis = 30_000;
 
-/// What a session tree was fetched for ([`OmpSession::claim_tree_refresh`]).
+/// What a session tree was fetched for: the raw omp leaf, and the step-caption count (a caption
+/// changes labels without moving the leaf).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TreeKey {
     leaf: Option<String>,
     rev: Option<u64>,
+}
+
+impl TreeKey {
+    fn of(state: &crate::bridge::CtlState) -> TreeKey {
+        TreeKey { leaf: state.leaf_id.clone(), rev: state.tree_rev }
+    }
 }
 
 pub(crate) struct SessionState {
@@ -213,10 +229,15 @@ pub(crate) struct SessionState {
     last_cost: Option<CostInfo>,
     first_prompt: Option<String>,
     overlay: MetaOverlay,
-    /// The session tree from the bridge (`getTree`), refreshed when the omp leaf moves.
+    /// The session tree from the bridge (`getTree`), as somebody last looked at it
+    /// ([`OmpSession::refresh_tree`]).
     tree: Option<Arc<TreeInfo>>,
-    /// Raw omp leaf id the cached (or in-flight) session tree was fetched for.
     tree_for: Option<TreeKey>,
+    /// Until when an app shows it.
+    tree_watched: Option<Instant>,
+    /// A fetch of it runs, or waits for its time; when the last one ended.
+    tree_fetching: bool,
+    tree_fetched: Option<Instant>,
     /// Bumped whenever `tree` changes; `tree_sent` is the value the last `meta` or reset carried.
     tree_rev: u64,
     tree_sent: u64,
@@ -251,13 +272,17 @@ impl Due {
 }
 
 impl SessionState {
-    fn claim_tree(&mut self, leaf: &Option<String>, rev: Option<u64>) -> bool {
-        let key = TreeKey { leaf: leaf.clone(), rev };
-        if self.tree_for.as_ref() == Some(&key) {
-            return false;
+    /// Claims the next fetch of the session tree when omp (at rest: `idle`) is no longer at what
+    /// the cached one was fetched for, and says how long it waits. One at a time: whoever has it
+    /// looks again afterwards.
+    fn claim_tree(&mut self, now: &TreeKey, idle: bool) -> Option<Duration> {
+        if self.tree_fetching || self.tree_for.as_ref() == Some(now) {
+            return None;
         }
-        self.tree_for = Some(key);
-        true
+        self.tree_fetching = true;
+        // At rest only the user moves it, who wants to see it move.
+        let last = self.tree_fetched.filter(|_| !idle);
+        Some(last.map_or(Duration::ZERO, |t| (t + TREE_EVERY).saturating_duration_since(Instant::now())))
     }
 
     pub(crate) fn new(replica: Replica) -> SessionState {
@@ -283,6 +308,9 @@ impl SessionState {
             overlay: MetaOverlay::default(),
             tree: None,
             tree_for: None,
+            tree_watched: None,
+            tree_fetching: false,
+            tree_fetched: None,
             tree_rev: 0,
             tree_sent: 0,
             meta_due: false,
@@ -437,6 +465,10 @@ pub struct OmpSession {
     pub(crate) undoing: Arc<tokio::sync::Mutex<()>>,
     /// How many loads of the whole session from a live source run now ([`OmpSession::loading`]).
     loads: watch::Sender<usize>,
+    /// [`Self::awaited`], until a load is in place.
+    awaited: Arc<AtomicBool>,
+    /// A load is in place ([`Loaded::take_over`]), or the session ended.
+    filled: Notify,
     pub(crate) bridge: BridgeHandle,
 }
 
@@ -472,6 +504,8 @@ impl OmpSession {
             fanout: Mutex::default(),
             undoing: Arc::default(),
             loads: watch::Sender::new(0),
+            awaited: Arc::default(),
+            filled: Notify::new(),
             bridge,
         }
     }
@@ -497,13 +531,52 @@ impl OmpSession {
 
     /// Waits while that lasts, `within` at the most.
     pub(crate) async fn loaded(&self, within: Duration) {
+        self.awaited();
         let mut loads = self.loads.subscribe();
         let _ = tokio::time::timeout(within, loads.wait_for(|n| *n == 0)).await;
     }
 
-    /// Nothing of the session was ever loaded: it has no rows to show yet.
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lock().replica.header().is_none()
+    /// The session's first load is still to come: nothing of it is here, and its link does not say
+    /// that nothing will be.
+    fn is_unloaded(&self) -> bool {
+        let st = self.lock();
+        st.replica.header().is_none() && st.link == LinkState::Connecting
+    }
+
+    /// Waits for the session's first load, `within` at the most. False while it is still to come: its
+    /// copy must not pass for an empty chat.
+    pub(crate) async fn first_loaded(&self, within: Duration) -> bool {
+        if !self.is_unloaded() {
+            return true;
+        }
+        self.awaited();
+        let filled = async {
+            loop {
+                let filled = self.filled.notified();
+                if self.is_closed() || !self.is_unloaded() {
+                    return;
+                }
+                filled.await;
+            }
+        };
+        let _ = tokio::time::timeout(within, filled).await;
+        !self.is_unloaded()
+    }
+
+    /// Somebody waits for the session: its next load goes before those nobody waits for
+    /// ([`crate::load_turns`]), also when they gave up meanwhile (an app asks again).
+    pub(crate) fn awaited(&self) {
+        self.awaited.store(true, Ordering::Relaxed);
+    }
+
+    /// The turn to load the session whole from its file of `size` bytes.
+    pub(crate) async fn load_turn(&self, inner: &Inner, size: u64) -> Turn {
+        inner.turns.load(size, self.awaited.clone()).await
+    }
+
+    /// A client opens the session ([`crate::settle::Asked::looked_at`]).
+    pub(crate) fn looked_at(&self) {
+        self.lock().settle.looked_at = true;
     }
 
     /// The transcript has a message of these words, with as many images, sent at `since` or later.
@@ -657,31 +730,72 @@ impl OmpSession {
         (file, st.replica.main_agent_id().unwrap_or(crate::agent_chat::MAIN_AGENT).to_owned())
     }
 
-    /// Claims a tree refresh for the raw omp leaf `leaf` and step-caption count `rev` (a caption
-    /// lands without moving the leaf); `false` when the cached or in-flight tree already covers
-    /// them.
-    pub fn claim_tree_refresh(&self, leaf: &Option<String>, rev: Option<u64>) -> bool {
-        self.lock().claim_tree(leaf, rev)
+    /// An app shows the session tree (`session.watchTree`): it is kept current for [`TREE_LOOK`].
+    /// Answers once there is one to show.
+    pub async fn watch_tree(self: &Arc<Self>) -> Result<(), BridgeError> {
+        let first = {
+            let mut st = self.lock();
+            st.tree_watched = Some(Instant::now() + TREE_LOOK);
+            st.tree.is_none()
+        };
+        if first && self.tree_due().is_some() {
+            self.fetch_tree().await?;
+        }
+        self.refresh_tree();
+        Ok(())
     }
 
-    /// Stores a fetched tree (`None` = the fetch failed; the next state change retries).
-    /// `legacy_labels`: the bridge is older than 2.10.0, so its `[tool calls]` nodes are labelled
-    /// from the replica's tool rows ([`crate::tree_labels`]).
-    pub fn set_tree(self: &Arc<Self>, tree: Option<TreeInfo>, legacy_labels: bool) {
+    /// Fetches the session tree when omp moved on from the cached one and somebody looks at it: an
+    /// app that shows it, or one that has the session open and does not say what it shows. The last
+    /// fetch always comes after omp's last move.
+    pub fn refresh_tree(self: &Arc<Self>) {
+        let Some(wait) = self.tree_due() else { return };
+        let session = self.clone();
+        tokio::spawn(async move {
+            let mut due = Some(wait);
+            while let Some(wait) = due {
+                tokio::time::sleep(wait).await;
+                if let Err(e) = session.fetch_tree().await {
+                    // The next move, or the next look, tries again.
+                    debug!(session = %session.session_id, "session tree fetch failed: {e}");
+                    return;
+                }
+                due = session.tree_due();
+            }
+        });
+    }
+
+    fn tree_due(&self) -> Option<Duration> {
+        let omp = self.bridge.by_session(&self.session_id)?;
+        let unsaid = self.subscribers().looks_unsaid();
         let mut st = self.lock();
-        let Some(mut tree) = tree else {
-            st.tree_for = None;
-            return;
-        };
-        if legacy_labels {
-            crate::tree_labels::relabel(&mut tree, &st.replica);
+        if !unsaid && st.tree_watched.is_none_or(|until| until <= Instant::now()) {
+            return None;
         }
-        if st.tree.as_deref() == Some(&tree) {
-            return;
+        st.claim_tree(&TreeKey::of(&omp.state), omp.state.idle)
+    }
+
+    /// The fetch [`SessionState::claim_tree`] gave out.
+    async fn fetch_tree(self: &Arc<Self>) -> Result<(), BridgeError> {
+        let omp = self.bridge.by_session(&self.session_id);
+        let fetched = self.bridge.get_tree(&self.session_id).await;
+        let mut st = self.lock();
+        st.tree_fetching = false;
+        st.tree_fetched = Some(Instant::now());
+        let mut tree = fetched?;
+        if let Some(omp) = omp {
+            st.tree_for = Some(TreeKey::of(&omp.state));
+            // `[tool calls]` nodes are labelled from the replica's tool rows.
+            if crate::tree_labels::legacy_bridge(&omp.bridge_version) {
+                crate::tree_labels::relabel(&mut tree, &st.replica);
+            }
         }
-        st.tree = Some(Arc::new(tree));
-        st.tree_rev += 1;
-        emit_meta(self, &mut st);
+        if st.tree.as_deref() != Some(&tree) {
+            st.tree = Some(Arc::new(tree));
+            st.tree_rev += 1;
+            emit_meta(self, &mut st);
+        }
+        Ok(())
     }
 
     pub fn link(&self) -> (LinkState, Option<String>) {
@@ -796,7 +910,7 @@ impl OmpSession {
         for r in replies {
             match self.route()? {
                 Route::Bridge(_) => {
-                    self.bridge.ui_response(&self.session_id, r.req_id, r.value.as_deref()).await.map_err(ApiError::from)?
+                    self.bridge.ui_response(&self.session_id, r.req_id, r.value.as_deref(), r.note.as_deref()).await.map_err(ApiError::from)?
                 }
                 Route::Collab(guest) => guest.ui_response(r.req_id, r.value).map_err(guest_err)?,
             }
@@ -918,6 +1032,7 @@ impl OmpSession {
             first_prompt: st.first_prompt.clone(),
             turn_active: st.replica.turn_started_at().is_some(),
             awaiting_reply: st.replica.awaiting_reply(),
+            heard: st.replica.heard(),
             compaction: st.replica.compaction().cloned(),
             last_turn_row_at: st.replica.last_turn_row_at(),
             retry: st.replica.retry_wait(now).cloned(),
@@ -968,6 +1083,7 @@ impl OmpSession {
             room.guest.close();
         }
         self.feed_kick.notify_one();
+        self.filled.notify_waiters();
     }
 }
 
@@ -986,12 +1102,14 @@ pub(crate) struct Loaded {
 }
 
 impl Loaded {
-    /// Puts it in the place of the session's (`st`), with what came to that one meanwhile.
-    pub(crate) fn take_over(self, st: &mut SessionState) -> tf_collab::Update {
+    /// Puts it in the place of `session`'s (`st`), with what came to that one meanwhile.
+    pub(crate) fn take_over(self, session: &OmpSession, st: &mut SessionState) -> tf_collab::Update {
         let Loaded { replica, mut update } = self;
         let was = st.replica.take_over(replica, &mut update);
         // Freeing the rows of a large session takes a while too.
         tokio::task::spawn_blocking(move || drop(was));
+        session.awaited.store(false, Ordering::Relaxed);
+        session.filled.notify_waiters();
         update
     }
 }
@@ -1039,7 +1157,7 @@ fn first_prompt_in(events: &[SessionEvent]) -> Option<String> {
 
 /// Bridge-derived session facts layered over the replica's meta (the companion
 /// extension knows model/thinking/mode/queue precisely; collab lags or lacks them). The session
-/// tree, also from the bridge, is kept beside it ([`OmpSession::set_tree`]).
+/// tree, also from the bridge, is kept beside it ([`OmpSession::refresh_tree`]).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetaOverlay {
     pub bridge: bool,
@@ -1430,6 +1548,8 @@ pub(crate) struct Inner {
     pub(crate) cancel: CancellationToken,
     /// The companion-extension server: bridges ≥ 2.0 serve their sessions ([`crate::feed`]).
     pub(crate) bridge: BridgeHandle,
+    /// Whose turn it is to read a session whole.
+    turns: Arc<Turns>,
     /// omp's sessions dir, where the settle watchdog looks up the file of a session no bridge
     /// names ([`crate::settle`]; tests point it at their own).
     pub(crate) sessions_root: Mutex<std::path::PathBuf>,
@@ -1501,6 +1621,7 @@ impl OmpHandle {
             persist,
             cancel,
             bridge,
+            turns: Arc::default(),
             sessions_root: Mutex::new(crate::ops::host::omp_agent_dir().join("sessions")),
         });
         let me = Self { inner };
@@ -1604,6 +1725,7 @@ impl OmpHandle {
         let mut reset = None;
         if let Some(s) = self.session(session_id) {
             if s.link().0 != LinkState::Live {
+                s.awaited();
                 if let Some(guest) = s.guest() {
                     let _ = guest.resync();
                 }
@@ -1630,6 +1752,13 @@ impl OmpHandle {
 
     pub fn session(&self, session_id: &str) -> Option<Arc<OmpSession>> {
         self.inner.session(session_id)
+    }
+
+    /// Somebody waits for omp session `session_id` to be live ([`OmpSession::awaited`]).
+    pub(crate) fn awaited(&self, session_id: &str) {
+        if let Some(s) = self.session(session_id).filter(|s| s.link().0 != LinkState::Live) {
+            s.awaited();
+        }
     }
 
     pub fn session_by_pid(&self, pid: u32) -> Option<Arc<OmpSession>> {
@@ -2281,7 +2410,7 @@ async fn pump(weak: Weak<Inner>, session: Arc<OmpSession>, mut rx: tokio::sync::
             // A room that left the session ends nothing for its subscribers.
             let kept = matches!(st.transport, Transport::Detached) && st.room_lost.is_some();
             let mut update = match loaded {
-                Some(loaded) => loaded.take_over(&mut st),
+                Some(loaded) => loaded.take_over(&session, &mut st),
                 None if kept => tf_collab::Update::default(),
                 None => st.replica.apply(&ev, now),
             };
@@ -2432,7 +2561,8 @@ async fn artifact_loop(weak: Weak<Inner>, session: Arc<OmpSession>) {
         if tail.as_ref().is_some_and(|(id, ..)| *id != sid) {
             tail = None;
         }
-        if tail.is_none() {
+        let first = tail.is_none();
+        if first {
             if Instant::now() < next_locate {
                 continue;
             }
@@ -2463,12 +2593,18 @@ async fn artifact_loop(weak: Weak<Inner>, session: Arc<OmpSession>) {
             tail = Some((sid.clone(), file.clone(), crate::artifacts::artifacts_dir(&file), tf_collab::ArtifactLedger::default(), main));
         }
         let Some((id, file, dir, mut ledger, mut main)) = tail.take() else { continue };
+        // The first scan reads every transcript whole, the later ones what was appended.
+        let turn = if first { Some(inner.turns.scan().await) } else { None };
+        if session.is_closed() {
+            return;
+        }
         let scanned = tokio::task::spawn_blocking(move || {
             let (calls, presented) = crate::artifacts::scan_live(&dir, &mut ledger);
             let uses = ledger.take_credentials();
             (dir, ledger, calls, presented, uses)
         })
         .await;
+        drop(turn);
         // The session's own file, for model access: one session catches up at a time, in chunks.
         let turn = crate::model_access::scan_turn().await;
         let sid_of = id.clone();
@@ -2636,17 +2772,23 @@ mod tests {
         TreeInfo { nodes: Vec::new(), leaf_id: Some(leaf.into()) }
     }
 
-    /// A step caption lands without moving the leaf: the bridge's caption count asks for a new
-    /// tree, the same leaf and count do not.
+    /// The tree is fetched when the leaf moves, and when a step caption lands without moving it:
+    /// one fetch at a time, spaced while omp works, at once when the user moves it at rest.
     #[test]
-    fn a_new_caption_count_claims_a_tree_refresh_on_the_same_leaf() {
+    fn a_tree_fetch_is_claimed_once_per_move_and_paced_while_omp_works() {
         let mut s = live_state();
-        let leaf = Some("l1".to_string());
-        assert!(s.claim_tree(&leaf, None));
-        assert!(!s.claim_tree(&leaf, None));
-        assert!(s.claim_tree(&leaf, Some(1)), "a caption landed");
-        assert!(!s.claim_tree(&leaf, Some(1)));
-        assert!(s.claim_tree(&Some("l2".to_string()), Some(1)), "the leaf moved");
+        let at = |leaf: &str, rev: Option<u64>| TreeKey { leaf: Some(leaf.into()), rev };
+        let done = |s: &mut SessionState, key: TreeKey| {
+            (s.tree_for, s.tree_fetching, s.tree_fetched) = (Some(key), false, Some(Instant::now()));
+        };
+        assert_eq!(s.claim_tree(&at("l1", None), false), Some(Duration::ZERO));
+        assert_eq!(s.claim_tree(&at("l2", None), false), None, "one is on its way");
+        done(&mut s, at("l1", None));
+        assert_eq!(s.claim_tree(&at("l1", None), true), None);
+        let wait = s.claim_tree(&at("l1", Some(1)), false).expect("a caption landed");
+        assert!(wait > TREE_EVERY / 2 && wait <= TREE_EVERY, "{wait:?}");
+        done(&mut s, at("l1", Some(1)));
+        assert_eq!(s.claim_tree(&at("l2", Some(1)), true), Some(Duration::ZERO), "the user moved the leaf");
     }
 
     #[test]

@@ -6,6 +6,21 @@ export interface Snapshot {
   byId: Map<string, TranscriptItem>;
 }
 
+/**
+ * A subagent's assignment whole. Hosts ≥ 0.10.3 send its first 300 characters with the session, which repeats them at
+ * every step of any subagent; the first prompt of its transcript holds all of it.
+ */
+export function wholeTask(description: string, snap: Snapshot | null): string {
+  if (!snap || !description.endsWith("…")) return description;
+  for (const id of snap.ids) {
+    const item = snap.byId.get(id);
+    if (item?.kind !== "user") continue;
+    const at = item.text.indexOf(description.slice(0, -1));
+    return at < 0 ? description : item.text.slice(at);
+  }
+  return description;
+}
+
 /** Structural equality for JSON-shaped transcript items. */
 function same(a: unknown, b: unknown): boolean {
   if (a === b) return true;

@@ -93,7 +93,8 @@ fn set_auto_answer(&self, aa: AutoAnswers)    // once per context: rebuilds call
 fn decisions_changed(&self)                   // publishes decide for me's unreviewed review items (HostInfo.decisions)
 fn set_chats(&self, root: ChatRoot)           // once per context: chat agents/workspaces marked, HostInfo.chats
 fn usage_today(&self) -> UsageTotals
-fn agent_loads(&self) -> Vec<AgentLoad>      // the latest health tick's per-agent loads (`host.health` answers with them)
+fn health(&self) -> Option<HostHealth>       // the latest health tick's sample, per-agent loads included (`host.health` answers with it)
+fn work_folders(&self) -> Vec<String>        // where the board's agents and workspaces work (`ops::health`: which disks matter)
 ```
 ### `OmpHandle` (`src/omp.rs`, `Clone`)
 `relay_listening()`, `relay_port()`, `session(sid)`, `repoll()`, `usage_today()`.
@@ -121,10 +122,14 @@ while nothing is in it (`undo_chat_launch`).
 - **Board** (`state/`): herdr snapshot + coalesced events (re-snapshot debounced on structure changes),
   replicas, bridge, git (per worktree; on turn ends, cwd changes and connects, 5 min while clients are
   connected) → `HostState`; patches ≤ 10 Hz, one rev per message; pulses per 100 ms. Columns, needs and
-  notifications per §3.5; archive/turns/activity/usage in `state.json` (compact; usage-only changes ≤ 1/min).
+  notifications per §3.5; archive/turns/activity/usage in `state.json` (compact; usage and scan positions alone ≤ 1/min).
   The main agent's own progress estimate (bridge ≥ 2.6.0 `state.progress`, asked because hostd's `welcome`
   says `caps.progress`) is `OmpInfo.progress` while the board's turn runs (herdr working, or the replica's
   turn), gone with the turn or the bridge.
+- **Host metrics** (`ops/health.rs`, `HostHealth`): every health tick samples CPU, load, memory, swap, the
+  disks the agents use, disk wait (PSI), traffic over the default route and the CPU's temperature from
+  `/proc` and `/sys` (macOS and Windows: `sysinfo`, without the last three). The folders the board's agents
+  and workspaces are in say which disks matter, looked up once a minute.
 - **Agent loads** (`state/loads.rs`, `HostHealth.agents`, hosts ≥ 0.9.5): every health tick (5 s, while
   clients are connected; a connect takes a fresh baseline) samples the process table once and gives each
   board agent with a running process its tree's CPU (on the host's scale: 100 % = every core), resident
@@ -139,6 +144,7 @@ while nothing is in it (`undo_chat_launch`).
   room on our relay (rooms on other relays are `notShared`), session events coalesced to one flush / 50 ms
   (`meta` ≤ 2/s per session, the tree only when it changed for apps ≥ 0.5.1)
   and ordered with the `session.open` snapshot. Agents map by herdr `agent_session` id, cross-checked by pid.
+  Session files are read whole one at a time (`load_turns.rs`: one somebody waits for first, then the smallest).
 - **Controls** (`ops/agent.rs`): collab → bridge → injection (`inject.rs`, §3.6: idle, composer visible,
   no draft, catalog-only canonical commands, re-read + one extra `enter`).
 - **The agent's own omp settings** (`agentcfg.rs`, `ops/roles.rs`, §3.7): `agentcfg::Store` keeps
@@ -166,7 +172,11 @@ while nothing is in it (`undo_chat_launch`).
   holds an agent's error back from phones and push channels until the agent stands still, arms escalation
   for what waits for the user and nobody saw (`notifyAlert`; push channels set to `unseen`), retracts reads on the other
   apps (`notifyDone`) and pushes to the channels in `<home>/notify.json` (ntfy, Pushover, webhook;
-  `curl -q -K -`, secrets on stdin; burst 5, then one per 20 s, the rest as one summary). With a channel on,
+  `curl -q -K -`, secrets on stdin; burst 5, then one per 20 s, the rest as one summary; a failed one again after 5 s,
+  30 s and 2 min). `client_attached` tells an app what it may have missed (`notify {missed}`); its first presence alerts
+  for what waited for a device (`alert_late`: no app had alerted for it, or its escalation found no phone); `ledger.rs`
+  keeps the notifications of 24 h in `<home>/notifications.json`, and `resume` goes on with them once a session's board
+  is up. With a channel on,
   `notify::start` (daemon start) opens the known sessions so pushes go out before any app connects.
   `notify.config|setPolicy|saveChannel|removeChannel|test`; `presence(session)` / `any_app_connected`.
 - **Decide for me** (`autoanswer/`, §3.23): `core.rs` is the pure state machine (policies: host default +
@@ -301,6 +311,8 @@ Main-agent progress (`OmpInfo.progress`, bridge 2.6.0): lab `examples/e2e_progre
 herdr lifecycle: `cargo test -p tf-hostd herdr_health` (state machine, idle gating, managed config, stale saved sessions).
 Chat tasks: `cargo test -p tf-hostd chat` (names, folders, path matching, what keeps a folder, removal safety, the chats workspace, launch mapping, `chat.delete`'s target, other herdr sessions' chats, the board marker).
 Subscription limits: `cargo test -p tf-hostd ops::limits` (parsing, omp's cached reports over the snapshot, recent readings kept whole, full reports giving way to header readings, session pins).
+Host metrics: `cargo test -p tf-hostd ops::health` (mount tables, disks by device and space, CPU, memory, pressure,
+routes and traffic, sensors); a sample's cost: `cargo test -p tf-hostd --lib -- ops::health::tests::linux::sample_cost --ignored --nocapture`.
 Agent loads: `cargo test -p tf-hostd state::loads` (trees per pane, the omp-or-shell root, nested agents,
 CPU deltas on the host's scale, new and missed processes, pid reuse, reaped children and grandchildren, the
 gap baseline, stale Windows parents, `/proc/<pid>/stat` parsing, a real process tree); the scan's cost:

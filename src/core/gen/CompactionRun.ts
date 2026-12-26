@@ -26,4 +26,9 @@ background: boolean,
 /**
  * `agent.compactCancel` stops it. False where only stopping the agent's turn would.
  */
-cancel: boolean, };
+cancel: boolean, 
+/**
+ * Why omp began it with no turn running, in its word (`CompactionItem.trigger`; hosts
+ * ≥ 0.10.3, bridge ≥ 2.13.0).
+ */
+trigger?: string, };

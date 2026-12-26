@@ -7,6 +7,11 @@ import { hasCustomWindowChrome, isAndroid, isMac, isTauri } from "../lib/platfor
 export interface TitleBarProps {
   /** Text/nodes after the wordmark, e.g. "forge · default · ● Tailscale". */
   subtitle?: ReactNode;
+  /**
+   * What the free room between the subtitle and the actions shows: as much as fits, by container queries on `/bar`
+   * (its width). What it leaves drags the window.
+   */
+  room?: ReactNode;
   /** Right-aligned actions before the window controls (must be interactive elements). */
   actions?: ReactNode;
   className?: string;
@@ -21,7 +26,7 @@ const ctrl =
  * On macOS the native traffic lights overlay its left edge instead (tauri.macos.conf.json).
  * In a plain browser it renders without window controls; on Android it renders nothing.
  */
-export function TitleBar({ subtitle, actions, className }: TitleBarProps) {
+export function TitleBar({ subtitle, room, actions, className }: TitleBarProps) {
   const chrome = hasCustomWindowChrome();
   const trafficLights = isMac && isTauri();
   const [maximized, setMaximized] = useState(false);
@@ -68,7 +73,9 @@ export function TitleBar({ subtitle, actions, className }: TitleBarProps) {
           {subtitle}
         </span>
       )}
-      <div data-tauri-drag-region className="h-full min-w-2 flex-1" />
+      <div data-tauri-drag-region className="@container/bar flex h-full min-w-2 flex-1 items-center gap-3">
+        {room}
+      </div>
       {actions && <div className="flex shrink-0 items-center gap-1.5 pr-2">{actions}</div>}
       {chrome && (
         <div className="flex h-full shrink-0" role="group" aria-label="Window controls">

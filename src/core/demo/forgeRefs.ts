@@ -249,6 +249,11 @@ const ISSUES: Record<string, (now: number) => DemoItem[]> = {
   ],
 };
 
+/** The open issues and pull requests of `repo`, newest change first. */
+export function demoOpenItems(repo: RepoDef, now: number): readonly DemoItem[] {
+  return (ISSUES[repo.name]?.(now) ?? []).filter((i) => i.state === "open").sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+}
+
 function repoOf(cwd: unknown): { def: RepoDef; ref: ForgeRepoRef } {
   const def = typeof cwd === "string" ? repoForPath(cwd) : undefined;
   const forge = def ? repoForge(def) : undefined;
@@ -283,7 +288,9 @@ export function demoForge(method: string, p: Record<string, unknown>, now: numbe
       .filter((i) => !q.label || i.labels.some((l) => l.name === q.label))
       .filter((i) => !words || String(i.number).startsWith(words) || i.title.toLowerCase().includes(words))
       .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-    return { repo: ref, items };
+    // GitHub's rows come without the description and the checks (a hover card reads them), GitLab's issues whole.
+    const row = ({ excerpt, checks: _c, ...i }: ForgeItem): ForgeItem => (ref.forge === "github" ? { ...i, detailed: false } : { ...i, ...(excerpt ? { excerpt } : {}), detailed: i.kind === "issue" });
+    return { repo: ref, items: items.map(row) };
   }
   if (method === "forge.issue") {
     const found = all.find((x) => x.item.kind === "issue" && x.item.number === p.number);

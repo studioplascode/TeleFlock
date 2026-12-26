@@ -499,9 +499,9 @@ export class DemoEngine {
     if (existing) return existing;
     if (wanted !== undefined) {
       const holder = this.tunnels.find((t) => t.localPort === wanted);
-      // Port 8085 plays "taken by another program on this device" (a dev server), so the demo shows
+      // Port 8080 plays "taken by another program on this device" (a dev server), so the demo shows
       // the paste fallback of sign-ins whose callback can't be forwarded.
-      if (holder || wanted === 8085)
+      if (holder || wanted === 8080)
         throw apiError("port_in_use", `port ${wanted} is not free on this device: ${holder ? `TeleFlock's tunnel to port ${holder.remotePort} of another host uses it` : "another program on this device uses it"}`, {
           hint: "Finish the sign-in by pasting the address the browser lands on, or free the port and try again.",
         });

@@ -50,7 +50,6 @@ mock_port=18849
 dev_port=7449
 vite_port=1449
 relay=47849
-token="suggest-lab-token-0123456789abcdef"
 [ "$fresh" = 1 ] && { "$repo/scripts/lab/stop" "$lab" --purge >/dev/null || true; }
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -74,6 +73,7 @@ rm -f "$root/forge/GH_SIGNED_OUT"
 lab_path="$("$run" "$lab" --print-env | sed -n 's/^PATH=//p')"
 for rc in .profile .bashrc; do printf 'export PATH="%s:%s"\n' "$root/bin" "$lab_path" >"$home/$rc"; done
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 agent="$root/omp-agent"
 logs="$root/logs"
 data="$root/devserver"
@@ -119,7 +119,7 @@ fi
 start mock "$logs/mock.out" env "MOCK_LOG=$logs/mock.jsonl" "MOCK_PORT=$mock_port" bun "$repo/scripts/lab/refs/mock.ts"
 wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 start devserver "$logs/devserver.log" "$root/pinned/tf-devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" \
-  --hostd-bin "$root/pinned/tf-hostd" --token "$token" --allow-origin "http://127.0.0.1:$vite_port"
+  --hostd-bin "$root/pinned/tf-hostd" --token-file "$root/devserver.token" --allow-origin "http://127.0.0.1:$vite_port"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --config "$here/vite.config.ts" --host 127.0.0.1 --port "$vite_port" --strictPort
 wait_for "vite (127.0.0.1:$vite_port)" 60 port_busy "$vite_port"

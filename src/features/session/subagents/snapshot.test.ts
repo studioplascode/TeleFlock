@@ -1,9 +1,28 @@
 import { describe, expect, test } from "bun:test";
 import type { TranscriptItem } from "@/core/gen";
-import { mergeSnapshot } from "./snapshot";
+import { mergeSnapshot, wholeTask } from "./snapshot";
 
 const tool = (id: string, status: "running" | "ok" = "ok"): TranscriptItem => ({ kind: "tool", id, at: 1, callId: id, tool: "read", title: "a.go", args: { path: "a.go" }, status, truncated: false });
 const say = (id: string, text: string): TranscriptItem => ({ kind: "assistant", id, at: 2, text, streaming: false });
+
+const asked = (id: string, text: string): TranscriptItem => ({ kind: "user", id, at: 0, text, images: [], steering: false, synthetic: false });
+
+describe("wholeTask", () => {
+  const task = `# Target\n${"Read the parser. ".repeat(60)}`;
+  const cut = `${task.slice(0, 299)}…`;
+
+  test("the cut assignment is completed from the transcript's first prompt, without omp's words before it", () => {
+    const snap = mergeSnapshot(null, [say("a0", "hi"), asked("u1", `Complete assignment thoroughly:\n\n${task}`), asked("u2", "go on")]);
+    expect(wholeTask(cut, snap)).toBe(task);
+  });
+
+  test("a short one, no transcript yet, or a first prompt about something else: as the session has it", () => {
+    expect(wholeTask("Explore", mergeSnapshot(null, [asked("u1", "Explore the router")]))).toBe("Explore");
+    expect(wholeTask(cut, null)).toBe(cut);
+    expect(wholeTask(cut, mergeSnapshot(null, [asked("u1", "go on"), asked("u2", task)]))).toBe(cut);
+    expect(wholeTask(cut, mergeSnapshot(null, [say("a1", "hi")]))).toBe(cut);
+  });
+});
 
 describe("mergeSnapshot", () => {
   test("first page builds ids and rows", () => {

@@ -189,24 +189,23 @@ pub async fn handle(ctx: &Ctx, req: HostMethod) -> Result<Value, ApiError> {
         HostMethod::RadarIgnore(p) => {
             let changed = radar
                 .lock_store()
-                .ignore_pair(p.a, p.b, p.kind, p.ignore, now_ms());
+                .ignore_pair(p.a, p.b, p.kind, p.ignore, now_ms())?;
             if changed {
                 radar.settings_changed(false).await;
             }
             to_value(Empty::default())
         }
         HostMethod::RadarSettings(p) => {
-            let invalid = |e: String| ApiError::new("invalid_params", e);
             let (list, pairs) = {
                 let mut s = radar.lock_store();
                 let list = if p.default_ignore {
-                    s.set_patterns(None).map_err(invalid)?
+                    s.set_patterns(None)?
                 } else if let Some(list) = p.ignore {
-                    s.set_patterns(Some(list)).map_err(invalid)?
+                    s.set_patterns(Some(list))?
                 } else {
                     false
                 };
-                (list, p.clear_ignored && s.clear_pairs())
+                (list, p.clear_ignored && s.clear_pairs()?)
             };
             if list || pairs {
                 radar.settings_changed(list).await;

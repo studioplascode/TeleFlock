@@ -428,7 +428,7 @@ async fn runnable(model: &str) -> bool {
         return true;
     }
     // The catalog is kept for minutes, and the default just changed: its provider may be new too.
-    crate::ops::host::invalidate_models().await;
+    crate::ops::host::invalidate_models();
     let there = models().await.is_none_or(lists);
     if !there {
         warn!(%model, "omp's default model is not available here: agents that follow it start again on the one they run");

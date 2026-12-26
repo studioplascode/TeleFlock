@@ -22,6 +22,24 @@ pub(super) fn download_dir(browser_dir: &Path) -> PathBuf {
     browser_dir.join("downloads")
 }
 
+/// Creates `dir`, and what is missing above it, for this user alone (Unix).
+pub(super) fn private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+/// Removes every folder in `root` but `keep`.
+pub(super) fn remove_all_but(root: &Path, keep: &[PathBuf]) {
+    for e in std::fs::read_dir(root).into_iter().flatten().flatten() {
+        if !keep.contains(&e.path()) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// A file name the user's file system takes: the last path component, without control and
 /// reserved characters, at most 120 characters; `file` when nothing is left.
 pub(super) fn safe_name(name: &str) -> String {

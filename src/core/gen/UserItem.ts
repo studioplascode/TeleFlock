@@ -13,4 +13,9 @@ steering: boolean,
 /**
  * Synthetic/system-originated user turn (todo reminders, async results, …).
  */
-synthetic: boolean, };
+synthetic: boolean, 
+/**
+ * A message a `/btw` side answer drafted and the user sent on (omp's `btw-inject`, hosts
+ * ≥ 0.10.3). Older hosts report it as synthetic, `btw-inject` its author.
+ */
+fromBtw?: boolean, };

@@ -297,6 +297,7 @@ impl SyncState {
             cursor: full.cursor.clone(),
             ui: full.ui.clone(),
             sync: None,
+            cached: None,
         };
         let meta_same = self.meta.hash() == meta.hash();
         SyncState::finish(&mut snap, order, digests, meta_same, meta, self.seq + 1);
@@ -442,6 +443,11 @@ impl Fanout {
 
     pub fn len(&self) -> usize {
         self.subs.len()
+    }
+
+    /// A subscriber's app does not say when it shows the session tree (apps before 0.10.3).
+    pub fn looks_unsaid(&self) -> bool {
+        self.subs.iter().any(|s| !s.client.features().tree_watch)
     }
 
     /// Forgets disconnected clients.
@@ -641,7 +647,7 @@ mod tests {
     }
 
     fn user(id: &str, text: &str) -> TranscriptItem {
-        TranscriptItem::User(UserItem { id: id.into(), at: 1, text: text.into(), images: vec![], author: None, steering: false, synthetic: false })
+        TranscriptItem::User(UserItem { id: id.into(), at: 1, text: text.into(), images: vec![], author: None, steering: false, synthetic: false, from_btw: false })
     }
 
     fn assistant(id: &str, text: &str) -> TranscriptItem {
@@ -666,11 +672,14 @@ mod tests {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         })
     }
 
     fn snap(items: Vec<TranscriptItem>, meta: SessionMeta) -> SessionSnapshot {
-        SessionSnapshot { agent_id: "x".into(), meta, items, has_more: false, cursor: None, ui: None, sync: None }
+        SessionSnapshot { agent_id: "x".into(), meta, items, has_more: false, cursor: None, ui: None, sync: None, cached: None }
     }
 
     fn client(id: &str, sync: bool) -> ClientHandle {

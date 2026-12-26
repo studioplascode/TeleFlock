@@ -45,9 +45,10 @@ function intentional(h: HerdrHealth): boolean {
 
 /**
  * The first line of the notice: what happened. "herdr stopped at 13:58 · 9 agents ended", "herdr crashed at
- * 13:58", "herdr is not answering", "herdr is restarting", "herdr 0.9.6 is loading".
+ * 13:58", "herdr is not answering", "out of memory", "herdr is restarting", "herdr 0.9.6 is loading".
  */
 export function herdrHeadline(h: HerdrHealth): string {
+  if (h.outOfMemory !== undefined) return "out of memory";
   if (h.state === "unresponsive" || h.cause === "notAnswering") return "herdr is not answering";
   if (h.state === "updating") return h.update ? `herdr is loading ${h.update.to}` : "herdr is loading its update";
   if (intentional(h)) return h.update && h.cause === "update" ? `herdr is restarting to load ${h.update.to}` : "herdr is restarting";
@@ -63,6 +64,7 @@ export function herdrStatus(h: HerdrHealth, now: number): string {
     case "up":
       return h.version ? `herdr ${h.version} is running` : "herdr is running";
     case "unresponsive":
+      if (h.outOfMemory !== undefined) return `herdr can't answer until there is some again. Its agents and terminals keep running. ${h.outOfMemory}`;
       return "Its agents and terminals keep running. TeleFlock doesn't restart it by itself: restart herdr if it stays stuck.";
     case "updating":
       return "Handing every pane to the new server: agents and terminals keep running.";

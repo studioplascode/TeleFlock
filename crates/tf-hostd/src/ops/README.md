@@ -8,10 +8,11 @@ Owner: HostdOps. Every family exposes
 ```rust
 ops::host::probe_info(ctx).await -> HostInfo        // versions, sessions, setup checklist
 ops::host::setup_status(ctx).await -> SetupStatus   // read-only checklist
-ops::host::health() -> HostHealth                   // sync; /proc on Linux, sysinfo elsewhere
+ops::health::Sampler { look(&work), restart(), sample() -> HostHealth } // sync; the state store's health tick: /proc and /sys on Linux, sysinfo elsewhere
+ops::health::load1() -> f32                         // the load average alone
 ops::usage::start(&paths, persist, cancel)           // daemon: host.usage service (+ 30 min index warm-up on the real home; not on Windows or on battery)
 ops::usage::usage_report(ctx, UsageParams).await    // host.usage's answer for other hostd reports (Flock Wrapped)
-ops::host::invalidate_models().await                // next host.models re-fetches
+ops::host::invalidate_models()                      // no catalog read before is answered any more
 ops::git::repo_top(&Path).await -> Result<Option<RepoTop>, ApiError> // state store: the worktree of a folder …
 ops::git::repo_info_at(&RepoTop).await -> RepoInfo                   // … and its facts (one status per worktree)
 ops::term::TermRegistry                             // Ctx.terms (Default + Clone)
@@ -82,7 +83,7 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `SSH_ASKPASS` dialog), `SSH_ASKPASS_REQUIRE=never`, ssh `-o BatchMode=yes -o ConnectTimeout=5`
   appended to the ssh command git would use (`GIT_SSH_COMMAND` / `core.sshCommand` / an OpenSSH
   `GIT_SSH` program (quoted) / `ssh`; other programs are left alone), 8 s (the fetch must leave the
-  agent start its share of the app's 180 s launch timeout on a slow host). Single-flight per repo + branch, and an attempt answers for 20 s
+  agent start its share of the app's 300 s launch timeout on a slow host). Single-flight per repo + branch, and an attempt answers for 20 s
   (fan-outs fork from one commit and pay one timeout). A failed fetch is logged and creation
   continues from the existing ref; a base that does not exist locally is `invalid_params`. herdr then
   runs `git worktree add -b <branch> <path> <base>`, which makes the branch track a remote base
@@ -153,7 +154,9 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `auth_credentials.identity_key` (never the `data` column). A failed refresh keeps the last snapshot
   and sets `error`.
 - **host.models**: `omp config get modelRoles --json` + headless `omp --mode rpc --no-ui
-  --no-session` `get_available_models` (fallback `omp models --json`); cached 5 min.
+  --no-session` `get_available_models` (fallback `omp models --json`); cached 5 min. With `waitMs`
+  (hosts ≥ 0.10.3, `readings.rs`) an older catalog answers after that long with `refreshing: true`
+  while a newer one is read; without it the call waits for the newer one.
 - **services.\*** (`services.rs`, architecture §3.18): `omp ps --all --json` (one run per 2 s,
   shared by every caller), read in both of omp's shapes, told apart by shape: omp ≥ 19's board of
   daemon units by scope (`PsBoard`: commands are `proc` units, omp's machine services and sessions'
@@ -194,6 +197,16 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   (≤ 600; never thinking), its newest 8 tool calls (`tool: intent`, how it ended when not well, ≤ 160),
   how many tool calls it made and when its newest row was written. Read only, through the session's
   `transcript` (the subagent's file for a bridge session, omp's for a collab one).
+- **session.dictationContext** (`dictation_context.rs`, `repo_digest.rs`; Rambler, architecture §3.47/§6.10):
+  what a dictation is about, bounded for omp's tiny model. An agent's (or its subagent's): the person's
+  newest 3 messages, what the agent wrote last in each of those turns (the newest text ≤ 3 000 chars, a
+  longer one from its end), its tool calls since, a plan that waits; from the session's copy under its
+  lock, else its file, secrets by name alone. A folder's (`cwd`, Dispatch): the README's first paragraph,
+  the first lines of AGENTS.md or CLAUDE.md, branch, top level, newest commits, changed files, the agents
+  in it, open pull requests and issues the forge cache holds (nothing is asked); kept 30 s per folder.
+- **agent.btw\*** (`btw.rs`, architecture §3.5 "Side questions"): omp's `/btw` through the session's bridge.
+  `agent.btwInject` sends the agent the message an answer drafted (`<inject>…</inject>`); `agent.btwHistory`
+  says per turn whether the agent has it (`mark_sent`: from the replica's rows, nothing is kept).
 - **agent.archive / agent.resume** (`agent.rs`, done-agent lifecycle, architecture §3.5/§3.7):
   `close: true` parks the agent after a 10 s undo window (closes its exclusive workspace, else its
   pane); un-archiving, prompting or `agent.resume` on a parked card relaunch `omp --resume=<file>`
@@ -268,7 +281,8 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
 - **host.herdrRestart / host.herdrLoad / host.herdrConfig** (`crate::herdr_health`, architecture §3.29):
   routed from `host.rs`; start a down herdr now (`force`: replace a running or unresponsive one), load the
   installed herdr now (live handoff, else stop + start), per-host `autoRestart` / `idleUpdate` /
-  `idleMinutes` (`<home>/herdr.json`). Answer when done or after 20 s with `HerdrHealth`.
+  `idleMinutes` (`<home>/herdr.json`; `io_error` when it can't be saved). Answer when done or after
+  20 s with `HerdrHealth`.
 - **Setup: herdr's omp integration** (`host.rs`): `integration.list` for the state, `herdr integration
   status` for the versions ("out of date (v9; this herdr ships v10)") and as the fallback without a server.
 - **host.toolsUpdate / host.toolsConfig** (`tools.rs`, architecture §3.9): one updater per daemon,
@@ -354,7 +368,9 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   `…/merge_requests?iids[]=…`, with `detail` an open merge request's pipeline jobs and approvals.
   `forge.items` (the `#` picker): GitHub's search (`repo: is:open sort:updated-desc`, `is:issue|pr`,
   `assignee:@me`, `label:`, words), GitLab's open issues and merge requests merged by update time; a
-  typed number comes first whatever its state. `forge.issue`: text (≤ 20 000 characters), the newest
+  typed number, looked up beside the search, comes first whatever its state. GitHub's rows come
+  without description and checks (`detailed: false`); `waitMs` as with `host.models`. `forge.issue`:
+  text (≤ 20 000 characters), the newest
   50 comments oldest first (GitLab's system notes left out), image links only to the forge's own
   uploads (GitHub user attachments, the GitLab instance's `/uploads/`; any other address stays in the
   text, never offered). One cache per
@@ -380,8 +396,9 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   linked worktree of the repositories the session's workspaces, parked agents and automations name
   (git facts, admin-dir times, size walk, `gh pr view`, board agents, omp's newest session there),
   scanned in the background and followed with `waitMs`. What is costly to learn again outlives the
-  daemon in `<home>/cache/cleanup.json` (`cache.rs`; versioned, owner-only, written atomically at
-  most every 5 min; another version or a damaged file is ignored): omp's session index, each
+  daemon in `<home>/cache/cleanup.json` (`cache.rs`; versioned, owner-only, written atomically after a
+  scan that learned something, at most every 5 min; what it says of a worktree goes with the worktree;
+  another version or a damaged file is ignored): omp's session index, each
   worktree's size with the fingerprint of its folders (past 10 min only a changed tree is walked
   again, any tree after 6 h), and gh's pull request answers with when they came. The report itself
   and "gh signed out" are not kept. The scan's log line says where its time went (`open_ms`,

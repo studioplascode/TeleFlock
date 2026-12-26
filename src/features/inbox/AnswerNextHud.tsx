@@ -9,13 +9,11 @@ import { VIEWS } from "@/features/shell/vocab";
 import { isTyping } from "./AnswerParts";
 import { needsOptions } from "./answers";
 import { useGivenAnswers } from "./given";
-import { type HudRound, follow, hudQueue, moved, onScreen, startRound } from "./hudRound";
+import { type HudRound, follow, hudQueue, moved, onScreen, SETTLE_MS, startRound } from "./hudRound";
 import { LastAssistantText, NeedsHeader, NeedsQuestion } from "./NeedsContext";
+import { earlierChoices, useTicks } from "./ticks";
 
 type Dir = 1 | -1 | 0;
-
-/** After an answer moved on, a press this soon was meant for the question that left: the next one doesn't take it. */
-const SETTLE_MS = 300;
 
 const slide = {
   enter: (dir: Dir) => ({ opacity: 0, x: dir === 0 ? 0 : dir * 70, y: dir === 0 ? 46 : 0, scale: dir === 0 ? 0.94 : 1, filter: "blur(4px)" }),
@@ -43,8 +41,8 @@ function AnswerBurst() {
 /**
  * Ctrl+J "answer next" overlay: cycles blocked agents oldest-first with their context. An answer moves on
  * at once; one that doesn't get through brings its question back, next in line (`hudRound.ts`).
- * 1…N answer (Other is N+1) · ← previous question of a multi-question ask · S skips a form's question ·
- * Tab/J/K move · Enter opens the session · Esc closes.
+ * 1…N answer, or tick on a multi-select, whose ticks Enter sends (Other is N+1) · ← previous question of a multi-question
+ * ask · S skips a form's question · Tab/J/K move · Enter opens the session · Esc closes.
  */
 export function AnswerNextHud() {
   const open = useUi((s) => s.answerNextOpen);
@@ -118,6 +116,7 @@ export function AnswerNextHud() {
   };
 
   const needs = agent?.needs;
+  const [ticked] = useTicks(cur ?? "", needs?.requestId ?? "", needs?.multi ? earlierChoices(needs) : []);
   // number keys: the options plus Other (N+1); none for input requests, terminal-only prompts or a secret
   const keyCount = needs?.answerable && !needs.secret ? needsOptions(needs).length + (needs.allowOther ? 1 : 0) : 0;
   const index = cur ? queue.indexOf(cur) : -1;
@@ -129,11 +128,6 @@ export function AnswerNextHud() {
         width={720}
         onKeyDown={onKeyDown}
         aria-describedby={undefined}
-        onOpenAutoFocus={(e) => {
-          // keep focus on the HUD itself so number keys / Enter act on the question, not the close button
-          e.preventDefault();
-          (e.currentTarget as HTMLElement | null)?.focus();
-        }}
         icon={
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden>
             <path d="M10 2.5 3.5 11H10l-1 6.5L16.5 9H10z" strokeLinejoin="round" />
@@ -149,7 +143,7 @@ export function AnswerNextHud() {
             )}
           </span>
         }
-        description={mobile ? undefined : "Oldest question first. Number keys answer, Tab moves, Enter opens the session."}
+        description={mobile ? undefined : `Oldest question first. ${needs?.multi ? "Number keys tick, Enter sends the ticks, Tab moves." : "Number keys answer, Tab moves, Enter opens the session."}`}
         className={cn(mobile && "p-5")}
       >
         <div ref={stage} className={cn("relative min-h-72 overflow-hidden", settling && "pointer-events-none")}>
@@ -213,7 +207,7 @@ export function AnswerNextHud() {
                         –<Kbd>{Math.min(keyCount, 9)}</Kbd>
                       </>
                     )}{" "}
-                    answer
+                    {needs?.multi ? "tick" : "answer"}
                   </span>
                 )}
                 {needs?.answerable && needs.step?.canBack && (
@@ -223,14 +217,14 @@ export function AnswerNextHud() {
                 )}
                 {needs?.answerable && needs.step?.canSkip && (
                   <span>
-                    <Kbd>S</Kbd> skip question
+                    <Kbd>S</Kbd> {needs.step.card ? "skip card" : "skip question"}
                   </span>
                 )}
                 <span>
                   <Kbd>Tab</Kbd> <Kbd>J</Kbd> <Kbd>K</Kbd> move
                 </span>
                 <span>
-                  <Kbd>↵</Kbd> open session
+                  <Kbd>↵</Kbd> {ticked.length > 0 ? `send ${ticked.length}` : "open session"}
                 </span>
               </>
             )}

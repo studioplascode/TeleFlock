@@ -1,6 +1,6 @@
 import { ChevronDown, MoreHorizontal, Pencil, Plus, PowerOff, Server, ShieldCheck, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
   Badge,
   Button,
@@ -12,19 +12,22 @@ import {
   DropdownMenuTrigger,
   EmptyState,
   fadeRise,
-  formatElapsed,
   IconButton,
   PageHeader,
   Sparkline,
   spring,
+  type Status,
   StatusOrb,
   Tile,
   toast,
   useIsMobile,
+  useWindowEvent,
 } from "@/design";
 import { core, navigate, useAgentKeys, useCore, useHosts, useHostState, useUi } from "@/core";
 import type { ConnStatus, HostProfile } from "@/core/gen";
+import { formatBytes } from "@/core/upload";
 import { LinkAccountNudge } from "@/features/accounts/LinkAccountNudge";
+import { hostDisks } from "@/features/cleanup/disk";
 import { HostSyncMenuItem } from "@/features/hostSync/entry";
 import { errorMessage } from "@/features/shell/errors";
 import { useHealthHistory } from "@/features/shell/healthHistory";
@@ -33,6 +36,8 @@ import { PHASE_STATUS, phaseLabel } from "@/features/shell/status";
 import { OMP_PAGES, VIEWS } from "@/features/shell/vocab";
 import { hostConnLine } from "./appTailnet";
 import { ConnStatusCard, disconnect } from "./ConnStatusCard";
+import { TONE_TEXT } from "./HostMetrics";
+import { formatUptime, hostMetrics, type MetricTone } from "./metrics";
 import { hostAccent, KIND_META, kindBadge, normalizeGroup, profileAddress } from "./kinds";
 import { SetupChecklist } from "./SetupChecklist";
 import { setupFromHash, useSetupFocus } from "./setupFocus";
@@ -46,50 +51,103 @@ function gb(bytes: number): string {
   return `${(bytes / 1024 ** 3).toFixed(bytes >= 100 * 1024 ** 3 ? 0 : 1)}`;
 }
 
-function Health({ hostId }: { hostId: string }) {
-  const { health, cpu, mem } = useHealthHistory(hostId);
-  if (!health) return null;
-  const memPct = health.memTotal ? (health.memUsed / health.memTotal) * 100 : 0;
-  const diskPct = health.diskTotal ? (1 - health.diskFree / health.diskTotal) * 100 : 0;
+/** A fact in small print; `chars`: the most it takes, kept free so that a line of them never breaks differently from one sample to the next. */
+interface Fact {
+  text: string;
+  chars?: number;
+  title?: string;
+  tone?: MetricTone;
+}
+
+function Facts({ facts, className }: { facts: readonly Fact[]; className?: string }) {
   return (
-    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-      <div className="min-w-0 rounded-md well p-2.5">
-        <div className="kicker">CPU</div>
-        <div className="font-display text-lg font-bold tabular">{Math.round(health.cpuPct)}%</div>
-        <Sparkline values={cpu.length > 1 ? cpu : [health.cpuPct, health.cpuPct]} height={22} status="running" aria-label="CPU history" />
+    <div className={cn("flex flex-wrap gap-x-2.5 font-mono text-2xs text-mute-2 tabular", className)}>
+      {facts.map((f, i) => (
+        <span key={i} title={f.title} style={{ minWidth: f.chars && `${f.chars}ch` }} className={cn("max-w-full truncate", f.tone && TONE_TEXT[f.tone])}>
+          {f.text}
+        </span>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * One of a host's three big figures: what it is now, how it went over the last minutes (the line's height is the share in
+ * use), what is behind it. `tone`: too much of it is.
+ */
+function Well({ title, action, share, history, status, tone, facts, className, children }: { title: string; action?: ReactNode; share: number; history: readonly number[]; status: Status; tone?: MetricTone; facts: readonly Fact[]; className?: string; children: ReactNode }) {
+  return (
+    <div className={cn("min-w-0 rounded-md well p-2.5", className)}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="kicker">{title}</span>
+        {action}
       </div>
-      <div className="min-w-0 rounded-md well p-2.5">
-        <div className="kicker">Memory</div>
-        <div className="font-display text-lg font-bold whitespace-nowrap tabular">
+      <div className={cn("font-display text-lg font-bold whitespace-nowrap tabular", tone && TONE_TEXT[tone])}>{children}</div>
+      <Sparkline
+        values={history.length > 1 ? history : [share, share]}
+        max={100}
+        height={22}
+        status={tone === "error" ? "error" : status}
+        className={cn(tone === "warn" && "[--st-1:var(--color-warn)] [--st-2:var(--color-warn)]")}
+        aria-label={`${title} history`}
+      />
+      <Facts facts={facts} className="mt-1" />
+    </div>
+  );
+}
+
+/** CPU, memory and the fullest disk the agents use, then what else the host measures. */
+function Health({ hostId }: { hostId: string }) {
+  const { health, cpu, mem, disk: diskHistory } = useHealthHistory(hostId);
+  if (!health) return null;
+  const tone = Object.fromEntries(hostMetrics(health).map((m) => [m.id, m.tone]));
+  const memPct = health.memTotal ? (health.memUsed / health.memTotal) * 100 : 0;
+  const [disk, ...others] = hostDisks(health);
+  const load: Fact = { text: `load ${health.load1.toFixed(1)}/${health.cores}`, chars: 10 + String(health.cores).length, title: "Load average over the last minute, against the number of CPU cores", tone: tone.load };
+  const cpuFacts = [load];
+  if (health.cpuTemp !== undefined) cpuFacts.push({ text: `${Math.round(health.cpuTemp)} °C`, tone: tone.temp });
+  const memFacts: Fact[] = [{ text: `${Math.round(memPct)}% used` }];
+  if (health.swapTotal) memFacts.push({ text: `swap ${gb(health.swapUsed ?? 0)}/${gb(health.swapTotal)} GB`, tone: tone.swap });
+  const more: Fact[] = others.map((d) => ({ text: `${d.mount} ${formatBytes(d.free)} free of ${formatBytes(d.total)}` }));
+  if (health.ioWait !== undefined) more.push({ text: `disk wait ${Math.round(health.ioWait)}%`, chars: 13, title: "How much of the last 10 s something waited for a disk", tone: tone.io });
+  if (health.netDown !== undefined && health.netUp !== undefined) more.push({ text: `↓ ${formatBytes(health.netDown)}/s ↑ ${formatBytes(health.netUp)}/s`, chars: 23, title: "Received and sent" });
+  more.push({ text: `up ${formatUptime(health.uptimeS)}` });
+  return (
+    <div className="flex flex-col gap-2">
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        <Well title="CPU" share={health.cpuPct} history={cpu} status="running" facts={cpuFacts}>
+          {Math.round(health.cpuPct)}%
+        </Well>
+        <Well title="Memory" share={memPct} history={mem} status="review" tone={tone.ram} facts={memFacts}>
           {gb(health.memUsed)}
-          <span className="text-xs text-mute">/{gb(health.memTotal)} GB</span>
-        </div>
-        <Sparkline values={mem.length > 1 ? mem : [memPct, memPct]} height={22} status="review" aria-label="Memory history" />
-      </div>
-      <div className="col-span-2 min-w-0 rounded-md well p-2.5 sm:col-span-1">
-        <div className="flex items-center justify-between gap-2">
-          <span className="kicker">Disk · load</span>
-          <button
-            type="button"
-            className="relative touch-hit-tight rounded-sm text-2xs font-bold text-accent-hi focus-ring hover:underline"
-            title={VIEWS.cleanup.description}
-            onClick={() => navigate({ name: "cleanup", hostId })}
+          <span className={cn("text-xs", !tone.ram && "text-mute")}>/{gb(health.memTotal)} GB</span>
+        </Well>
+        {disk && (
+          <Well
+            title="Disk"
+            action={
+              <button
+                type="button"
+                className="relative touch-hit-tight rounded-sm text-2xs font-bold text-accent-hi focus-ring hover:underline"
+                title={VIEWS.cleanup.description}
+                onClick={() => navigate({ name: "cleanup", hostId })}
+              >
+                Clean up ›
+              </button>
+            }
+            share={disk.pct}
+            history={diskHistory}
+            status="done"
+            tone={tone.disk}
+            facts={[{ text: `${disk.pct}% of ${formatBytes(disk.total)} used` }, ...(disk.mount ? [{ text: disk.mount }] : [])]}
+            className="col-span-2 sm:col-span-1"
           >
-            Clean up ›
-          </button>
-        </div>
-        <div className="font-display text-lg font-bold tabular">
-          {gb(health.diskFree)}
-          <span className="text-xs text-mute"> GB free</span>
-        </div>
-        <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-ink/8">
-          <motion.div className="h-full rounded-full bg-done" initial={{ width: 0 }} animate={{ width: `${diskPct}%` }} transition={spring.gentle} />
-        </div>
-        <div className="mt-1 font-mono text-2xs text-mute-2" title="Load average over the last minute, against the number of CPU cores">
-          load {health.load1.toFixed(2)}
-          {health.cores > 0 && <> / {health.cores} cores</>} · up {formatElapsed(health.uptimeS * 1000)}
-        </div>
+            {formatBytes(disk.free)}
+            <span className={cn("text-xs", !tone.disk && "text-mute")}> free</span>
+          </Well>
+        )}
       </div>
+      <Facts facts={more} className="px-0.5" />
     </div>
   );
 }
@@ -311,17 +369,14 @@ export function HostsView() {
   const mobile = useIsMobile();
   // `#/hosts?setup=<hostId>` (board strip "Fix…"): queue that host's setup to open, then drop the
   // query so the same link works again next time.
-  useEffect(() => {
-    const take = () => {
-      const id = setupFromHash(window.location.hash);
-      if (!id) return;
-      useSetupFocus.getState().request(id);
-      window.history.replaceState(window.history.state, "", "#/hosts");
-    };
-    take();
-    window.addEventListener("hashchange", take);
-    return () => window.removeEventListener("hashchange", take);
-  }, []);
+  const takeSetup = () => {
+    const id = setupFromHash(window.location.hash);
+    if (!id) return;
+    useSetupFocus.getState().request(id);
+    window.history.replaceState(window.history.state, "", "#/hosts");
+  };
+  useEffect(takeSetup, []);
+  useWindowEvent("hashchange", takeSetup);
   const add = (
     <>
       {profiles.length > 1 && !mobile && (

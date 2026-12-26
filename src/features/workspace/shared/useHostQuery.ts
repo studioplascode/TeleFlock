@@ -11,7 +11,7 @@ export interface HostQuery<T> {
   /** True while a request is in flight (also during refetches; `data` keeps the last value). */
   loading: boolean;
   reload: () => void;
-  /** The request failed because the host isn't online yet; it re-runs by itself once it is. */
+  /** The request failed because the host isn't online (not yet, or its connection dropped); it re-runs by itself once it is. */
   waiting: boolean;
 }
 
@@ -21,7 +21,7 @@ const kept = new KeptAnswers(24);
 /**
  * One host request bound to component state. Re-runs when `hostId`, `method` or the JSON of `params`
  * changes; `params: null` (or no host) skips the request. A request that failed while the host was still
- * connecting re-runs once the host comes online.
+ * connecting, or because its connection dropped, re-runs once the host comes online.
  *
  * `keep`: the last answer outlives the view, in memory. The next view that asks the same shows it at once, `loading`
  * until the host answered again, and a request that fails leaves it beside its `error`; the view says how old it is
@@ -65,7 +65,8 @@ export function useHostQuery<M extends keyof HostMethods>(
           if (turn) setState({ key, answer, loading: turn.more });
         },
         (e: unknown) => {
-          if (turns.failed(key, n)) setState((s) => ({ key, answer: keep ? s.answer : undefined, error: toApiError(e), loading: false, retryOnline: !startedOnline }));
+          const error = toApiError(e);
+          if (turns.failed(key, n)) setState((s) => ({ key, answer: keep ? s.answer : undefined, error, loading: false, retryOnline: !startedOnline || error.code === "not_connected" }));
         },
       );
   }, [key, hostId, method, paramsJson, nonce, keep, turns]);

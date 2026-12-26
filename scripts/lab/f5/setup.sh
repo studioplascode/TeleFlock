@@ -69,7 +69,6 @@ root="/tmp/tf-lab-$lab"
 session="tf-lab-$lab"
 mock_port=18791
 dev_port=7491
-token="f5-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -79,6 +78,7 @@ port_busy "$relay" && { echo "setup: relay port $relay is taken" >&2; exit 69; }
 [ -e "$root/teleflock/run/hostd.sock" ] && "$run" "$lab" -- "$hostd" --relay-port "$relay" stop >/dev/null 2>&1 || true
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 home="$root/teleflock"
 agent="$root/omp-agent"
 work="$root/work"
@@ -121,7 +121,8 @@ wait_for() { # <what> <seconds> <test…>
   return 1
 }
 
-start herdr "$logs/herdr.log" herdr --session "$session" server
+# omp in its panes inherits the flag: the lab's Bedrock provider signs with dummy AWS keys.
+start herdr "$logs/herdr.log" env AWS_BEDROCK_SKIP_AUTH=1 herdr --session "$session" server
 herdr_up() { "$run" "$lab" -- herdr --session "$session" status server 2>/dev/null | grep -q 'status: running'; }
 wait_for "herdr server ($session)" 30 herdr_up
 # herdr refuses to install its omp integration while PI_CODING_AGENT_DIR points Pi and omp at one
@@ -138,7 +139,7 @@ wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 
 if [ -n "$ui" ]; then
   start devserver "$logs/devserver.log" env "${hostd_env[@]}" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" \
-    --hostd-bin "$hostd" --static "$ui" --token "$token"
+    --hostd-bin "$hostd" --static "$ui" --token-file "$root/devserver.token"
   wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
   wait_for "tf-hostd daemon (the devserver deploys and starts it)" 90 test -S "$home/run/hostd.sock"
   url="http://127.0.0.1:$dev_port/?token=$token"

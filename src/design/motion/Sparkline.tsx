@@ -4,6 +4,8 @@ import type { Status } from "../tokens";
 
 export interface SparklineProps {
   values: readonly number[];
+  /** Top of the scale, e.g. 100 for a share (default: the largest value). */
+  max?: number;
   status?: Status;
   /** Height in px (default 32); width fills the container. */
   height?: number;
@@ -40,12 +42,13 @@ function smoothPath(pts: readonly [number, number][]): string {
  * Smooth gradient sparkline. In Lively, with the window active, the path morphs between updates via
  * a CSS `d` transition (`.tf-spark-path`, motion.css; Chromium: WebView2 + Android WebView) so new
  * data glides in; otherwise it jumps (a `d` transition is main-thread SVG animation, 0.6 s per sample).
+ * WebKit (macOS, Linux) doesn't know `d` as CSS and draws the attribute.
  */
-export function Sparkline({ values, status = "running", height = 32, fill = true, live = true, className, ...rest }: SparklineProps) {
+export function Sparkline({ values, max: top, status = "running", height = 32, fill = true, live = true, className, ...rest }: SparklineProps) {
   const id = `tf-spark-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
   const pad = 3;
   const min = Math.min(...values, 0);
-  const max = Math.max(...values, 1e-9);
+  const max = top ?? Math.max(...values, 1e-9);
   const span = max - min || 1;
   const n = Math.max(values.length, 2);
   const pts: [number, number][] = values.map((v, i) => [
@@ -59,7 +62,8 @@ export function Sparkline({ values, status = "running", height = 32, fill = true
     <div data-status={status} className={cn("relative w-full", className)} style={{ height }} role="img" aria-label={rest["aria-label"] ?? "Activity sparkline"}>
       <svg viewBox={`0 0 ${VB_W} ${height}`} preserveAspectRatio="none" className="absolute inset-0 h-full w-full overflow-visible">
         <defs>
-          <linearGradient id={`${id}-s`} x1="0" x2="1" y1="0" y2="0">
+          {/* in the view box's units: in the line's own box a flat one, which has no height, would not be painted */}
+          <linearGradient id={`${id}-s`} gradientUnits="userSpaceOnUse" x1="0" x2={VB_W} y1="0" y2="0">
             <stop offset="0" style={{ stopColor: "var(--st-1)" }} />
             <stop offset="1" style={{ stopColor: "var(--st-2)" }} />
           </linearGradient>
@@ -68,9 +72,10 @@ export function Sparkline({ values, status = "running", height = 32, fill = true
             <stop offset="1" style={{ stopColor: "var(--st-2)" }} stopOpacity="0" />
           </linearGradient>
         </defs>
-        {fill && <path className="tf-spark-path" style={{ d: `path("${area}")` }} fill={`url(#${id}-f)`} />}
+        {fill && <path className="tf-spark-path" d={area} style={{ d: `path("${area}")` }} fill={`url(#${id}-f)`} />}
         <path
           className="tf-spark-path"
+          d={line}
           style={{ d: `path("${line}")` }}
           fill="none"
           stroke={`url(#${id}-s)`}

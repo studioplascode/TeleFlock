@@ -894,6 +894,7 @@ mod tests {
             author: None,
             steering: false,
             synthetic: false,
+            from_btw: false,
         })
     }
 

@@ -1,9 +1,11 @@
 import { AnimatePresence, motion } from "motion/react";
-import { useAgent, useSessionItem } from "@/core";
+import { useAgent, useHostStale, useSessionItem } from "@/core";
 import { cn, Elapsed, Shimmer, StatusOrb } from "@/design";
+import { StateTime } from "@/features/board/StateTime";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { RequestLine, useRequestLine } from "../resume/RequestLine";
 import { attemptStartedAt } from "../resume/words";
+import { CatchingUp, useCatchingUp } from "./CatchingUp";
 import { CompactingLine } from "./CompactingLine";
 import { ThinkingNow, thoughtChip } from "./thinking";
 
@@ -12,14 +14,18 @@ import { ThinkingNow, thoughtChip } from "./thinking";
  * doing once omp says so too (`RequestLine`): beside the heartbeat, in its place where the list is narrow (phones,
  * split panes), alone under a reply that stopped halfway. A model at its thoughts that sends nothing of them yet (some
  * send all of a reply at once) shows like a thought under way, and for how long. While omp compacts the session, that
- * instead (`CompactingLine`), or above it while the turn goes on.
+ * instead (`CompactingLine`), or above it while the turn goes on. Nothing of that while the last row is not the newest:
+ * the host's newer ones are on their way (`CatchingUp`). Of a host that is away it says when the agent was last seen at
+ * work: nobody knows how the turn went on.
  */
 export function WorkingFooter({ agentKey, lastId }: { agentKey: string; lastId: string | undefined }) {
   const agent = useAgent(agentKey);
   const last = useSessionItem(agentKey, lastId ?? "");
   const line = useRequestLine(agentKey);
+  const behind = useCatchingUp(agentKey);
   // herdr is down: nothing runs, whatever the cached column says
   const herdrDown = useHerdrDown(agent?.hostId ?? "") !== undefined;
+  const stale = useHostStale(agent?.hostId ?? "");
   const compaction = herdrDown ? undefined : agent?.omp?.compaction;
   const running = agent?.column === "running" && !herdrDown && (!compaction || (compaction.background && agent.state === "working"));
   const lastLive =
@@ -28,6 +34,17 @@ export function WorkingFooter({ agentKey, lastId }: { agentKey: string; lastId: 
   const since = agent?.omp?.turnStartedAt ?? agent?.stateSince ?? Date.now();
   // Refused by the provider, or restarted, the request waits to go out again: nobody thinks meanwhile.
   const held = line !== null && (line.request.restarting || Date.now() < attemptStartedAt(line.request));
+  if (behind !== undefined) return <CatchingUp since={behind} />;
+  if (agent && stale && (running || compaction))
+    return (
+      <div className="flex h-8 items-center gap-2.5 pt-3 pl-[var(--tf-gutter,38px)] text-xs font-semibold whitespace-nowrap text-mute">
+        <span className="grid size-5 shrink-0 place-items-center">
+          <StatusOrb status="idle" size={8} label={null} />
+        </span>
+        Was working
+        <StateTime agent={agent} state="running" stale className="text-mute-2" />
+      </div>
+    );
   // Its room stays while the agent runs, one line high, its content fading in and out of it: a footer that came and
   // went with every streamed reply and tool call, or grew with its words, moved the whole transcript under the reader.
   if (!running) return compaction ? <CompactingLine agentKey={agentKey} run={compaction} /> : null;

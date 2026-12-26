@@ -1,20 +1,18 @@
 import { ArrowRight, Check, X } from "lucide-react";
-import { AnimatePresence, motion } from "motion/react";
-import { type ReactNode, useMemo } from "react";
-import { LIMITS_EVERY_MS, navigate, parseAgentKey, USAGE_BOARD_EVERY_MS, useAccountLimits, useAgent, useColumnKeys, useCore, useHostIds, useHosts, useTodaySpend, useUi } from "@/core";
+import type { ReactNode } from "react";
+import { LIMITS_EVERY_MS, navigate, USAGE_BOARD_EVERY_MS, useAccountLimits, useCore, useHostIds, useHosts, useTodaySpend, useUi } from "@/core";
 import type { Column } from "@/core/gen";
-import { TerminalPane } from "@/features/terminal/TerminalPane";
-import { AgentGlyph, IconButton, NumberTicker, StatusOrb, Tile, TiltCard, cn, formatAge, formatCompact, formatUsd, spring, useNow, useWindowActive, useWindowVisible } from "@/design";
+import { IconButton, NumberTicker, StatusOrb, Tile, TiltCard, Tooltip, cn, formatAge, formatCompact, formatUsd, useNow, useWindowActive } from "@/design";
+import { BoardMetrics, HostVitals, MetricLines } from "@/features/hosts/HostMetrics";
+import { type MetricLayout, tileLayout } from "@/features/hosts/metrics";
 import { hostAccent } from "@/features/hosts/kinds";
 import { useHealthHistory } from "@/features/shell/healthHistory";
 import { herdrDown } from "@/features/hosts/herdrHealth";
 import { PHASE_STATUS, connSummary, orbPhase } from "@/features/shell/status";
-import { openAgent, openTerminal } from "./agentActions";
 import { type FirstStepsView, useDemoAnswerTicks, useRealAnswerTicks } from "./firstSteps";
 import { LANES } from "./lanes";
 import { type LimitHeadline, limitHeadline } from "./limitHeadline";
-import { LiveLine } from "./LiveBits";
-import { useMostActive } from "./useMostActive";
+import { NextUpCell } from "./nextUp/NextUpCard";
 
 /**
  * Today's cost/tokens over the hosts in view: the Usage page's Today figure (`useTodaySpend`: each
@@ -123,60 +121,54 @@ export function StatsTile({ className }: { className?: string }) {
 
 /* ───────────────────────────── Hosts (links to Hosts) ───────────────────────────── */
 
-const gb = (bytes: number) => (bytes / 1024 ** 3).toFixed(1);
-
 /**
- * One host: orb, name with its identity swatch, latency or phase; CPU %, RAM bar with used/total GB and
- * load when online. The tile row wraps instead of hiding; the dense strip row (one line) shows RAM as a
- * percentage and drops the load only when its container is too narrow (both stay in the tooltip).
+ * One host: orb, name with its identity swatch, latency or phase; its metrics in their order while it is online, as many
+ * as `layout` (absent: the short strip's one line, beside the name) has room for. Its tooltip lists them all. `tight`:
+ * closer together, for four of them in the tile.
  */
-function HostRow({ hostId, dense = false }: { hostId: string; dense?: boolean }) {
+function HostRow({ hostId, layout, tight }: { hostId: string; layout?: MetricLayout; tight?: boolean }) {
   const profile = useHosts((s) => s.profiles.find((p) => p.id === hostId));
   const status = useHosts((s) => s.status[hostId]);
-  const { health } = useHealthHistory(hostId);
+  const view = useHealthHistory(hostId);
   const now = useNow(30_000);
-  const phase = status?.phase ?? "idle";
-  const online = phase === "online";
-  const memPct = health && health.memTotal > 0 ? (health.memUsed / health.memTotal) * 100 : 0;
-  const name = profile?.name ?? hostId;
-  const facts =
-    online && health ? (
-      <span className={cn("flex min-w-0 items-center gap-x-2 gap-y-0.5 text-2xs font-semibold whitespace-nowrap text-mute tabular", !dense && "flex-wrap")}>
-        <span>
-          cpu <b className="text-ink-2">{Math.round(health.cpuPct)}%</b>
-        </span>
-        <span className="inline-flex items-center gap-1">
-          ram
-          <span className="h-1 w-10 overflow-hidden rounded-full bg-ink/8" aria-hidden>
-            <span className={cn("tf-glide-width block h-full rounded-full", memPct >= 90 ? "bg-warn" : "bg-ink/37")} style={{ width: `${memPct}%` }} />
-          </span>
-          <b className={cn("text-ink-2", dense && "hidden @min-[22rem]:inline")}>
-            {gb(health.memUsed)}/{gb(health.memTotal)} GB
-          </b>
-          {dense && <b className="text-ink-2 @min-[22rem]:hidden">{Math.round(memPct)}%</b>}
-        </span>
-        <span className={cn(dense && "hidden @min-[18rem]:inline")}>
-          load <b className="text-ink-2">{health.load1.toFixed(2)}</b>
-        </span>
-      </span>
-    ) : !online && status?.lastOnlineAt ? (
-      <span className="truncate text-2xs text-mute-2">last seen {formatAge(now - status.lastOnlineAt)}</span>
-    ) : null;
-  return (
-    <span className={cn("flex min-w-0", dense ? "items-center gap-2" : "flex-col gap-1")} title={health && online ? `${name}: load ${health.load1.toFixed(2)} · ${gb(health.memUsed)} / ${gb(health.memTotal)} GB RAM` : undefined}>
-      <span className={cn("flex min-w-0 items-center gap-1.5 text-xs", dense && "shrink-0")}>
+  const online = status?.phase === "online";
+  const row = (
+    <span className={cn("flex min-w-0", !layout ? "items-center gap-3" : tight ? "flex-col gap-0.5" : "flex-col gap-1")}>
+      <span className={cn("flex min-w-0 items-center gap-1.5 text-xs", !layout && "shrink-0")}>
         <StatusOrb status={PHASE_STATUS[orbPhase(status)]} size={7} label={null} />
         <span className="h-3 w-1 shrink-0 rounded-full" style={{ background: hostAccent(profile?.color) }} aria-hidden />
-        <span className="min-w-0 truncate font-bold text-ink">{name}</span>
-        <span className={cn("shrink-0 text-2xs font-semibold text-mute", !dense && "ml-auto")}>{connSummary(status)}</span>
+        <span className="min-w-0 truncate font-bold text-ink">{profile?.name ?? hostId}</span>
+        <span className={cn("shrink-0 text-2xs font-semibold text-mute tabular", layout && "ml-auto")}>{connSummary(status)}</span>
       </span>
-      {facts}
+      {online ? (
+        <span className={cn("min-w-0 text-2xs font-semibold text-mute", tight ? "[--line:15px]" : "[--line:17px]")}>
+          {layout ? <BoardMetrics view={view} layout={layout} /> : <MetricLines view={view} meter="hidden @min-[27rem]:block" />}
+        </span>
+      ) : (
+        status?.lastOnlineAt && <span className="truncate text-2xs text-mute-2">last seen {formatAge(now - status.lastOnlineAt)}</span>
+      )}
     </span>
   );
+  if (!online || !view.health) return row;
+  return (
+    <Tooltip content={<HostVitals hostId={hostId} />} className="max-w-none">
+      {row}
+    </Tooltip>
+  );
+}
+
+/** Of the hosts in view, how many are online and how many are not. */
+function useOnlineCount(ids: readonly string[]): [online: number, offline: number] {
+  const online = useHosts((s) => ids.filter((id) => s.status[id]?.phase === "online").length);
+  return [online, ids.length - online];
 }
 
 export function HostsTile({ className }: { className?: string }) {
   const ids = useHostsInView();
+  const layout = tileLayout(...useOnlineCount(ids));
+  // The tile's height holds three hosts, four when they are closer together; of five or more it shows three.
+  const tight = ids.length > 3;
+  const shown = ids.length > 4 ? ids.slice(0, 3) : ids;
   return (
     <TiltCard className={cn("rounded-tile", className)}>
       <Tile asChild>
@@ -188,10 +180,11 @@ export function HostsTile({ className }: { className?: string }) {
           {ids.length === 0 ? (
             <span className="mt-auto text-sm text-mute">No hosts yet. Add one on Hosts.</span>
           ) : (
-            <span className="no-scrollbar mt-3 flex min-h-0 w-full flex-1 flex-col gap-3 overflow-y-auto">
-              {ids.map((id) => (
-                <HostRow key={id} hostId={id} />
+            <span className={cn("no-scrollbar mt-3 flex min-h-0 w-full flex-1 flex-col overflow-y-auto @container", tight ? "gap-1" : "gap-2.5")}>
+              {shown.map((id) => (
+                <HostRow key={id} hostId={id} layout={layout} tight={tight} />
               ))}
+              {shown.length < ids.length && <span className="text-2xs text-mute-2">+{ids.length - shown.length} more</span>}
             </span>
           )}
         </button>
@@ -268,83 +261,6 @@ export function FirstStepsTile({ view, className }: { view: FirstStepsView; clas
   );
 }
 
-/* ───────────────────────────── Live mini terminal ───────────────────────────── */
-
-function OpenTerminalButton({ agentKey }: { agentKey: string }) {
-  return (
-    <IconButton label="Open terminal (T)" size="sm" onClick={() => openTerminal(agentKey, false)}>
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
-        <path d="M9 2h5v5M14 2 8 8M7 3H3.5A1.5 1.5 0 0 0 2 4.5v8A1.5 1.5 0 0 0 3.5 14h8a1.5 1.5 0 0 0 1.5-1.5V9" />
-      </svg>
-    </IconButton>
-  );
-}
-
-/** The busiest running agent in view whose host is online (an offline host's terminal can't stream). */
-function useLeader(): string | null {
-  const filter = useHosts((s) => s.filter);
-  const running = useColumnKeys("running", { hostId: filter });
-  // herdr down: its agents are not running, so nothing of that host streams
-  const online = useCore((s) => Object.keys(s.status).filter((id) => s.status[id]?.phase === "online" && !herdrDown(s.hosts[id]?.state.info.herdrHealth)).join("\n"));
-  const live = useMemo(() => {
-    const ok = new Set(online.split("\n"));
-    return running.filter((key) => ok.has(parseAgentKey(key).hostId));
-  }, [running, online]);
-  return useMostActive(live);
-}
-
-/** The leader's terminal, observed. Detached while the window is hidden (no attach, no xterm work for a window nobody can see); an unfocused window keeps it, so a board on a second monitor stays live. */
-export function LiveTerminalTile({ className }: { className?: string }) {
-  const leader = useLeader();
-  const agent = useAgent(leader ?? "");
-  const shown = useWindowVisible();
-  const target = leader ? parseAgentKey(leader) : null;
-
-  return (
-    <TiltCard className={cn("rounded-tile", className)} maxTilt={2}>
-      <Tile variant="deep" className="flex h-(--bento-h) flex-col overflow-hidden p-0">
-        <div className="flex items-center gap-2 px-4 pt-3.5 pb-2 text-xs font-bold">
-          {agent && leader ? (
-            <>
-              <AgentGlyph name={agent.name} size={20} />
-              <button type="button" className="min-w-0 truncate rounded-xs text-ink focus-ring hover:underline" onClick={() => openAgent(leader)}>
-                {agent.name}
-              </button>
-              <span className="shrink-0 font-mono text-2xs text-mute-2" title="herdr pane">
-                pane {agent.paneId}
-              </span>
-              <span className="ml-auto flex shrink-0 items-center gap-1.5 font-display text-[10px] tracking-[0.12em] text-mute uppercase">
-                <StatusOrb status="running" size={6} label={null} activity="busy" /> live
-              </span>
-              <OpenTerminalButton agentKey={leader} />
-            </>
-          ) : (
-            <span className="kicker">Live terminal</span>
-          )}
-        </div>
-        <div className="relative min-h-0 flex-1 px-1.5 pb-1.5">
-          <AnimatePresence mode="wait" initial={false}>
-            {target && shown ? (
-              <motion.div
-                key={leader}
-                className="absolute inset-0 px-1.5 pb-1.5"
-                initial={{ opacity: 0, scale: 0.98 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.98 }}
-                transition={spring.smooth}
-              >
-                <TerminalPane hostId={target.hostId} target={{ kind: "agent", agentId: target.agentId }} mode="observe" compact className="h-full w-full" />
-              </motion.div>
-            ) : (
-              <p className="px-3 pt-6 text-sm text-mute">{target ? "Paused while TeleFlock is hidden." : "The busiest running agent streams here."}</p>
-            )}
-          </AnimatePresence>
-        </div>
-      </Tile>
-    </TiltCard>
-  );
-}
-
 /* ───────────────────────────── Short windows: the same facts in one strip ───────────────────────────── */
 
 function StripCell({ label, onClick, children, className }: { label: string; onClick?: () => void; children: ReactNode; className?: string }) {
@@ -360,26 +276,26 @@ function StripCell({ label, onClick, children, className }: { label: string; onC
   );
 }
 
-/** ≤ 820 px tall (`short:`): spend + limit, every host, first steps and the live agent in one ~72 px strip. */
-export function BentoStrip({ firstSteps, live }: { firstSteps: FirstStepsView | null; live: boolean }) {
+/** ≤ 820 px tall (`short:`): spend + limit, every host, first steps and (`next`) Next up in one ~72 px strip. */
+export function BentoStrip({ firstSteps, next: nextUp }: { firstSteps: FirstStepsView | null; next: boolean }) {
   const filter = useHosts((s) => s.filter);
   const { cost, tokens } = useTodayUsage(filter);
   const counts = useLaneCounts(filter);
   const limit = useLimitHeadline();
   const ids = useHostsInView();
-  const leader = useLeader();
-  const agent = useAgent(leader ?? "");
   const next = firstSteps?.steps.find((s) => !s.done);
   return (
     <Tile
       className={cn(
-        // the hosts cell gets the extra room: cpu, ram GB and load per host on one line
+        // the hosts cell gets the extra room: each host's metrics on one line
         "grid h-[72px] shrink-0 divide-x divide-line overflow-hidden p-0",
-        firstSteps && live
-          ? "grid-cols-[1fr_1.4fr_1fr_1fr]"
-          : firstSteps || live
-            ? "grid-cols-[1fr_1.4fr_1fr]"
-            : "grid-cols-[1fr_1.4fr]",
+        firstSteps && nextUp
+          ? "grid-cols-[1fr_1.4fr_1fr_1.25fr]"
+          : nextUp
+            ? "grid-cols-[1fr_1.4fr_1.25fr]"
+            : firstSteps
+              ? "grid-cols-[1fr_1.4fr_1fr]"
+              : "grid-cols-[1fr_1.4fr]",
       )}
     >
       {firstSteps && <StepTicks view={firstSteps} />}
@@ -402,7 +318,8 @@ export function BentoStrip({ firstSteps, live }: { firstSteps: FirstStepsView | 
       <StripCell label="Open Hosts" onClick={() => navigate({ name: "hosts" })} className="@container">
         <span className="flex min-w-0 flex-col gap-1">
           {ids.slice(0, 2).map((id) => (
-            <HostRow key={id} hostId={id} dense />
+            // one host alone has the strip's height for its metrics, two lines of them
+            <HostRow key={id} hostId={id} layout={ids.length === 1 ? { table: false, lines: 2 } : undefined} />
           ))}
           {ids.length > 2 && <span className="text-2xs text-mute-2">+{ids.length - 2} more</span>}
         </span>
@@ -427,24 +344,7 @@ export function BentoStrip({ firstSteps, live }: { firstSteps: FirstStepsView | 
           )}
         </StripCell>
       )}
-      {live && (
-        <StripCell label="Live agent" className="flex-row items-center gap-2">
-          {agent && leader ? (
-            <>
-              <AgentGlyph name={agent.name} size={22} />
-              <span className="flex min-w-0 flex-1 flex-col gap-0.5">
-                <button type="button" className="min-w-0 truncate rounded-xs text-left text-xs font-bold text-ink focus-ring hover:underline" onClick={() => openAgent(leader)}>
-                  {agent.name}
-                </button>
-                <LiveLine live={agent.live} running className="line-clamp-1 min-h-0 text-2xs" />
-              </span>
-              <OpenTerminalButton agentKey={leader} />
-            </>
-          ) : (
-            <span className="text-xs text-mute">The busiest running agent shows here.</span>
-          )}
-        </StripCell>
-      )}
+      {nextUp && <NextUpCell />}
     </Tile>
   );
 }

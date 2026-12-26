@@ -1,6 +1,7 @@
 import type { Subagent } from "@/core/gen";
 import { fileDiff } from "./codegen";
 import type { AgentDef } from "./data";
+import { anyCompaction, backfillSteps, COMPACTIONS, compacted, suiteStep } from "./omp198";
 import { ompReplySteps } from "./ompReplies";
 import { docsMediaSteps, migrationNotesSteps, q3ReportSteps, roundTwoSteps } from "./presented";
 import { richContentSteps } from "./richContent";
@@ -24,6 +25,7 @@ const FIRST_PROMPTS: Record<string, string> = {
   deps: "Bump tailscale and herdr in the Ansible roles to the latest stable versions.",
   gobump: "Bump the gateway to Go 1.25 and replace the helpers it deprecates.",
   linear: "The Linear tool should move an issue through its workflow states as the agent's todos change. Add tests, then open a merge request (omp-plugins is on GitLab).",
+  rss: "Give the blog an RSS feed with full posts, link it from every page, and open a pull request.",
   render: "Batch-render the onboarding video frames at 4K.",
   assets: "Compress the app store screenshots without visible quality loss.",
 };
@@ -136,12 +138,14 @@ export function historyFor(def: AgentDef): Step[] {
             ],
           },
         },
+        compacted(COMPACTIONS.shake),
         bash("go test ./internal/ratelimit/...", [`ok  \tgateway/internal/ratelimit\t1.932s`], 4000),
         say("The sliding window and the middleware are done and tested. Next I need to apply the tenant config migration on staging."),
       );
       break;
     case "reconnect":
       steps.push(
+        compacted(COMPACTIONS.handoff),
         bash("cargo test -p tf-transport", [`running 48 tests`, `${D}…${X}`, `test result: ${G}ok${X}. 48 passed; 0 failed; 0 ignored`], 21_000),
         {
           t: "tool",
@@ -199,6 +203,14 @@ export function historyFor(def: AgentDef): Step[] {
           },
         },
         say("Go 1.25 is in and every package passes. Merged in #91; the chore/go-1.25 worktree isn't needed anymore."),
+        compacted(COMPACTIONS.idle),
+      );
+      break;
+    case "rss":
+      steps.push(
+        bash("bun test src/lib/feed.test.ts", [`${G}12 pass${X}`, "0 fail"], 2_400),
+        bash("git push -u origin feat/rss-feed && gh pr create --fill", ["https://github.com/demo/marketing-site/pull/34"], 5_200),
+        say("✓ 12 tests passed · PR #34. The feed is at `/rss.xml` with full posts, linked in every page's head, and passes the W3C validator."),
       );
       break;
     case "deps":
@@ -220,6 +232,7 @@ export function historyFor(def: AgentDef): Step[] {
           },
         },
         ...codeCardSteps(),
+        suiteStep,
         say("Lanes, drag and drop, and persistence are in. Running the board suite now."),
       );
       break;
@@ -237,7 +250,7 @@ export function historyFor(def: AgentDef): Step[] {
       break;
     case "quota":
       // Each background delivery started a turn of its own, and each of those ran into the same limit.
-      steps.push(say("Started parsing the billing export in the background; I'll go on when it reports back."));
+      steps.push(...backfillSteps(), say("Started parsing the billing export in the background; I'll go on when it reports back."));
       for (let n = 1; n <= 4; n++) {
         steps.push({ t: "fail", error: QUOTA_ERROR, status: 429 }, { t: "user", text: `<system-notice>Background job parse-export-${n} finished (exit 0)</system-notice>`, synthetic: true });
       }
@@ -289,6 +302,7 @@ export function longHistory(n: number): Step[] {
     () => ({ t: "tool", spec: { tool: "lsp", title: "diagnostics internal/db", args: { action: "diagnostics" }, ms: 900, output: ["pool.go:41:2  warning  unused variable 'cfg'", "0 errors, 1 warning"] } }),
     (i) => ({ t: "notice", level: i % 2 ? "warn" : "info", text: i % 2 ? "Context is getting full — consider /compact" : "Retrying after a transient provider error" }),
     (i) => ({ t: "mode", text: i % 2 ? "Thinking: high" : "Model switched to gpt-5.5 · xhigh" }),
+    anyCompaction,
   ];
   return Array.from({ length: n }, (_, i) => (kinds[i % kinds.length] as (i: number) => Step)(i));
 }

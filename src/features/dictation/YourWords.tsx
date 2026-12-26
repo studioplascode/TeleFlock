@@ -2,13 +2,17 @@ import { ArrowRight, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type KeyboardEvent, useMemo, useState } from "react";
 import { Badge, Button, cn, IconButton, Input, spring, Switch, toast } from "@/design";
+import { SETTINGS } from "@/features/settings/catalog";
 import { SettingRow } from "@/features/settings/parts";
+import { SharedLine, useSettingsSync } from "@/features/settings/sync";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { commonWordsOnly } from "./dictionaryCommon";
 import { entryKey, fold, forgetAllWords, forgetEntry, isAuto, restoreEntry, saveWord, setLearning, useWords, type WordEntry, type WordsEntry, wordProblem } from "./dictionary";
 
-/** Rows shown before "Show all"; past this many entries a field finds one. */
+/** Rows shown at first; past this many entries a field finds one. */
 const SHOWN = 8;
+/** So many more at a time: a long list all at once holds a phone up for seconds. */
+const MORE = 200;
 
 /** What finding an entry looks in: both sides of a word, a keep's words and term. */
 const findable = (e: WordsEntry) => fold(e.kind === "word" ? `${e.heard ?? ""} ${e.written}` : `${e.said} ${e.not}`);
@@ -22,36 +26,47 @@ const findable = (e: WordsEntry) => fold(e.kind === "word" ? `${e.heard ?? ""} $
  */
 export function YourWordsRows() {
   const { learn, entries } = useWords();
+  const synced = useSettingsSync((s) => s.on);
   /** The entry being edited (its key), "new" while adding, else null. */
   const [editing, setEditing] = useState<string | null>(null);
-  const [all, setAll] = useState(false);
+  const [rows, setRows] = useState(SHOWN);
   const [query, setQuery] = useState("");
   const sorted = useMemo(() => [...entries].sort((a, b) => b.at - a.at), [entries]);
   const many = sorted.length > SHOWN;
   const q = many ? fold(query) : "";
   const found = q ? sorted.filter((e) => findable(e).includes(q)) : sorted;
-  const shown = all || q ? found : found.slice(0, SHOWN);
+  const shown = found.slice(0, q ? Math.max(rows, MORE) : rows);
+  const left = found.length - shown.length;
   const replacing = entries.filter(isAuto).length;
 
   const clear = async () => {
     const n = entries.length;
     const ok = await confirmAction({
       title: "Clear all your words?",
-      body: `The ${n === 1 ? "entry" : `${n} entries`} this device learned or you added ${n === 1 ? "goes" : "go"}. Dictation keeps the flock's own words, and learns yours again from your corrections and Rambler's fixes${learn ? "" : " once learning is on"}.`,
+      body: `The ${n === 1 ? "entry" : `${n} entries`} ${synced ? "your devices" : "this device"} learned or you added ${n === 1 ? "goes" : "go"}${synced ? ", from your other devices too" : ""}. Dictation keeps the flock's own words, and learns yours again from your corrections and Rambler's fixes${learn ? "" : " once learning is on"}.`,
       confirmLabel: "Clear all",
       danger: true,
     });
     if (ok) {
       forgetAllWords();
       setEditing(null);
-      setAll(false);
+      setRows(SHOWN);
       setQuery("");
     }
   };
 
   return (
     <>
-      <SettingRow id="yourWords" help={<p>They help the speech recognition and Rambler spell them. One marked Replaces is written in for what was heard, as you speak.</p>}>
+      <SettingRow
+        id="yourWords"
+        about={
+          <>
+            {SETTINGS.yourWords.about}
+            <SharedLine />
+          </>
+        }
+        help={<p>They help the speech recognition and Rambler spell them. One marked Replaces is written in for what was heard, as you speak.</p>}
+      >
         <Button size="sm" variant="secondary" icon={<Plus />} aria-expanded={editing === "new"} onClick={() => setEditing(editing === "new" ? null : "new")}>
           Add
         </Button>
@@ -110,9 +125,9 @@ export function YourWordsRows() {
               {entries.length === 1 ? "1 entry" : `${entries.length} entries`}
               {replacing > 0 && ` · ${replacing} written in as you speak`}
             </span>
-            {many && !q && (
-              <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => setAll((a) => !a)}>
-                {all ? "Show fewer" : `Show all ${sorted.length}`}
+            {many && (left > 0 || !q) && (
+              <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => setRows(left > 0 ? shown.length + MORE : SHOWN)}>
+                {left === 0 ? "Show fewer" : left > MORE ? `Show ${MORE} more` : `Show all ${found.length}`}
               </Button>
             )}
             <Button size="sm" variant="ghost" className="ml-auto h-7 px-2 text-mute hover:text-error" onClick={() => void clear()}>

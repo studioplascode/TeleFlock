@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { agentKey, core, type DraftImage, pulseBus, showAtOnce, toApiError, useIsMuted, useSettings } from "@/core";
+import { agentKey, type AgentView, core, type DraftImage, pulseBus, showAtOnce, toApiError, useCore, useHostStale, useIsMuted, useSettings } from "@/core";
 import type { Agent, HostMethods } from "@/core/gen";
 import type { AgentPatch, MetaPatch } from "@/core/store/expected";
 import { type Status, toast } from "@/design";
+import { useHerdrDown } from "@/features/hosts/HerdrControls";
+import { herdrOrbStatus } from "@/features/hosts/herdrHealth";
 
 export function errorText(e: unknown): { title: string; hint?: string } {
   const err = toApiError(e);
@@ -67,6 +69,27 @@ export function agentStatus(agent: Agent | undefined): Status {
     case "done":
       return "done";
   }
+}
+
+/**
+ * The status an agent shows in (orb, pill, glyph): its own while its host can say so; what herdr does while that is
+ * down; idle for one that ran or waited when its host was last seen.
+ */
+export function useShownStatus(agent: AgentView | undefined): Status {
+  const hostId = agent?.hostId ?? "";
+  const herdr = useHerdrDown(hostId);
+  const stale = useHostStale(hostId);
+  if (herdr) return herdrOrbStatus(herdr);
+  return stale && (agent?.column === "running" || agent?.column === "needs") ? "idle" : agentStatus(agent);
+}
+
+/**
+ * The agent as the app last had it: with `useAgent` undefined, one that was there a moment ago (its omp quit, its host
+ * no longer lists it), which the page it leaves behind still names and can resume.
+ */
+export function useLastAgent(key: string): AgentView | undefined {
+  const last = useCore((s) => s.agents[key], (_, now) => now === undefined);
+  return last?.key === key ? last : undefined;
 }
 
 /**

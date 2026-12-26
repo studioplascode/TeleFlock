@@ -7,7 +7,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import teleflockBridge, { jobGlance, jobOutput, jobsSummary, jobWidget, jobWire, type JobItem, latestLiveWidget, listJobs, JOBS_NONE } from "./teleflock-bridge";
+import teleflockBridge, { jobGlance, jobOutput, type JobsSession, jobsSummary, jobWidget, jobWire, type JobItem, latestLiveWidget, listJobs, JOBS_NONE, ompWaits } from "./teleflock-bridge";
 
 type Json = Record<string, unknown>;
 const SLOT = Symbol.for("teleflock.bridge");
@@ -240,7 +240,8 @@ function fakeJobs() {
 		jobs,
 		cancels,
 		widgets: [] as Array<{ id: string; type: string; view: Json }>,
-		pending: false,
+		/** omp's `wakeSources`. */
+		wakes: undefined as Json | undefined,
 		tree() {
 			const all = [...jobs.values()].map(({ output: _o, pids: _p, ...item }) => item);
 			return { running: all.filter(j => j.status === "running"), recent: all.filter(j => j.status !== "running"), rootId: "Main", agents: [] };
@@ -276,13 +277,16 @@ async function bridgedOmp(hostd: FakeHostd, opts: { jobApi?: boolean; registry?:
 		getAsyncJobSnapshot: () => ({ running: jobs.tree().running.filter(j => j.ownerId === "Main"), recent: [] }),
 	};
 	if (opts.jobApi !== false) {
-		Object.assign(session, {
+		const api = Object.getOwnPropertyDescriptors({
 			getAsyncJobTree: () => jobs.tree(),
 			inspectAsyncJob: (id: string) => jobs.inspect(id),
 			cancelAsyncJob: jobs.canceller("Main"),
 			getRunningJobWidgets: () => jobs.widgets.filter(w => jobs.jobs.get(w.id)?.status === "running" && jobs.jobs.get(w.id)?.ownerId === "Main"),
-			hasPendingAsyncWork: () => jobs.pending,
+			get wakeSources() {
+				return jobs.wakes;
+			},
 		});
+		Object.defineProperties(session, api);
 	}
 	const sub = { id: "0-Explore", kind: "sub", parentId: "Main", displayName: "Explore", status: "running", session: { cancelAsyncJob: jobs.canceller("0-Explore") } };
 	const main: Json = { id: "Main", kind: "main", status: "idle", session, sessionFile: "/tmp/S1.jsonl" };
@@ -347,6 +351,33 @@ async function bridgedOmp(hostd: FakeHostd, opts: { jobApi?: boolean; registry?:
 
 const jobEvents = (hostd: FakeHostd) => hostd.lines.filter(l => l.t === "event" && l.event === "jobs").map(l => l.data as Json);
 
+describe("whether omp waits", () => {
+	const own: JobItem = { id: "bg_1", type: "bash", status: "running", ownerId: "Main" };
+	const list = (...running: JobItem[]) => ({ running, recent: [] });
+
+	test("omp's own word stands: a process left running wakes nobody, a subagent's message does without a job", () => {
+		expect(ompWaits({ wakeSources: undefined }, list(own), "Main")).toBe(false);
+		expect(ompWaits({ wakeSources: { jobs: [], agents: ["Kid"], queued: false } }, list(), "Main")).toBe(true);
+		// omp 18.13 to 18.22.
+		expect(ompWaits({ hasPendingAsyncWork: () => false }, list(own), "Main")).toBe(false);
+		expect(ompWaits({ hasPendingAsyncWork: () => true }, list(), "Main")).toBe(true);
+	});
+
+	test("an omp that does not say, or fails to, waits for the main agent's running jobs", () => {
+		const broken: JobsSession = {
+			get wakeSources(): unknown {
+				throw new Error("disposed");
+			},
+		};
+		for (const session of [undefined, {}, broken]) {
+			expect(ompWaits(session, list(own), "Main")).toBe(true);
+			expect(ompWaits(session, list({ ...own, ownerId: "Kid" }), "Main")).toBe(false);
+			expect(ompWaits(session, list(), "Main")).toBe(false);
+		}
+		expect(ompWaits(undefined, { ...list(own), rootId: "Root" }, "Main")).toBe(false);
+	});
+});
+
 describe("jobs against a fake hostd", () => {
 	test("hello announces caps.jobs; the jobs event follows changes, once per change, from the tick", async () => {
 		const hostd = await startHostd();
@@ -360,7 +391,7 @@ describe("jobs against a fake hostd", () => {
 		jobs.widgets.push({ id: "bg_1", type: "bash", view: testsWidget(50) });
 		jobs.jobs.set("0-Explore", { id: "0-Explore", type: "task", status: "running", label: "Explore the router", startTime: 5, ownerId: "Main", agentId: "0-Explore" });
 		jobs.jobs.set("bg_2", { id: "bg_2", type: "bash", status: "running", label: "sleep 600", command: "sleep 600", startTime: 7, ownerId: "0-Explore" });
-		jobs.pending = true;
+		jobs.wakes = { jobs: ["bg_1", "0-Explore"], agents: ["0-Explore"], queued: false };
 		await tick();
 		await tick(); // unchanged: no second event
 		// the subagent (0-Explore) is not a background job: only the two commands count
@@ -403,7 +434,7 @@ describe("jobs against a fake hostd", () => {
 
 		// Everything evicted: the card is told once.
 		jobs.jobs.clear();
-		jobs.pending = false;
+		jobs.wakes = undefined;
 		await tick();
 		expect(jobEvents(hostd).at(-1)).toEqual({ running: 0, recent: 0, waiting: false });
 	}, 20_000);
@@ -424,7 +455,7 @@ describe("jobs against a fake hostd", () => {
 		jobs.jobs.set("bg_1", { id: "bg_1", type: "bash", status: "running", label: "sleep 9", startTime: 1, ownerId: "Main" });
 		jobs.jobs.set("bg_2", { id: "bg_2", type: "bash", status: "running", label: "sub's", startTime: 2, ownerId: "0-Explore" });
 		await tick();
-		// Without hasPendingAsyncWork: idle with a running job of its own reads as waiting.
+		// Without omp's word on it: idle with a running job of its own reads as waiting.
 		expect(jobEvents(hostd)).toEqual([{ running: 1, recent: 0, waiting: true }]);
 		const view = (await hostd.request("jobs", { inspectAll: true })).result as { jobs: Json[] };
 		expect(view.jobs).toEqual([{ id: "bg_1", kind: "bash", status: "running", label: "sleep 9", startedAt: 1, cancellable: false }]);

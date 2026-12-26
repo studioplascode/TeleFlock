@@ -149,7 +149,7 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
 
     let mut live = match i.omp {
         Some(v) => v.live.clone(),
-        None => Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: None },
+        None => Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: None, last_row: None },
     };
     // The bridge knows when the request in flight was sent, its last attempt: the model thinks since
     // then, or since the end of what the reply showed last.
@@ -167,8 +167,8 @@ pub fn build_agent(i: &AgentInputs<'_>) -> Agent {
     // Nothing else runs while omp compacts, and nothing comes of it until it is done: no silence to
     // wonder about. Beside a background one (a handoff) the agent's turn goes on.
     if let Some(c) = omp.as_ref().and_then(|o| o.compaction.as_ref()).filter(|c| !c.background || !i.omp.is_some_and(|v| v.turn_active)) {
-        let line = if c.mode.as_deref() == Some("handoff") { "Handing off…" } else { "Compacting…" };
-        live = Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, line: Some(line.into()), ..live };
+        let line = format!("{}…", tf_proto::compaction_words(c.mode.as_deref()).running);
+        live = Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, line: Some(line), ..live };
     }
     let diff = meta.and_then(|m| m.diff.clone());
     Agent {
@@ -216,7 +216,7 @@ fn agent_browser(i: &AgentInputs<'_>) -> Option<tf_proto::AgentBrowser> {
 }
 
 /// When the request's current attempt went out: its first one, or the retry after the last refusal.
-fn attempt_started_at(r: &tf_proto::RequestTrace) -> Millis {
+pub(super) fn attempt_started_at(r: &tf_proto::RequestTrace) -> Millis {
     r.retries.last().map_or(r.started_at, |last| last.at + last.delay_ms)
 }
 
@@ -482,9 +482,6 @@ pub fn user_wait_needs(wait: &crate::bridge::UserWaitInfo, since: Millis) -> Nee
     }
 }
 
-/// omp's scheme for its settings (`cfg://task/perCallModel`).
-const CFG_SCHEME: &str = "cfg://";
-
 /// A `write` of a `cfg://` URL that runs (omp ≥ 18.12, `internal-urls/cfg-protocol.ts`): omp asks
 /// the user to approve it before the call returns, unless the session's "Always for this session"
 /// grant answers at once.
@@ -501,32 +498,15 @@ pub struct CfgWrite {
     pub since: Millis,
 }
 
-/// The oldest running `write` of a `cfg://` URL among `tools` (`Replica::running_tools`), read as
-/// omp's `parseCfgUrl` reads it: the scheme in any case, query and fragment ignored, `/` and `.`
-/// both separate segments, a trailing `save` segment persists. omp asks about concurrent writes one
-/// at a time, oldest first.
+/// The oldest running `write` of a `cfg://` URL among `tools` (`Replica::running_tools`). omp asks
+/// about concurrent writes one at a time, oldest first.
 pub fn cfg_write<'a>(mut tools: impl Iterator<Item = (&'a str, &'a tf_proto::model::ActiveTool, &'a serde_json::Value)>) -> Option<CfgWrite> {
     tools.find_map(|(call_id, tool, args)| {
         if tool.name != "write" {
             return None;
         }
-        let url = args.get("path")?.as_str()?.trim();
-        let rest = url.get(CFG_SCHEME.len()..).filter(|_| url.get(..CFG_SCHEME.len()).is_some_and(|s| s.eq_ignore_ascii_case(CFG_SCHEME)))?;
-        let rest = rest.split(['?', '#']).next().unwrap_or_default();
-        let mut segments: Vec<&str> = rest.split(['/', '.']).filter(|s| !s.is_empty()).collect();
-        let save = segments.len() > 1 && segments.last() == Some(&"save");
-        if save {
-            segments.pop();
-        }
-        if segments.is_empty() {
-            return None;
-        }
-        let value = match args.get("content") {
-            Some(serde_json::Value::String(s)) => s.clone(),
-            None | Some(serde_json::Value::Null) => String::new(),
-            Some(v) => v.to_string(),
-        };
-        Some(CfgWrite { call_id: call_id.to_owned(), path: segments.join("."), value, save, since: tool.started_at })
+        let write = tf_collab::replica::setting_write(args)?;
+        Some(CfgWrite { call_id: call_id.to_owned(), path: write.path, value: write.value, save: write.saved, since: tool.started_at })
     })
 }
 
@@ -716,6 +696,9 @@ pub fn capabilities(live: bool, bridge: bool, data_plane: Option<BridgeCaps>) ->
         refusal_retry: live && data_plane.is_some_and(|c| c.refusals),
         // omp's quick commands (`agent.shell`): the bridge's `shell` op (2.5.0, TUI sessions).
         shell: live && data_plane.is_some_and(|c| c.shell),
+        // What omp ≥ 19.8.2 does with side questions (`ops::btw`, bridge 2.13.0).
+        btw_inject: live && data_plane.is_some_and(|c| c.btw_inject),
+        btw_aside: live && data_plane.is_some_and(|c| c.btw_aside),
     }
 }
 
@@ -825,7 +808,7 @@ pub fn needs_notification(agent: &Agent, at: Millis) -> Option<Notification> {
             .map(|o| NotifyAction {
                 id: o.id.clone(),
                 label: o.label.clone(),
-                answer: Some(Answer { choices: vec![o.id.clone()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }),
+                answer: Some(Answer { choices: vec![o.id.clone()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None }),
             })
             .collect()
     } else {
@@ -1141,6 +1124,7 @@ mod tests {
             chars: 0,
             events_per_sec: None,
             restarting: false,
+            untraced: false,
             line_after_ms: None,
         }
     }
@@ -1215,7 +1199,7 @@ mod tests {
     }
 
     fn compaction_run(auto: bool, mode: Option<&str>) -> tf_proto::CompactionRun {
-        tf_proto::CompactionRun { since: 4_000, mode: mode.map(str::to_owned), auto, background: mode == Some("handoff"), cancel: false }
+        tf_proto::CompactionRun { since: 4_000, mode: mode.map(str::to_owned), auto, background: mode == Some("handoff"), cancel: false, trigger: None }
     }
 
     /// omp compacts the session of an agent that rests: the card works for as long, silent as that
@@ -1353,12 +1337,13 @@ mod tests {
                 subagents: None,
                 diff: None,
             },
-            live: Liveness { last_event_at: Some(2_000), streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: None },
+            live: Liveness { last_event_at: Some(2_000), streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: None, last_row: None },
             needs: asking.then_some(ask),
             streaming: false,
             first_prompt: None,
             turn_active: retrying,
             awaiting_reply: false,
+            heard: None,
             compaction: None,
             last_turn_row_at: None,
             retry: retrying.then_some(wait),

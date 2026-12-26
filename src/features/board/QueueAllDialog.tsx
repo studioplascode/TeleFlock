@@ -234,7 +234,7 @@ function QueueAllBody({ gen, open }: { gen: number; open: boolean }) {
           onChange={(e) => setText(e.target.value)}
           placeholder="e.g. When you're done, run the full test suite and sum up what changed"
           aria-label="Message"
-          autoFocus
+          autoFocus={!mobile}
           rows={3}
           maxHeight={mobile ? 160 : 220}
         />

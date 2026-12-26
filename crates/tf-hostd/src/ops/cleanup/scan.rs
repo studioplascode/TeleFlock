@@ -26,7 +26,8 @@
 //! sizes within [`SIZE_BUDGET`], the trees checked longest ago first, so every tree gets its turn.
 //! Pull requests hold by state (`prs::ttl`) and are asked again when the branch's HEAD moved.
 //! Rescan runs every check now (every status, every tree's folders, every pull request) and still
-//! reuses what did not change. All of it outlives the daemon (`cache.rs`), the last report too. gh
+//! reuses what did not change. All of it outlives the daemon (`cache.rs`), the last report too, and
+//! goes once a scan finds the worktree removed ([`drop_removed`]). gh
 //! missing or signed out stops pull request lookups host-wide for [`GH_DOWN_FOR`]; a repository
 //! without a GitHub remote is not asked again for [`NOT_GITHUB_FOR`]. Each scan's counters are the
 //! report's `stats` and its log line.
@@ -744,13 +745,39 @@ async fn scan(ctx: Arc<Ctx>, sc: Arc<Scanner>, run: Run) {
     // the sizes left of the budget.
     fill_rebuildable(&sc, &mut repos, &extra, &n, &run, refresh, &spend).await;
     let cancelled = run.cancel.is_cancelled();
+    if !cancelled {
+        drop_removed(&sc, &repos);
+    }
     publish(&sc, &repos, &extra, !cancelled);
     tracing::info!(session = %ctx.herdr_session, repos = repos.len(), owners = extra.owners.len(), sessions_pending = extra.pending, git_ms, sessions_ms, first_ms, "cleanup scan facts");
     finish(&ctx, &sc, &run, &n, started, cancelled);
 }
 
-/// A scan's end: its counters into the report and the log, and the cache saved (at most every few
-/// minutes).
+/// Drops what the maps keep of worktrees removed since: not among the `repos` of a complete scan, and
+/// their folder is gone (a kept tree takes a few hundred KB, in memory and in every save). One whose
+/// folder is there stays known: its repository could not be listed this time, or nothing on the board
+/// names it right now (herdr starts again).
+fn drop_removed(sc: &Scanner, repos: &[CleanupRepo]) {
+    fn path_of(pr: &str) -> &str {
+        pr.split('\0').next().unwrap_or(pr)
+    }
+    let listed: HashSet<&str> = repos.iter().flat_map(|r| &r.worktrees).map(|w| w.path.as_str()).collect();
+    let mut gone: HashSet<String> = {
+        let g = sc.inner.lock().unwrap();
+        let keys = g.sizes.keys().chain(g.statuses.keys()).chain(g.rebuild.keys()).chain(g.pruned.keys()).map(String::as_str);
+        keys.chain(g.prs.keys().map(|k| path_of(k))).filter(|p| !listed.contains(p)).map(str::to_string).collect()
+    };
+    gone.retain(|p| !Path::new(p).is_dir());
+    let mut g = sc.inner.lock().unwrap();
+    g.sizes.retain(|p, _| !gone.contains(p));
+    g.statuses.retain(|p, _| !gone.contains(p));
+    g.rebuild.retain(|p, _| !gone.contains(p));
+    g.pruned.retain(|p, _| !gone.contains(p));
+    g.prs.retain(|k, _| !gone.contains(path_of(k)));
+}
+
+/// A scan's end: its counters into the report and the log, and the cache saved when it learned
+/// something (at most every few minutes).
 fn finish(ctx: &Ctx, sc: &Scanner, run: &Run, n: &Counters, started: Instant, cancelled: bool) {
     let kind = sc.running_kind().unwrap_or(run.kind);
     let worktrees = sc.inner.lock().unwrap().report.as_ref().map_or(0, |r| r.repos.iter().map(|r| r.worktrees.len()).sum::<usize>()) as u32;
@@ -788,8 +815,9 @@ fn finish(ctx: &Ctx, sc: &Scanner, run: &Run, n: &Counters, started: Instant, ca
         rebuild_checks = get(&n.rebuild_checks), rebuild_kept = get(&n.rebuild_kept), rebuild_deferred = get(&n.rebuild_deferred), rebuild_walks = get(&n.rebuild_walks),
         ms = stats.ms, "cleanup scan"
     );
+    let read = stats.session_bytes;
     sc.inner.lock().unwrap().stats = Some(stats);
-    cache::scanned();
+    cache::scanned(&ctx.herdr_session, read);
 }
 
 /// What a report carries beside its repositories.
@@ -1439,7 +1467,14 @@ pub(crate) fn after_prune(session: &str, root: &Path, path: &str, pruned: Vec<Pr
         }
     }
     sc.tick.send_modify(|t| *t += 1);
-    cache::scanned();
+    cache::scanned(session, 0);
+}
+
+/// [`cache::print`] of what herdr session `session`'s scans know now.
+pub(crate) fn print(session: &str) -> u64 {
+    let sc = scanner(session);
+    let g = sc.inner.lock().unwrap();
+    cache::print(&g.sizes, &g.prs, &g.statuses, &g.repos, &g.rebuild, &g.pruned)
 }
 
 /// Every herdr session's memos and last report, for the cache file: of the scanners that took
@@ -2925,6 +2960,46 @@ mod tests {
         assert_eq!((get(&n.sizes_kept), get(&n.prs_kept)), (1, 1));
         let w = &repos[0].worktrees[0];
         assert_eq!((w.size, w.pr.as_ref(), w.pr_checked_at), (Some(5 << 30), Some(&pr), Some(now - 120_000)));
+    }
+
+    /// A complete scan drops what it knew of a worktree removed since (its size's tree, status,
+    /// folders, prune note and pull request), and nothing of one whose folder is still there: its
+    /// repository could not be listed, or no workspace names it while herdr starts. A listed one
+    /// whose folder is gone keeps its row's facts.
+    #[test]
+    fn a_removed_worktree_leaves_the_maps() {
+        let td = tempfile::tempdir().unwrap();
+        let path = |name: &str| td.path().join(name).display().to_string();
+        let (listed, missing, unlisted, removed) = (path("listed"), path("missing"), path("unlisted"), path("removed"));
+        for there in [&listed, &unlisted] {
+            std::fs::create_dir(there).unwrap();
+        }
+        let sc = Scanner::default();
+        {
+            let mut g = sc.inner.lock().unwrap();
+            for p in [&listed, &missing, &unlisted, &removed] {
+                g.sizes.insert(p.clone(), SizeMemo { bytes: 1, files: 1, partial: false, fingerprint: Fingerprint::default(), measured_at: 1, at: 1, tree: None });
+                g.statuses.insert(p.clone(), StatusMemo { signals: Signals::default(), at: 1, dirty: None, unpushed: None, files_at: None, orphan: false, moved_at: None });
+                g.rebuild.insert(p.clone(), RebuildMemo::default());
+                g.pruned.insert(p.clone(), PrunedMemo::default());
+                g.prs.insert(format!("{p}\0b\0h"), PrMemo { checked_at: 1, found: Ok(None) });
+            }
+        }
+        let rows = vec![blank(&listed), CleanupWorktree { missing: true, ..blank(&missing) }];
+        drop_removed(&sc, &report_with(rows, 1).repos);
+        let mut left = vec![listed, missing, unlisted];
+        left.sort();
+        let sorted = |keys: Vec<&String>| {
+            let mut keys: Vec<String> = keys.into_iter().map(|k| k.split('\0').next().unwrap().to_string()).collect();
+            keys.sort();
+            keys
+        };
+        let g = sc.inner.lock().unwrap();
+        assert_eq!(sorted(g.sizes.keys().collect()), left);
+        assert_eq!(sorted(g.statuses.keys().collect()), left);
+        assert_eq!(sorted(g.rebuild.keys().collect()), left);
+        assert_eq!(sorted(g.pruned.keys().collect()), left);
+        assert_eq!(sorted(g.prs.keys().collect()), left);
     }
 
     fn run(kind: CleanupScanKind) -> Run {

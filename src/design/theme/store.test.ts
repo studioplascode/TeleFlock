@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { useToastStore } from "../ui/Toast";
 import { INITIAL_THEME, shownThemeCss, shownThemeId } from "./model";
 
 // The theme store persists to localStorage and startTheme touches window/document, which bun doesn't
@@ -50,6 +51,8 @@ beforeAll(() => {
   globals.window = fakeWindow();
 });
 afterAll(() => {
+  // The reset's toast would still be up in the next file.
+  useToastStore.setState({ toasts: [] });
   for (const k of STUBS) {
     if (saved[k] === undefined) delete globals[k];
     else globals[k] = saved[k];

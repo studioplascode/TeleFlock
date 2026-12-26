@@ -4,4 +4,10 @@ export type BtwParams = { agentId: string, question: string,
 /**
  * Follow up on this side conversation (omp `/btw` history topic) instead of starting one.
  */
-btwId?: string, };
+btwId?: string, 
+/**
+ * "Ask aside" (hosts ≥ 0.10.3), without `btw_id`: while the agent works, the question goes to
+ * the run's own side conversation where omp has one (`caps.btwAside`), else, and once the
+ * agent rests, it is a new `/btw`. Older hosts always start one.
+ */
+aside?: boolean, };

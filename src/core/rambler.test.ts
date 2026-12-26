@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
-import type { RambleInput, RambleOutcome } from "./ai";
+import type { RambleOutcome } from "./ai";
 import { aiTesting, RAMBLE_MAX_CHARS, suggestRamble } from "./ai";
 import { apiError } from "./errors";
 import type { AiCompleteParams, AiCompleteResult, AiProgress } from "./gen";
+import type { RambleInput } from "./ramblePrompt";
 import { createRambler, type RambleCall } from "./rambler";
 
 beforeEach(() => vi.useFakeTimers());

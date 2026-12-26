@@ -28,12 +28,12 @@ Entry points: sidebar icon row (Wall), the palette (Views › Wall; while open: 
   keys stay with the full session: nine tiles can't share them). Clicking a tile makes it the active one, which
   also gets the composer (one composer on the wall, not nine); ⋯ → Reply focuses it.
 - **Notes:** the user's note on the tile's agent (architecture §6.41) is one line under the header, all of it on
-  hover; a click, or ⋯ → Add note… / Edit note…, writes it right there.
+  hover; a click, or ⋯ → Add note… / Edit note…, writes it right there. Auto-fill leaves that tile alone meanwhile.
 - **Following agents:** a parked agent resumed under a new id keeps its tile (`onAgentMoved` while the wall is
   open, `useSuccessor` per tile for resumes that happened while it wasn't); agents whose session was deleted
   leave it (`onAgentsPruned`, replayed on mount).
-- **Non-omp agents** (Claude Code, Codex, …) have no transcript: their tile watches the real terminal like the
-  board's live tile (`TerminalPane mode="observe" compact`: the pane keeps its size and its driver's input, DOM
+- **Non-omp agents** (Claude Code, Codex, …) have no transcript: their tile watches the real terminal
+  (`TerminalPane mode="observe" compact`: the pane keeps its size and its driver's input, DOM
   renderer); ⋯ → Terminal opens it to type. Agents of a host that isn't online rank after every live agent.
 - **Persistence:** `store.ts` (`tf.wall` in localStorage, per device): grid size, pins for all 9 tiles (a 3×3
   arrangement survives a trip to 2×2), the removed list, Auto-fill. What auto-fill chose is not persisted.

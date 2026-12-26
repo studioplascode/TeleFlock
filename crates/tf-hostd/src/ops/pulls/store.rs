@@ -1,9 +1,10 @@
 //! `<home>/pulls.json` (§3.40 "The set"): every herdr session's presented sets, what the user
-//! decided about each, and what went back to the agent. Pure apart from [`StoreData::load`] and
-//! [`StoreData::save`].
+//! decided about each, and what went back to the agent. [`Store`] is the file with the sets in
+//! memory; [`StoreData`] is pure apart from [`StoreData::load`].
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use tf_proto::model::Agent;
@@ -130,6 +131,59 @@ fn same_agent(set: &PullSet, p: &Presented) -> bool {
     }
 }
 
+/// The file and its sets in memory. A change is written with the sets unlocked ([`Self::save`]):
+/// whoever reads them (the state store does, under its own lock) never waits for the disk.
+pub struct Store {
+    file: PathBuf,
+    data: Mutex<StoreData>,
+    /// The `rev` in the file. Held from the copy to the rename, so an older copy never lands after
+    /// a newer one.
+    saved: Mutex<u64>,
+}
+
+impl Store {
+    pub fn open(file: PathBuf) -> Self {
+        let data = StoreData::load(&file);
+        Self {
+            file,
+            saved: Mutex::new(data.rev),
+            data: Mutex::new(data),
+        }
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&StoreData) -> R) -> R {
+        f(&self.data.lock().unwrap())
+    }
+
+    /// Changes the sets; also says whether there is something to [`Self::save`] now (`rev` moves
+    /// with every change).
+    pub fn change<R>(&self, f: impl FnOnce(&mut StoreData) -> R) -> (R, bool) {
+        let mut data = self.data.lock().unwrap();
+        let rev = data.rev;
+        let out = f(&mut data);
+        (out, data.rev != rev)
+    }
+
+    /// Writes the sets as they are now, unless the file has them. Blocking.
+    pub fn save(&self) {
+        let mut saved = self.saved.lock().unwrap();
+        let (rev, bytes) = {
+            let data = self.data.lock().unwrap();
+            if data.rev == *saved {
+                return;
+            }
+            (data.rev, serde_json::to_vec(&*data))
+        };
+        let written = bytes
+            .map_err(std::io::Error::other)
+            .and_then(|b| crate::paths::write_atomic(&self.file, &b));
+        match written {
+            Ok(()) => *saved = rev,
+            Err(e) => warn!(path = %self.file.display(), "pull requests: save failed: {e}"),
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreData {
@@ -184,11 +238,6 @@ impl StoreData {
             },
             Err(_) => Self::default(),
         }
-    }
-
-    pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec(self).map_err(std::io::Error::other)?;
-        crate::paths::write_atomic(path, &bytes)
     }
 
     pub fn get(&self, session: &str, id: &str) -> Result<&PullSet, ApiError> {
@@ -692,4 +741,29 @@ pub fn verdicts(s: &PullSet) -> (usize, usize) {
             .count()
     };
     (n(PullVerdict::Approved), n(PullVerdict::Changes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// While one save is still writing (a slow disk): the sets stay free, and the save that waits
+    /// for it writes them as they are when its turn comes, never as they were when it was asked.
+    #[test]
+    fn a_slow_disk_holds_up_nobody_and_keeps_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("pulls.json"));
+        store.change(|d| d.rev += 1);
+        let writing = store.saved.lock().unwrap();
+        std::thread::scope(|s| {
+            let save = s.spawn(|| store.save());
+            // Long enough for it to wait for the file; nothing below depends on that.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            store.change(|d| d.rev += 1);
+            assert_eq!(store.read(|d| d.rev), 2);
+            drop(writing);
+            save.join().unwrap();
+        });
+        assert_eq!(StoreData::load(&store.file).rev, 2);
+    }
 }

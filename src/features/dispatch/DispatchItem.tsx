@@ -514,7 +514,7 @@ function Body({ shown, entry, agentKey: key, parkedKey, ctx, online }: { shown: 
         ) : (
           <LiveLine live={agent.live} running={agent.column === "running" && online} turnStartedAt={agent.omp?.turnStartedAt ?? agent.stateSince} className="min-w-0 flex-1" />
         )}
-        {quiet && <QuietChip since={agent.live.lastEventAt ?? 0} />}
+        {quiet && <QuietChip agentKey={agent.key} />}
       </div>
       <Actions>
         {buttons}

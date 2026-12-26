@@ -1,9 +1,10 @@
 import { ClipboardList, Copy, Pencil, Plus, Trash2 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
-import { Badge, Button, Chip, Field, IconButton, Input, Select, spring, Switch, Textarea, toast } from "@/design";
+import { Badge, Button, Chip, Field, IconButton, Input, Select, spring, Switch, Textarea, toast, useIsMobile } from "@/design";
 import { draftKey as makeDraftKey, drafts, useDraftState, useSettings } from "@/core";
 import type { AgentTemplate, ThinkingLevel } from "@/core/gen";
+import { providerName } from "@/features/accounts/providers";
 import { errorHint, errorMessage } from "@/features/shell/errors";
 import { haptic } from "@/features/shell/haptics";
 import { closeSheet, openSheet } from "@/features/shell/sheets";
@@ -17,6 +18,7 @@ function newId(): string {
 
 function TemplateForm({ initial, draftKey, onSave }: { initial: AgentTemplate; draftKey: string; onSave: (t: AgentTemplate) => Promise<void> }) {
   const models = useModels();
+  const mobile = useIsMobile();
   const [t, setT] = useDraftState(draftKey, initial);
   const [touched, setTouched] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -25,7 +27,7 @@ function TemplateForm({ initial, draftKey, onSave }: { initial: AgentTemplate; d
 
   const modelOptions = [
     { value: NONE, label: "Default model", hint: "Settings › New agents, else the host's omp default" },
-    ...models.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider })),
+    ...models.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) })),
   ];
   if (t.model && !models.some((m) => `${m.provider}/${m.id}` === t.model)) modelOptions.push({ value: t.model, label: t.model, hint: "saved" });
 
@@ -42,7 +44,7 @@ function TemplateForm({ initial, draftKey, onSave }: { initial: AgentTemplate; d
       }}
     >
       <Field label="Name" error={nameError}>
-        {(id) => <Input id={id} value={t.name} onChange={(e) => set({ name: e.target.value })} placeholder="Careful refactor" autoFocus invalid={!!nameError} />}
+        {(id) => <Input id={id} value={t.name} onChange={(e) => set({ name: e.target.value })} placeholder="Careful refactor" autoFocus={!mobile} invalid={!!nameError} />}
       </Field>
       <Field label="Description" hint="optional">
         {(id) => <Input id={id} value={t.description ?? ""} onChange={(e) => set({ description: e.target.value })} placeholder="Plan first, small commits, run the tests" />}

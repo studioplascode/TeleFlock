@@ -14,13 +14,11 @@ use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 
 use super::filter::{Filter, Out, Root};
-use super::{AttachKey, CdpProxy, monitor, ws_config};
+use super::{AttachKey, CdpProxy, MONITOR_WAIT, monitor, ws_config};
 use crate::util::now_ms;
 
 /// Messages queued towards either side before reading the other side waits.
 const QUEUE: usize = 256;
-/// How long a new connection waits for the monitor's first report of the browser's targets.
-const SYNC_WAIT: Duration = Duration::from_secs(5);
 
 fn close_frame(reason: &str) -> Message {
     Message::Close(Some(CloseFrame { code: CloseCode::Normal, reason: reason.to_string().into() }))
@@ -50,7 +48,7 @@ pub(super) async fn run<IO>(
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut agent = WebSocketStream::from_partially_read(io, leftover, Role::Server, Some(ws_config())).await;
-    px.wait_synced(SYNC_WAIT).await;
+    px.wait_synced(MONITOR_WAIT).await;
     if root == Root::Browser {
         px.first_tab(&who).await;
     }
@@ -160,6 +158,11 @@ pub(super) async fn run<IO>(
     }
     let reason = closing.unwrap_or_default();
     let _ = to_agent.send(close_frame(&reason)).await;
+    for o in px.with_reg(|reg| filter.close(reg)) {
+        if let Out::Browser(s) = o {
+            let _ = to_up.try_send(Message::text(s));
+        }
+    }
     drop(to_agent);
     drop(to_up);
     px.with_reg(|reg| reg.conn_gone(conn));

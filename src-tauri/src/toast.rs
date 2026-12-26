@@ -4,7 +4,7 @@
 //!   Action Center even after TeleFlock exited (the NSIS installer registers the scheme, and the
 //!   single-instance plugin forwards the URL to a running instance).
 //! * Buttons and the inline reply: foreground activation handled in-process through
-//!   `ToastNotification.Activated` → `Engine::notification_action`. TeleFlock keeps running in the
+//!   `ToastNotification.Activated` → `Engine::toast_action`. TeleFlock keeps running in the
 //!   tray while its window is closed, and clears its toasts on quit, so no stale buttons remain.
 //! * Handled elsewhere (request answered in the app, on another device, in omp; read in the
 //!   app): the engine retracts the toast, which removes it from Action Center by tag + group.

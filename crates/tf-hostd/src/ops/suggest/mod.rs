@@ -890,7 +890,7 @@ async fn peek(p: &SuggestPeekParams) -> Result<FsReadResult, ApiError> {
 /// at its end opens as the link), and what was opened must be a regular file and the one the path
 /// names when resolved again ([`same_file`]). A link or another file swapped in anywhere on the way
 /// meanwhile is refused.
-fn open_inside(root: &Path, relative: &str) -> Result<(std::fs::File, PathBuf, u64), ApiError> {
+pub(super) fn open_inside(root: &Path, relative: &str) -> Result<(std::fs::File, PathBuf, u64), ApiError> {
     let gone = |e: std::io::Error| ApiError::new("not_found", format!("`{relative}` can't be read in this checkout: {e}"));
     let top = root.canonicalize().map_err(gone)?;
     let resolve = || -> Result<PathBuf, ApiError> {

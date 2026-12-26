@@ -36,4 +36,10 @@ finish?: boolean,
  * A declinable form (MCP elicitation): refuse it (only when the dialog's
  * `step.canDecline`, hosts ≥ 0.9.8); `cancel` only closes it.
  */
-decline?: boolean, };
+decline?: boolean, 
+/**
+ * The user's note on the question (only when the dialog's `step.canNote`, hosts ≥ 0.10.3),
+ * beside whatever this answers: a choice, `skip`, `finish`, or `back` (the question keeps
+ * it until it comes up again). Empty takes the note it had back, absent leaves it as it is.
+ */
+note?: string, };

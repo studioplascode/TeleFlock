@@ -8,6 +8,7 @@ use tf_proto::methods::SubagentRef;
 use tf_proto::session::{SubagentDigest, ToolItem, ToolStatus, TranscriptItem};
 use tf_proto::{ApiError, Millis};
 
+use super::dictation_context::as_shown;
 use super::digest::{cut, squash};
 use crate::ops::agent::session_id;
 use crate::ops::Ctx;
@@ -26,12 +27,16 @@ const TOOLS: usize = 8;
 const TOOL_MAX: usize = 160;
 
 pub async fn get(ctx: &Ctx, p: SubagentRef) -> Result<SubagentDigest, ApiError> {
+    Ok(build(&rows(ctx, &p).await?))
+}
+
+/// The rows of a subagent's transcript, oldest first.
+pub(super) async fn rows(ctx: &Ctx, p: &SubagentRef) -> Result<Vec<TranscriptItem>, ApiError> {
     let sid = session_id(ctx, &p.agent_id)?;
     let session = ctx.omp.session(&sid).ok_or_else(|| {
         ApiError::new("not_connected", "this omp session is not shared with TeleFlock").with_hint("Use Connect to start sharing it on the host relay")
     })?;
-    let (page, _) = session.transcript(&p.subagent_id).await?;
-    Ok(build(&page.items))
+    Ok(session.transcript(&p.subagent_id).await?.0.items)
 }
 
 /// The digest of a subagent's transcript rows (oldest first).
@@ -74,9 +79,9 @@ fn newest<T>(rows: &[TranscriptItem], n: usize, pick: impl Fn(&TranscriptItem) -
 
 /// `tool: what it does` on one line (omp's stated intent, else the call's title), with how it ended
 /// when that was not well.
-fn tool_line(t: &ToolItem) -> String {
+pub(super) fn tool_line(t: &ToolItem) -> String {
     let what = t.intent.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(t.title.trim());
-    let line = if what.is_empty() { t.tool.clone() } else { format!("{}: {}", t.tool, squash(what)) };
+    let line = if what.is_empty() { t.tool.clone() } else { format!("{}: {}", t.tool, squash(&as_shown(what))) };
     let end = match t.status {
         ToolStatus::Pending | ToolStatus::Running => " (running)",
         ToolStatus::Error => " (failed)",
@@ -104,7 +109,7 @@ mod tests {
     use tf_proto::session::{AssistantItem, ThinkingItem, UserItem};
 
     fn user(i: Millis, text: &str, synthetic: bool) -> TranscriptItem {
-        TranscriptItem::User(UserItem { id: format!("u{i}"), at: i, text: text.into(), images: Vec::new(), author: None, steering: !synthetic && i > 0, synthetic })
+        TranscriptItem::User(UserItem { id: format!("u{i}"), at: i, text: text.into(), images: Vec::new(), author: None, steering: !synthetic && i > 0, synthetic, from_btw: false })
     }
 
     fn reply(i: Millis, text: &str) -> TranscriptItem {
@@ -140,6 +145,9 @@ mod tests {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         })
     }
 
@@ -147,14 +155,14 @@ mod tests {
     fn a_subagent_is_its_assignment_and_its_newest_work() {
         let rows = vec![
             user(1, "  Map the cache layer.\nList every caller of `Cache::get`.  ", true),
-            TranscriptItem::Thinking(ThinkingItem { id: "th".into(), at: 2, text: "secret plan".into(), streaming: false, duration_ms: None, since: None, redacted: false }),
+            TranscriptItem::Thinking(ThinkingItem { id: "th".into(), at: 2, text: "secret plan".into(), streaming: false, duration_ms: None, since: None, redacted: false, title: None }),
             tool(3, "grep", "Cache::get", Some("Find the callers"), ToolStatus::Ok),
             reply(4, "Found 12 callers."),
             user(5, "<system-reminder>todo</system-reminder>", true),
             user(6, "Skip the   tests\nfolder", false),
             tool(7, "bash", "cargo test -p cache", None, ToolStatus::Error),
             tool(8, "read", "src/cache/mod.rs", None, ToolStatus::Running),
-            TranscriptItem::Thinking(ThinkingItem { id: "th2".into(), at: 9, text: "more".into(), streaming: true, duration_ms: None, since: Some(9), redacted: false }),
+            TranscriptItem::Thinking(ThinkingItem { id: "th2".into(), at: 9, text: "more".into(), streaming: true, duration_ms: None, since: Some(9), redacted: false, title: None }),
         ];
         let d = build(&rows);
         assert_eq!(d.assignment.as_deref(), Some("Map the cache layer.\nList every caller of `Cache::get`."));

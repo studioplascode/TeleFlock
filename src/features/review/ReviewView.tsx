@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Check, ChevronUp, Ellipsis, FileDiff, GitBranch, MessagesSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, Plus, RefreshCw, TriangleAlert } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { core, draftKey, navigate, useHostState, useUi, useWorkspaces } from "@/core";
+import { core, navigate, useHostState, useUi, useWorkspaces } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Agent } from "@/core/gen";
 import { BottomSheet, Button, Chip, EmptyState, IconButton, Shimmer, Skeleton, StatusOrb, Tooltip, cn, spring, toast, useIsMobile } from "@/design";
@@ -98,7 +98,6 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
   // a chat's workspace (its folder is one TeleFlock made, never a repository): no git calls, a short note instead
   const chat = agents.some(isChat) || inChatsDir(ws?.cwd, host?.info.chats);
   const cwd = ws && !chat ? (ws.worktree?.path ?? ws.cwd) : undefined;
-  const fileFilterKey = cwd ? draftKey("review.fileFilter", hostId, cwd) : undefined;
   const working = agents.filter((a) => a.column === "running");
 
   // Opened again, Review shows what it last had at once, while the host reads the worktree anew.
@@ -326,7 +325,7 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
           <AnimatePresence>{working.length > 0 && <LiveBanner hostId={hostId} working={working} compact />}</AnimatePresence>
         </div>
         <div className="min-h-0 flex-1 px-3">
-          {diffArea ?? <FileTree files={files} collapsed={review.collapsed} viewed={viewed} onSelect={jump} filterKey={fileFilterKey} comfortable className="h-full" />}
+          {diffArea ?? <FileTree files={files} collapsed={review.collapsed} viewed={viewed} onSelect={jump} filter={review.filter} onFilter={review.setFilter} comfortable className="h-full" />}
         </div>
         <div className="shrink-0 px-3 pt-1.5 pb-2">
           <button
@@ -344,7 +343,7 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
             <ChevronUp className="size-4 shrink-0 text-mute" />
           </button>
         </div>
-        <BottomSheet open={shipOpen} onOpenChange={setShipOpen} title={`Ship ${branch ?? ws.label}`} description={ship?.next} autoFocus={false}>
+        <BottomSheet open={shipOpen} onOpenChange={setShipOpen} title={`Ship ${branch ?? ws.label}`} description={ship?.next}>
           {shipBody}
         </BottomSheet>
       </div>
@@ -437,7 +436,7 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
       <FanOutSiblings hostId={hostId} workspaceId={workspaceId} />
       <AnimatePresence>{working.length > 0 && <LiveBanner hostId={hostId} working={working} />}</AnimatePresence>
       <div ref={bodyRef} className="flex min-h-0 flex-1 gap-3">
-        <AnimatePresence initial={false}>{hasFiles && filesRail && <DiffFilesRail review={review} filterRef={filterRef} filterKey={fileFilterKey} />}</AnimatePresence>
+        <AnimatePresence initial={false}>{hasFiles && filesRail && <DiffFilesRail review={review} filterRef={filterRef} />}</AnimatePresence>
         <div className="min-h-0 min-w-0 flex-1">{diffArea ?? <DiffBody review={review} markdown={markdown} media={media} busy={refreshing} />}</div>
         {shipRail && (
           <motion.aside

@@ -1,15 +1,17 @@
-import { ArrowUp, AtSign, Clock, CornerDownRight, FileText, ListPlus, Lock, Mic, MicOff, Paperclip, Square, SquareTerminal, X } from "lucide-react";
+import { ArrowUp, AtSign, Clock, CornerDownRight, FileText, ListPlus, Lock, MessageCircleQuestion, Mic, MicOff, Paperclip, Square, SquareTerminal, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
-import { core, drafts, getTranscript, navigate, parseAgentKey, useAgent, useDraft, useDraftImages, useSession, useUi } from "@/core";
+import { core, drafts, getTranscript, navigate, parseAgentKey, useAgent, useCore, useDraft, useDraftImages, useHostStale, useSession, useUi } from "@/core";
 import { attachImages, dragHasFiles, IMAGES_TOO_LARGE, imageChars, MAX_PROMPT_IMAGE_CHARS, splitAttachments, transferFiles } from "@/core/clipboardImages";
 import { attachUploads, detachDraftUploads, releaseUploads, removeDraftUpload, retryUploads, startUploads, type UploadRef, useDraftUploads, whenUploaded, withUploadRefs } from "@/core/draftUploads";
 import type { CommandInfo } from "@/core/gen";
 import { openTerminal } from "@/features/board/agentActions";
 import { cn, GlowBorder, IconButton, Kbd, Lightbox, LightboxTrigger, Spinner, spring, Textarea, toast, toastWhile } from "@/design";
 import { useFirstUse } from "@/features/shell/hints";
+import { ACTIONS } from "@/features/shell/vocab";
 import { errorText, hostCall } from "../api";
 import { copyText } from "../artifacts/artifacts";
+import { askAside } from "../btw/store";
 import { composerDraftKey, useSessionUi } from "../state";
 import { stopTurn, useStopping } from "../stop";
 import { inLane, sendMessage } from "./outbox";
@@ -41,13 +43,17 @@ import { useAgentRefScope } from "@/features/refs/scope";
  * First-use caption while the agent works (mounted only then, so idle sessions don't use up its
  * showings). Hands its `done` to the composer, which retires it on the first follow-up.
  */
-function SteerHint({ doneRef }: { doneRef: RefObject<(() => void) | null> }) {
+function SteerHint({ doneRef, aside }: { doneRef: RefObject<(() => void) | null>; aside: boolean }) {
   const { show, done } = useFirstUse("composer.steer");
   useEffect(() => {
     doneRef.current = done;
   });
   if (!show) return null;
-  return <div className="mb-1.5 px-2 text-2xs leading-snug text-mute">Steer lands mid-turn; a follow-up waits for the turn to end.</div>;
+  return (
+    <div className="mb-1.5 px-2 text-2xs leading-snug text-mute">
+      Steer lands mid-turn; a follow-up waits for the turn to end{aside && "; what you ask aside is answered without interrupting"}.
+    </div>
+  );
 }
 
 export interface ComposerProps {
@@ -108,8 +114,12 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   });
 
   const caps = meta?.caps;
-  const working = agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null;
+  // While its host is away nobody knows whether it still works: no Stop, which couldn't reach it, and no live glow.
+  const stale = useHostStale(hostId);
+  const working = !stale && (agent?.column === "running" || agent?.live.streaming === true || agent?.live.tool != null);
   const stopping = useStopping(agentKey);
+  // omp answers one side question at a time: another waits where it has asides of its own, else it is refused.
+  const sideAnswering = useCore((s) => Object.values(s.sessions[agentKey]?.btw ?? {}).some((e) => e.turns.some((t) => t && !t.done)));
   const cwd = meta?.cwd ?? agent?.cwd;
   // omp's quick commands (`!ls`, `!!git status`, `$ print(1)`), judged on what was typed as slash
   // commands are, never with attachments: they run in the session and go to the model only as output.
@@ -139,8 +149,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
   // Dictation, tidied into a prompt by a model on the agent's host when Rambler is on (Settings → Dictation).
   const ramble = useRamblerDictation({
     hostId,
-    about: [agent?.repo && `Repository: ${agent.repo}`, agent?.title && `Agent task: ${agent.title}`].filter(Boolean).join("\n"),
-    // Its flock vocabulary biases the speech recognizer and goes to Rambler (agent, files, identifiers, its work).
+    // Its flock vocabulary biases the speech recognizer and goes to Rambler with the session's newest messages.
     target: { hostId, agentId },
     text,
     setText,
@@ -271,13 +280,31 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     setPopup(null);
   };
 
-  /** Runs a command taken off the draft: `typed` comes back when it didn't run (its reason is told). */
-  const runTyped = async (typed: string, work: Promise<boolean>) => {
+  /** Runs a command taken off the draft (or asks the question that was): `typed` comes back when it didn't run (its reason is told). */
+  const runTyped = async (typed: string, work: Promise<boolean>, what: "command" | "question" = "command") => {
     if (await work) return;
     if (!drafts.get(draftKey).trim()) {
       drafts.set(draftKey, typed);
       undo.reset(typed);
-    } else toast({ title: "The command didn't run", description: typed.length > 80 ? `${typed.slice(0, 80)}…` : typed, status: "error", action: { label: "Copy it", onClick: () => void copyText(typed, "the command") } });
+      return;
+    }
+    const title = what === "command" ? "The command didn't run" : "The question wasn't asked";
+    toast({ title, description: typed.length > 80 ? `${typed.slice(0, 80)}…` : typed, status: "error", action: { label: "Copy it", onClick: () => void copyText(typed, `the ${what}`) } });
+  };
+
+  /** "Ask aside": what is typed goes to a side question beside the running turn, never to the agent itself. */
+  const askNow = async () => {
+    const prepared = await paste.prepare(text);
+    if (!prepared.ok) {
+      toast({ title: prepared.title, description: prepared.hint, status: "error" });
+      return;
+    }
+    const question = prepared.text.trim();
+    if (!question) return;
+    takeSent(prepared.carried);
+    // The button goes with the text; on a phone the answer's sheet opens.
+    if (!mobile) ta.current?.focus();
+    void runTyped(prepared.text, askAside(agentKey, question), "question");
   };
 
   const sendNow = async (followUp: boolean) => {
@@ -368,6 +395,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     releaseUploads(sentUploads);
     if (followUp) steerDone.current?.();
   };
+  const askOnce = sendOnce(sendRunning, askNow, () => {});
   // One send at a time: Enter again before the draft is cleared would send it twice. While it waits for its uploads, say so.
   const send = sendOnce(sendRunning, sendNow, () => {
     if (uploadWait.current) toast({ title: "Sending once the files are uploaded", status: "idle", duration: 2600 });
@@ -487,6 +515,10 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
             : "Message omp · / commands · @ files";
   // Holding Alt while the agent works previews follow-up mode on the send button and hints (a quick command has none).
   const followMode = working && altHeld && caps?.followUp === true && !quick;
+  // A side question is text, and one of omp's commands is none.
+  const attached = images.length > 0 || uploads.length > 0;
+  const aside = working && hasContent && !disabledReason && !waits && caps?.btw === true && !quick && !text.startsWith("/");
+  const asideBlocked = attached ? "takes text only" : sideAnswering && !caps?.btwAside ? "once the side question is answered" : null;
 
   return (
     <div
@@ -572,7 +604,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
       <ReplyStrip agentKey={agentKey} mobile={mobile} numbered={!mobile && focused && !text && images.length === 0 && uploads.length === 0} />
 
       {ramble.panel}
-      {working && !disabledReason && !quick && <SteerHint doneRef={steerDone} />}
+      {working && !disabledReason && !quick && <SteerHint doneRef={steerDone} aside={caps?.btw === true} />}
       <GlowBorder
         status="running"
         active={working && !disabledReason}
@@ -663,9 +695,11 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
           data-composer=""
           data-own-undo=""
           autoFocus={autoFocus}
+          data-focus-home={autoFocus || undefined}
           // Phone: Enter is a newline (the button sends; Ctrl/Meta+Enter from a hardware keyboard), so the keyboard shows a return key.
           enterKeyHint={mobile ? "enter" : undefined}
-          maxHeight={mobile ? 160 : 260}
+          // on a phone with its keyboard up, or turned sideways, the transcript keeps some room beside a long text
+          maxHeight={mobile ? "min(160px, 30dvh)" : 260}
           boxClassName={cn(
             "rounded-[22px] glass px-4 py-3 md:[@media(max-height:720px)]:py-2",
             mobile && "py-2 pr-2 pl-4 [&>div]:mt-1.5",
@@ -675,7 +709,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
             !!disabledReason && "opacity-80",
           )}
           className={cn(
-            "text-[14px]",
+            "text-[14px] placeholder:text-mute",
             // the padding makes the one line a 32 px tap target, the margin takes it back out of the layout
             mobile && "-my-[5px] min-h-[1lh] py-[5px] text-[15px]",
             // nothing typed: a placeholder too long for the row ends in an ellipsis (Chromium takes the field's)
@@ -744,7 +778,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
                 )
               ) : (
                 !mobile && (
-                  <span className="flex min-w-0 items-center gap-2 truncate text-[11px] font-semibold text-mute-2">
+                  <span className="flex min-w-0 items-center gap-2 truncate text-[11px] font-semibold text-mute">
                     {working && hasContent && !text.startsWith("/") && !quick && (
                       <span
                         className={cn(
@@ -788,6 +822,17 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
                 </button>
               )}
               <span className="ml-auto flex shrink-0 items-center gap-1.5">
+                {aside && !followMode && (
+                  <IconButton
+                    label={`${ACTIONS.askAside.label} (${asideBlocked ?? "answered without interrupting"})`}
+                    size={mobile ? "md" : "sm"}
+                    variant="secondary"
+                    onClick={() => void askOnce()}
+                    disabled={asideBlocked !== null}
+                  >
+                    <MessageCircleQuestion />
+                  </IconButton>
+                )}
                 {working && hasContent && !disabledReason && caps?.followUp && !followMode && !quick && (
                   <IconButton label="Queue follow-up (Alt+Enter)" size={mobile ? "md" : "sm"} variant="secondary" onClick={() => void send(true)} disabled={waitingUploads}>
                     <ListPlus />

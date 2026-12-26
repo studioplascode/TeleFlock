@@ -24,12 +24,13 @@ import type { UpdateStatus } from "./UpdateStatus";
  */
 export type AppEvent = { "type": "profiles", profiles: Array<HostProfile>, } | { "type": "hostStatus", hostId: string, status: ConnStatus, } | { "type": "hostSnapshot", hostId: string, rev: number, state: HostState, } | { "type": "hostPatch", hostId: string, rev: number, ops: Array<StatePatch>, } | { "type": "pulse", hostId: string, at: number, pulses: Array<Pulse>, } | { "type": "session", hostId: string, agentId: string, ev: SessionEvent, } | { "type": "term", hostId: string, termId: string, ev: TermEvent, } | { "type": "notify", hostId: string, notification: Notification, 
 /**
- * `false`: the host routed it to another device in use; list it without a toast, sound
- * or haptic. `true` again (same id) when it escalates to this device. Absent: alert.
+ * `false`: the host routed it to another device in use, or it came while this app was not
+ * connected; list it without a toast, sound or haptic. `true` again (same id) when this
+ * device is to alert for it after all. Absent: alert.
  */
 alert?: boolean, 
 /**
  * `true`: TeleFlock is in front of the user, so the OS got no notification and plays no
  * sound; the toast in the window is the alert.
  */
-inApp?: boolean, } | { "type": "notifyDone", hostId: string, ids: Array<string>, resolved: boolean, } | { "type": "tunnels", tunnels: Array<TunnelInfo>, } | { "type": "forwards", forwards: ForwardList, } | { "type": "browser", status: BrowserStatus, } | { "type": "recordings", recordings: RecordingList, } | { "type": "settings", settings: Settings, } | { "type": "openAgent", hostId: string, agentId: string, } | { "type": "openPage", hostId: string, page: HostPage, notificationId?: string, } | { "type": "openPresented", hostId: string, agentId: string, name: string, } | { "type": "answerNext" } | { "type": "beforeYouGo" } | { "type": "update", status: UpdateStatus, } | { "type": "dictation", state: DictationState, } | { "type": "dictationSession", session: string, event: DictationEvent, } | { "type": "power", power: PowerState, } | { "type": "tailnet", status: TailnetStatus, };
+inApp?: boolean, } | { "type": "notifyDone", hostId: string, ids: Array<string>, resolved: boolean, } | { "type": "tunnels", tunnels: Array<TunnelInfo>, } | { "type": "forwards", forwards: ForwardList, } | { "type": "browser", status: BrowserStatus, } | { "type": "recordings", recordings: RecordingList, } | { "type": "settings", settings: Settings, } | { "type": "openAgent", hostId: string, agentId: string, } | { "type": "openPage", hostId: string, page: HostPage, notificationId?: string, } | { "type": "openPresented", hostId: string, agentId: string, name: string, } | { "type": "keepReply", hostId: string, agentId: string, text: string, } | { "type": "answerNext" } | { "type": "beforeYouGo" } | { "type": "update", status: UpdateStatus, } | { "type": "dictation", state: DictationState, } | { "type": "dictationSession", session: string, event: DictationEvent, } | { "type": "power", power: PowerState, } | { "type": "tailnet", status: TailnetStatus, };

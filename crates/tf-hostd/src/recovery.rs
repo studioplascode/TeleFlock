@@ -33,13 +33,13 @@ use tokio::sync::{watch, Notify};
 use tracing::{info, warn};
 
 use tf_proto::autoresume::{AutoResume, AutoResumeConfig, AutoResumeKind, AutoResumeStatus, ResumeBasis, RetryResult, RetryVia};
-use tf_proto::model::{ActivityKind, Agent, HerdrState};
+use tf_proto::model::{ActivityKind, Agent, HerdrState, Notification, NotifyKind};
 use tf_proto::{AccountOffer, ApiError, Millis};
 
 use crate::daemon::Daemon;
 use crate::ops::Ctx;
 use crate::paths::write_atomic;
-use crate::util::{clip, now_ms};
+use crate::util::{clip, new_id, now_ms};
 
 pub const FILE: &str = "autoresume.json";
 /// The worker looks at the boards at least this often (tickets to close or sweep).
@@ -306,44 +306,48 @@ impl Recovery {
         self.lock().notice.clone()
     }
 
+    /// Sets one of the settings (`of`), which acknowledges the notice of a damaged file. One that
+    /// can't be saved stays as it was. True when it changed.
+    fn set(&self, of: fn(&mut Data) -> &mut bool, on: bool) -> std::io::Result<bool> {
+        let (was, notice) = {
+            let mut d = self.lock();
+            let notice = d.notice.take();
+            (std::mem::replace(of(&mut d), on), notice)
+        };
+        if was == on && notice.is_none() {
+            return Ok(false);
+        }
+        if let Err(e) = self.save() {
+            let mut d = self.lock();
+            *of(&mut d) = was;
+            d.notice = notice;
+            return Err(e);
+        }
+        Ok(was != on)
+    }
+
     /// Turning it off removes the units the agent ledger asked for ([`crate::restart::wants_keepalive`]).
     pub fn set_bring_back(&self, on: bool) -> std::io::Result<()> {
-        {
-            let mut d = self.lock();
-            let cleared = d.notice.take().is_some();
-            if d.bring_back == on {
-                drop(d);
-                return if cleared { self.save() } else { Ok(()) };
+        if self.set(|d| &mut d.bring_back, on)? {
+            info!(on, "bring-agents-back-after-a-reboot setting changed");
+            if let Some(a) = crate::automations::get() {
+                tokio::spawn(async move { a.sync_keepalive().await });
             }
-            d.bring_back = on;
         }
-        info!(on, "bring-agents-back-after-a-reboot setting changed");
-        let saved = self.save();
-        if let Some(a) = crate::automations::get() {
-            tokio::spawn(async move { a.sync_keepalive().await });
-        }
-        saved
+        Ok(())
     }
 
     pub fn set_enabled(&self, enabled: bool) -> std::io::Result<()> {
-        let sessions: Vec<String> = {
-            let mut d = self.lock();
-            let cleared = d.notice.take().is_some();
-            if d.enabled == enabled {
-                drop(d);
-                return if cleared { self.save() } else { Ok(()) };
+        if self.set(|d| &mut d.enabled, enabled)? {
+            info!(enabled, "auto-resume setting changed");
+            self.setting.send_replace(enabled);
+            let sessions: Vec<String> = self.lock().sessions.keys().cloned().collect();
+            for s in sessions {
+                self.mark_dirty(&s);
             }
-            d.enabled = enabled;
-            d.sessions.keys().cloned().collect()
-        };
-        info!(enabled, "auto-resume setting changed");
-        let saved = self.save();
-        self.setting.send_replace(enabled);
-        for s in sessions {
-            self.mark_dirty(&s);
+            self.wake.notify_one();
         }
-        self.wake.notify_one();
-        saved
+        Ok(())
     }
 
     /// Opens a ticket for `session_id` (root omp session) of herdr session `session`, or refreshes
@@ -351,11 +355,18 @@ impl Recovery {
     /// for the stop, only while the model and the refused session stay the same). True when it is
     /// new.
     pub fn open(&self, session: &str, kind: AutoResumeKind, session_id: &str, init: TicketInit) -> bool {
+        self.open_on(session, session_id, |_| (kind, init))
+    }
+
+    /// [`Self::open`] with what `init` makes of the ticket `session_id` has, which nobody changes in
+    /// between: subagents of a session stop on a limit at the same moment, and each adds itself.
+    pub fn open_on(&self, session: &str, session_id: &str, init: impl FnOnce(Option<&Ticket>) -> (AutoResumeKind, TicketInit)) -> bool {
         let now = now_ms();
-        let new = {
+        let (new, kind) = {
             let mut d = self.lock();
             let tickets = d.sessions.entry(session.to_string()).or_default();
-            match tickets.get_mut(session_id) {
+            let (kind, init) = init(tickets.get(session_id));
+            let new = match tickets.get_mut(session_id) {
                 Some(t) if t.kind == kind => {
                     // Another model, or another session's refusal: the account moved, the user's pin
                     // and the offer belonged to the old stop, and so did a Don't or a hold.
@@ -403,7 +414,8 @@ impl Recovery {
                     );
                     true
                 }
-            }
+            };
+            (new, kind)
         };
         if new {
             info!(session, session_id, ?kind, "auto-resume ticket opened");
@@ -689,6 +701,29 @@ impl Recovery {
         }
     }
 
+    /// Runs a ticket that is due. If it waits for Resume from then on (its last try failed, no
+    /// account can serve the model), the user is told: the agent has stood still since its stop,
+    /// which they may have read hours ago as one that passes by itself. An omp that went away is
+    /// `crate::restart`'s to tell.
+    async fn run_due(self: &Arc<Self>, session: &str, session_id: &str) {
+        let Some(ticket) = self.ticket(session, session_id) else { return };
+        let _ = self.run(session, session_id).await;
+        let gave_up = self.ticket(session, session_id).and_then(|t| t.manual).filter(|why| why != crate::limit_resume::OMP_GONE);
+        let (Some(why), Some(ctx)) = (gave_up, self.ctx(session)) else { return };
+        let Some(a) = ctx.state.snapshot().agents.into_iter().find(|a| shows_ticket(a, session_id, &ticket)) else { return };
+        ctx.state.broadcast_notification(Notification {
+            id: new_id("n"),
+            at: now_ms(),
+            kind: NotifyKind::Error,
+            title: format!("{} needs you to {} it", a.name, verb(ticket.kind)),
+            agent_id: a.id,
+            body: clip(&why, 200),
+            request_id: None,
+            actions: vec![],
+            waits: Some(true),
+        });
+    }
+
     /// Runs one ticket now (the worker, or `agent.autoResumeNow`) and records the outcome.
     async fn run(self: &Arc<Self>, session: &str, session_id: &str) -> Result<RetryResult, ApiError> {
         let Some(ticket) = self.ticket(session, session_id) else {
@@ -856,9 +891,7 @@ async fn worker(r: Arc<Recovery>) {
         let (due, next) = r.due(now);
         for (session, sid) in due {
             let r = r.clone();
-            tokio::spawn(async move {
-                let _ = r.run(&session, &sid).await;
-            });
+            tokio::spawn(async move { r.run_due(&session, &sid).await });
         }
         let sleep = next.map_or(TICK, |at| Duration::from_millis((at - now).clamp(50, TICK.as_millis() as Millis) as u64));
         tokio::select! {
@@ -1003,6 +1036,20 @@ mod settings_tests {
         std::fs::write(dir.path().join(FILE), br#"{"enabled":false,"sessions":{}}"#).unwrap();
         let old = recovery(dir.path().join(FILE));
         assert!(old.bring_back() && !old.enabled());
+    }
+
+    /// A disk that takes no writes (here: the folder is missing): what the user switched off would
+    /// be on again after a restart, so it stays on and the app gets the error.
+    #[test]
+    fn a_setting_that_cant_be_saved_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = recovery(dir.path().join("gone").join(FILE));
+        let follows = r.subscribe();
+        assert!(r.set_enabled(false).is_err() && r.set_bring_back(false).is_err());
+        assert!(r.enabled() && r.bring_back() && !follows.has_changed().unwrap());
+        r.lock().notice = Some("the settings were damaged".into());
+        assert!(r.set_enabled(true).is_err());
+        assert!(r.notice().is_some(), "not acknowledged either");
     }
 
     fn aside(dir: &std::path::Path) -> usize {
@@ -1302,6 +1349,71 @@ mod tests {
         // Success closes it.
         r.finish("s", "sid", &t, &Ok(RetryResult { started: true, via: RetryVia::Restore }));
         assert!(r.ticket("s", "sid").is_none());
+    }
+
+    /// An agent stopped by a limit whose user read that it goes on by itself: they hear when the
+    /// last automatic try fails (here: no bridge to resume it through), not at the tries before.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_user_hears_when_auto_resume_gives_up() {
+        use tf_herdr::{AgentInfo, AgentSession, AgentSessionKind, Snapshot};
+        let (bridge, _bridge_dir) = crate::bridge::fake::handle();
+        let dir = tempfile::tempdir().unwrap();
+        let persist = crate::state::persist::Persist::load(dir.path().join("state.json"));
+        let stopped = tokio_util::sync::CancellationToken::new();
+        stopped.cancel();
+        let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+        let state = crate::state::StateHandle::new("lab", persist, omp.clone(), bridge.clone());
+        let fix = AgentInfo {
+            pane_id: "w1:p1".into(),
+            terminal_id: "term_fix".into(),
+            workspace_id: "w1".into(),
+            tab_id: "w1:t1".into(),
+            name: Some("fix".into()),
+            agent: Some("omp".into()),
+            agent_session: Some(AgentSession { kind: AgentSessionKind::Id, value: "sid".into(), ..Default::default() }),
+            cwd: Some("/w".into()),
+            ..Default::default()
+        };
+        state.rebuild_with(Some(Snapshot { agents: vec![fix], ..Default::default() }));
+        let ctx = Ctx::for_test("lab", dir.path(), state.clone(), omp, bridge).await;
+        let info = tf_proto::ClientInfo { app: "test".into(), version: "0.10.3".into(), platform: "linux".into(), device: "Desk".into(), features: None };
+        let app = crate::clients::ClientHandle::new("app".into(), info);
+        state.attach_client(&app);
+        let told = || {
+            let mut lines = Vec::new();
+            app.take_batch(&mut lines);
+            let msgs = lines.iter().map(|l| serde_json::from_str(l).unwrap());
+            msgs.filter_map(|m| if let tf_proto::host::ServerMsg::Notify { notification: n, .. } = m { Some((n.agent_id, n.title, n.waits)) } else { None }).collect::<Vec<_>>()
+        };
+
+        let r = recovery(dir.path());
+        r.ctxs_lock().insert("lab".into(), Arc::downgrade(&ctx));
+        r.open("lab", AutoResumeKind::UsageLimit, "sid", limit(true, &[]));
+        r.run_due("lab", "sid").await;
+        assert_eq!(told(), [], "it tries again by itself");
+        r.annotate("lab", "sid", |t| t.attempts = AUTO_TRIES - 1);
+        r.run_due("lab", "sid").await;
+        assert_eq!(told(), [("term_fix".to_string(), "fix needs you to resume it".to_string(), Some(true))]);
+    }
+
+    #[test]
+    fn subagents_that_stop_at_the_same_moment_are_all_on_the_ticket() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = recovery(dir.path());
+        std::thread::scope(|scope| {
+            for i in 0..12 {
+                let r = &r;
+                scope.spawn(move || {
+                    r.open_on("s", "sid", |there| {
+                        let mut subagent_ids = there.map(|t| t.subagent_ids.clone()).unwrap_or_default();
+                        subagent_ids.push(format!("Lead{i}"));
+                        (AutoResumeKind::UsageLimit, TicketInit { subagent_ids, ..limit(false, &[]) })
+                    })
+                });
+            }
+        });
+        assert_eq!(r.ticket("s", "sid").unwrap().subagent_ids.len(), 12);
     }
 
     fn limit(root: bool, subagent_ids: &[&str]) -> TicketInit {

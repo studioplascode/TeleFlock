@@ -1,5 +1,5 @@
 import { FolderGit2, FolderOpen, GitBranch, Plus, SquareTerminal } from "lucide-react";
-import { agentKey, navigate, useAgent, useHostIds, useHosts, useHostState } from "@/core";
+import { agentKey, navigate, useAgent, useCore, useHostIds, useHosts, useHostState } from "@/core";
 import type { PaneInfo, Workspace } from "@/core/gen";
 import { Button, cn, IconButton, ScrollArea, Select, Spinner, StatusOrb } from "@/design";
 import { agentTier, COLUMN_STATUS } from "@/features/shell/status";
@@ -149,7 +149,9 @@ function PaneRow({
   active: boolean;
   onPick(paneId: string): void;
 }) {
-  const agent = useAgent(agentKey(hostId, pane.agentId ?? ""));
+  const key = agentKey(hostId, pane.agentId ?? "");
+  const agent = useAgent(key);
+  const tier = useCore((s) => agentTier(s.agents[key], s.beats[key]?.tps));
   const closing = useGoingAway(hostId, pane.id);
   const name = agent?.name ?? paneName(pane);
   const detail = agent ? agentStateWord(agent) : paneDetail(pane, home, base);
@@ -170,7 +172,7 @@ function PaneRow({
         {closing ? (
           <Spinner size={12} label="Closing" />
         ) : agent ? (
-          <StatusOrb status={COLUMN_STATUS[agent.column]} activity={agent.column === "running" ? agentTier(agent) : "calm"} size={7} label={null} />
+          <StatusOrb status={COLUMN_STATUS[agent.column]} activity={tier} size={7} label={null} />
         ) : (
           <SquareTerminal className={cn("size-3.5", active ? "text-accent-hi" : "text-mute-2")} aria-hidden />
         )}

@@ -16,7 +16,7 @@ phone's Flock ⋯ (`FlockMenuButton`), and, on computers, once a night as quiet 
 | `fixes.ts` | `switchPreset` (a saved model preset on running agents, as Roles (this session)… applies one), `setAway` (`host.awaySet` per host), `turnOnAutoResume`. |
 | `useInputs.ts` | The forecast's inputs while the sheet is open: hosts and agents, `host.limits` (the board's poller), `host.autoResume`, the Review agents' `gh.prStatus`. |
 | `BeforeYouGo.tsx` | The sheet (mounted once in `app/App.tsx`), its rows and fixes, its palette command and tray intent. |
-| `AskSection.tsx` | Ask me now: the estimate before sending, the replies as ask cards, Send per agent. |
+| `AskSection.tsx` | Ask me now: the estimate before sending, the replies as ask cards (an answer in your own words is a `DictatedField`), Send per agent, which waits for words still being said or tidied. |
 | `AwaySection.tsx` | Away until: the time, Start / Update / I'm back, decide-for-me-off and older-host notes. |
 | `AwayChip.tsx` | "Away until 07:00 ✕" (board toolbar, Flock header) while a window holds; `FlockMenuButton`. |
 | `store.ts`, `quietOffer.ts` | Open state (`openBeforeYouGo`); the once-a-night offer. |

@@ -142,6 +142,77 @@ pane("btw");
 tmux("send-keys", "-t", "bcx", "Escape");
 await sleep(800);
 
+// The message an answer drafted for the agent (omp ≥ 19.8.2, `<inject>`), sent on as omp's own kind of message.
+const DRAFT = /<inject>([\s\S]*?)<\/inject>/;
+const draftOf = (d?: Json) => DRAFT.exec(String(d?.text ?? ""))?.[1]?.trim();
+const contentOf = (m?: Json) => (typeof m?.content === "string" ? m.content : (m?.content ?? []).map((p: Json) => p.text ?? "").join(""));
+const injected = (from: number) => live(from, "message_end").filter(e => e.message?.customType === "btw-inject").map(e => contentOf(e.message));
+const drafts = async (question: string): Promise<{ btwId: string; draft: string | undefined }> => {
+	const from = mark();
+	const res = await req("btw", { question });
+	const done = await waitFor(() => events(from, "btw_delta").find(d => d.done), 20_000);
+	return { btwId: res?.result?.btwId ?? "", draft: draftOf(done) };
+};
+const caps = frames().find(f => f.t === "hello")?.caps;
+check("caps.btwInject and caps.btwAside on omp ≥ 19.8.2", caps?.btwInject === true && caps?.btwAside === true, { btwInject: caps?.btwInject, btwAside: caps?.btwAside });
+const idle = await drafts("BCX-NOTE tell it");
+at = mark();
+const twice = await Promise.all([req("btwInject", { btwId: idle.btwId, turn: 0 }), req("btwInject", { btwId: idle.btwId, turn: 0 })]);
+await agentEnd(at, 20_000);
+const later = await req("btwInject", { btwId: idle.btwId, turn: 0 });
+await sleep(1000);
+check("btwInject: starts a turn while the agent rests, once for three requests", [...twice, later].every(r => r?.ok) && injected(at).length === 1 && injected(at)[0] === idle.draft && live(at, "agent_start").length === 1, { res: [...twice, later].map(r => r?.result ?? r?.error), injected: injected(at), turns: live(at, "agent_start").length });
+pane("inject-idle");
+
+at = mark();
+await req("prompt", { text: "BCX-SLOW with a note" });
+await waitFor(() => (live(at, "tool_execution_start").length ? true : undefined), 20_000);
+const busy = await drafts("BCX-NOTE steer it");
+const steer = await req("btwInject", { btwId: busy.btwId, turn: 0 });
+await agentEnd(at);
+const waited = events(at, "queue_update").some(q => q.steering?.includes(busy.draft));
+check("btwInject: steers the agent at work, through omp's queue", steer?.ok === true && waited && injected(at).length === 1 && injected(at)[0] === busy.draft, { res: steer?.result ?? steer?.error, waited, injected: injected(at) });
+
+// Asked while the agent works: the run's own side conversation, one answer after the other; omp passes a request on.
+at = mark();
+await req("prompt", { text: "BCX-SLOW asked aside" });
+await waitFor(() => (live(at, "tool_execution_start").length ? true : undefined), 20_000);
+const aside = await req("btw", { question: "BCX aside?", aside: true });
+const second = await req("btw", { question: "BCX-NOTE and this", aside: true });
+check("btw {aside}: the second waits for the first in the run's conversation", aside?.ok === true && second?.ok === true && second.result?.queued === true && second.result?.btwId === aside.result?.btwId, { first: aside?.result ?? aside?.error, second: second?.result ?? second?.error });
+const asides = await waitFor(() => {
+	const done = events(at, "btw_delta").filter(d => d.done && d.btwId === aside?.result?.btwId);
+	return done.length === 2 ? done : undefined;
+}, 20_000);
+await agentEnd(at);
+check("btw {aside}: both answered, the request passed on by omp", asides?.map(d => d.turn).join() === "0,1" && injected(at).length === 1 && injected(at)[0] === draftOf(asides?.[1]), { turns: asides?.map(d => [d.turn, d.text, d.error]), injected: injected(at) });
+const repeated = await req("btwInject", { btwId: aside?.result?.btwId, turn: 1 });
+await sleep(1000);
+check("btwInject: what omp passed on is not sent again", repeated?.ok === true && injected(at).length === 1, { res: repeated?.result ?? repeated?.error, injected: injected(at).length });
+
+at = mark();
+await req("prompt", { text: "BCX-SLOW and cancel" });
+await waitFor(() => (live(at, "tool_execution_start").length ? true : undefined), 20_000);
+const doomed = await req("btw", { question: "BCX aside to cancel?", aside: true });
+const cancel = await req("btwCancel", { btwId: doomed?.result?.btwId });
+const gone = await waitFor(() => events(at, "btw_delta").find(d => d.done && d.btwId === doomed?.result?.btwId), 10_000);
+check("btwCancel cancels an aside", cancel?.ok === true && gone?.error === "cancelled", { res: cancel?.result ?? cancel?.error, done: gone });
+pane("aside-cancelled");
+await agentEnd(at);
+
+// A message a side answer drafted is the user's: it can be taken back.
+const taken = await drafts("BCX-NOTE take it back");
+at = mark();
+await req("btwInject", { btwId: taken.btwId, turn: 0 });
+await agentEnd(at, 20_000);
+const mine = live(at, "message_end").find(e => e.message?.customType === "btw-inject")?.message;
+const undone = await req("undoMessage", { at: mine?.timestamp });
+at = mark();
+const anew = await req("btwInject", { btwId: taken.btwId, turn: 0 });
+await agentEnd(at, 20_000);
+check("undoMessage takes it back, and it can be sent again", undone?.ok === true && anew?.ok === true && injected(at).length === 1, { undo: undone?.result ?? undone?.error, again: anew?.result ?? anew?.error, injected: injected(at) });
+await sleep(800);
+
 at = mark();
 const shell = await req("shell", { text: "!echo hi-from-bcx" });
 const ran = await waitFor(() => live(at, "message_end").find(e => e.message?.role === "bashExecution"), 15_000);

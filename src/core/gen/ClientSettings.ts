@@ -6,4 +6,9 @@ import type { ClientSettingsKind } from "./ClientSettingsKind";
  * Settings of a set (`host.clientSettings`, `host.clientSettingsPut`): the ones changed after the
  * `since` asked with, or all of them; a put's answer also has every setting it named, as merged.
  */
-export type ClientSettings = { kind: ClientSettingsKind, id: string, rev: number, entries: { [key in string]: ClientSetting }, };
+export type ClientSettings = { kind: ClientSettingsKind, id: string, rev: number, 
+/**
+ * The host's clock at this answer: how long ago a [`ClientSetting::at`] is, whatever the
+ * device's own clock says. Hosts ≥ 0.10.3.
+ */
+now?: number, entries: { [key in string]: ClientSetting }, };

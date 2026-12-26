@@ -20,7 +20,7 @@ import {
   useThemeVersion,
 } from "@/design";
 import { LOAD_MAX, RANGELESS_MAX } from "@/features/review/diff/media";
-import { FullscreenFrame } from "@/features/shell/FullscreenFrame";
+import { FullscreenFrame, FullTitle } from "@/features/shell/FullscreenFrame";
 import { SplitHeaderRow } from "@/features/shell/SplitHeaderRow";
 import { figureBackground, renderDiagram } from "../markdown/diagrams";
 import { prepareSvg, svgDataUrl } from "../markdown/svg";
@@ -311,7 +311,7 @@ export function ArtifactSplit({ split }: { split: Extract<SplitState, { kind: "a
   const pane = usePane(doc, "split");
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <SplitHeaderRow icon={pane.icon} title={<span title={`${KIND_LABEL[docKind(doc)]} · ${doc.name || "plan under review"}`}>{pane.title}</span>} onExpand={() => showFullscreen(doc)} expandLabel="Full screen">
+      <SplitHeaderRow icon={pane.icon} agentKey={doc.agentKey} title={<span title={`${KIND_LABEL[docKind(doc)]} · ${doc.name || "plan under review"}`}>{pane.title}</span>} onExpand={() => showFullscreen(doc)} expandLabel="Full screen">
         {pane.controls}
       </SplitHeaderRow>
       <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bg-deep/40">{pane.body}</div>
@@ -325,7 +325,7 @@ export function ArtifactFull({ doc }: { doc: DocRef }) {
   const pane = usePane(doc, "full", closeFullscreen);
   const open = useFullscreenDoc((s) => s.doc != null);
   return (
-    <FullscreenFrame open={open} onClose={closeFullscreen} label={pane.title} icon={pane.icon} title={pane.title} actions={pane.controls}>
+    <FullscreenFrame open={open} onClose={closeFullscreen} label={pane.title} icon={pane.icon} title={<FullTitle agentKey={doc.agentKey}>{pane.title}</FullTitle>} actions={pane.controls}>
       <div className={cn("flex min-h-0 flex-1 flex-col overflow-hidden", !mobile && "bg-bg-deep/40")}>{pane.body}</div>
     </FullscreenFrame>
   );

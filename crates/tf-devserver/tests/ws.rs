@@ -200,11 +200,10 @@ async fn dns_rebinding_bad_host_rejected() {
     assert_eq!(r.err(), Some(StatusCode::MISDIRECTED_REQUEST));
     let r = ws_connect(&url, Some(&evil), None, None).await;
     assert_eq!(r.err(), Some(StatusCode::MISDIRECTED_REQUEST));
-    // Static routes too: the index (and its token) never reaches a rebound origin.
+    // Static routes too: the index never reaches a rebound origin.
     for path in ["/", "/index.html", "/board/x"] {
         let resp = http_get(addr, path, &evil).await;
         assert!(resp.starts_with("HTTP/1.1 421"), "{path}: {resp}");
-        assert!(!resp.contains(TOKEN));
     }
 }
 
@@ -235,34 +234,28 @@ async fn http_get(addr: std::net::SocketAddr, path: &str, host: &str) -> String 
     out
 }
 
+/// Every account of this computer reaches the port: no answer holds the token, whoever asks for
+/// whatever page. What asks for the page with it connects (`same_origin_with_token_accepted`).
 #[tokio::test]
-async fn static_with_spa_fallback_and_token_meta() {
+async fn static_with_spa_fallback_never_tells_the_token() {
     let dist = tempfile::tempdir().unwrap();
     std::fs::write(dist.path().join("index.html"), "<!doctype html><html><head><title>teleflock</title></head></html>").unwrap();
     std::fs::create_dir(dist.path().join("assets")).unwrap();
     std::fs::write(dist.path().join("assets/app.js"), "console.log(1)").unwrap();
     let (addr, _data) = start_with(Some(dist.path().to_path_buf()), &["dev.example"]).await;
-    let host = addr.to_string();
-    let meta = format!(r#"<head><meta name="tf-token" content="{TOKEN}"><title>teleflock</title>"#);
+    let (host, local) = (addr.to_string(), format!("localhost:{}", addr.port()));
     let js = http_get(addr, "/assets/app.js", &host).await;
     assert!(js.starts_with("HTTP/1.1 200"), "{js}");
     assert!(js.contains("console.log(1)"));
-    assert!(!js.contains(TOKEN));
-    for path in ["/", "/index.html", "/board/whatever", "/assets/"] {
-        let page = http_get(addr, path, &host).await;
-        assert!(page.starts_with("HTTP/1.1 200"), "{path}: {page}");
-        assert!(page.contains(&meta), "{path}: {page}");
-        assert!(page.to_ascii_lowercase().contains("cache-control: no-store"), "{path}: {page}");
+    let with_token = format!("/board/x?token={TOKEN}");
+    for host in [&*host, &*local, "dev.example"] {
+        for path in ["/", "/index.html", "/board/whatever", "/assets/", "/?token=nope", &with_token] {
+            let page = http_get(addr, path, host).await;
+            assert!(page.starts_with("HTTP/1.1 200"), "{host}{path}: {page}");
+            assert!(page.ends_with("<!doctype html><html><head><title>teleflock</title></head></html>"), "{host}{path}: the page as built: {page}");
+            assert!(!page.contains(TOKEN), "{host}{path}: {page}");
+            let head = page.to_ascii_lowercase();
+            assert!(head.contains("cache-control: no-store") && head.contains("referrer-policy: no-referrer"), "{host}{path}: {page}");
+        }
     }
-    let local = http_get(addr, "/", &format!("localhost:{}", addr.port())).await;
-    assert!(local.contains(&meta), "{local}");
-    // An `--allow-host` name may be a reverse proxy for remote clients: no token unless the page
-    // URL already carries it.
-    let proxied = http_get(addr, "/board/x", "dev.example").await;
-    assert!(proxied.starts_with("HTTP/1.1 200"), "{proxied}");
-    assert!(proxied.contains("<title>teleflock</title>") && !proxied.contains(TOKEN), "{proxied}");
-    let wrong = http_get(addr, "/?token=nope", "dev.example").await;
-    assert!(!wrong.contains(TOKEN), "{wrong}");
-    let with_token = http_get(addr, &format!("/board/x?token={TOKEN}"), "dev.example").await;
-    assert!(with_token.contains(&meta), "{with_token}");
 }

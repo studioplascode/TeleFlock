@@ -10,12 +10,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tf_proto::session::TranscriptItem;
 use tf_proto::{ApiError, Vocabulary, VocabularyFile, VocabularyParams};
 
+use super::dictation_context::as_shown;
 use crate::ops::git::{default_branch, git, git_capped, merge_base, toplevel};
 use crate::ops::Ctx;
 
@@ -23,8 +24,8 @@ use crate::ops::Ctx;
 const ROWS: usize = 300;
 /// What git said about a worktree is used again for this long.
 const GIT_FRESH: Duration = Duration::from_secs(20);
-/// Worktrees whose git terms are kept.
-const GIT_KEPT: usize = 8;
+/// Folders of which a [`Kept`] holds what was read.
+const FOLDERS: usize = 8;
 /// Bytes of the worktree's diff read for identifiers: git is stopped there.
 const DIFF_MAX: usize = 4 * 1024 * 1024;
 const FILES_MAX: usize = 200;
@@ -36,9 +37,10 @@ pub async fn get(ctx: &Ctx, p: VocabularyParams) -> Result<Vocabulary, ApiError>
             let agent = ctx.state.agent(id).ok_or_else(|| ApiError::new("not_found", format!("no agent `{id}`")))?;
             let session = ctx.state.omp_session_of(id).and_then(|sid| ctx.omp.session(&sid));
             let file = agent.omp.as_ref().and_then(|o| o.session_file.clone());
-            let said = tokio::task::spawn_blocking(move || recent_rows(session.as_deref(), file.as_deref()))
+            let said = tokio::task::spawn_blocking(move || session_rows(session.as_deref(), file.as_deref(), recent))
                 .await
-                .map_err(|e| ApiError::new("internal", e.to_string()))?;
+                .map_err(|e| ApiError::new("internal", e.to_string()))?
+                .unwrap_or_default();
             (agent.cwd.map(PathBuf::from), said)
         }
         (None, Some(cwd)) => (Some(crate::ops::fs::resolve_path(cwd)?), Vec::new()),
@@ -68,31 +70,33 @@ enum Said {
     Tool { title: String, path: Option<String>, wrote: bool },
 }
 
-/// The newest [`ROWS`] rows' words, from the session's copy, else from its file (blocking).
-fn recent_rows(session: Option<&crate::omp::OmpSession>, file: Option<&str>) -> Vec<Said> {
+/// What `read` makes of a session's rows, oldest first: its copy's, under the lock, else its file's
+/// (blocking). `None` with neither.
+pub(super) fn session_rows<T>(session: Option<&crate::omp::OmpSession>, file: Option<&str>, read: impl FnOnce(&[&TranscriptItem]) -> T) -> Option<T> {
     if let Some(s) = session {
         let st = s.lock();
         if !st.replica.is_empty() {
-            let skip = st.replica.len().saturating_sub(ROWS);
-            let mut out: Vec<Said> = st.replica.rows().skip(skip).filter_map(said).collect();
-            out.reverse();
-            return out;
+            return Some(read(&st.replica.rows().collect::<Vec<_>>()));
         }
     }
-    let Some(rows) = file.and_then(|f| crate::find::files::rows(Path::new(f)).ok()) else { return Vec::new() };
-    let mut out: Vec<Said> = rows.iter().skip(rows.len().saturating_sub(ROWS)).filter_map(said).collect();
-    out.reverse();
-    out
+    let rows = crate::find::files::rows(Path::new(file?)).ok()?;
+    Some(read(&rows.iter().collect::<Vec<_>>()))
+}
+
+/// The newest [`ROWS`] rows' words.
+fn recent(rows: &[&TranscriptItem]) -> Vec<Said> {
+    rows.iter().rev().take(ROWS).filter_map(|r| said(r)).collect()
 }
 
 fn said(row: &TranscriptItem) -> Option<Said> {
+    let shown = |text: &str| as_shown(text).into_owned();
     match row {
-        TranscriptItem::User(u) if !u.synthetic && !u.text.trim().is_empty() => Some(Said::Prompt(u.text.clone())),
-        TranscriptItem::Assistant(a) if !a.text.trim().is_empty() => Some(Said::Reply(a.text.clone())),
+        TranscriptItem::User(u) if !u.synthetic && !u.text.trim().is_empty() => Some(Said::Prompt(shown(&u.text))),
+        TranscriptItem::Assistant(a) if !a.text.trim().is_empty() => Some(Said::Reply(shown(&a.text))),
         TranscriptItem::Tool(t) => {
             let path = t.args.get("path").and_then(|v| v.as_str()).map(str::to_owned);
             let wrote = matches!(t.tool.as_str(), "edit" | "write" | "ast_edit" | "apply_patch" | "notebook");
-            Some(Said::Tool { title: t.title.clone(), path, wrote })
+            Some(Said::Tool { title: shown(&t.title), path, wrote })
         }
         _ => None,
     }
@@ -115,23 +119,37 @@ struct GitTerms {
     names: HashMap<String, (u32, String)>,
 }
 
-static GIT: LazyLock<Mutex<Vec<(PathBuf, Instant, Arc<GitTerms>)>>> = LazyLock::new(Mutex::default);
+/// What was read of the newest [`FOLDERS`] folders, used again for a while.
+pub(super) struct Kept<T>(Mutex<Vec<(PathBuf, Instant, Arc<T>)>>);
+
+impl<T> Kept<T> {
+    pub(super) const fn new() -> Self {
+        Self(Mutex::new(Vec::new()))
+    }
+
+    /// What was read of `folder` less than `fresh` ago, else what `read` finds now.
+    pub(super) async fn get(&self, folder: &Path, fresh: Duration, read: impl Future<Output = T>) -> Arc<T> {
+        {
+            let kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, _, v)) = kept.iter().find(|(f, at, _)| f == folder && at.elapsed() < fresh) {
+                return Arc::clone(v);
+            }
+        }
+        let v = Arc::new(read.await);
+        let mut kept = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|(f, _, _)| f != folder);
+        kept.push((folder.to_path_buf(), Instant::now(), Arc::clone(&v)));
+        if kept.len() > FOLDERS {
+            kept.remove(0);
+        }
+        v
+    }
+}
+
+static GIT: Kept<GitTerms> = Kept::new();
 
 async fn git_terms(root: &Path) -> Arc<GitTerms> {
-    {
-        let kept = GIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, g)) = kept.iter().find(|(r, at, _)| r == root && at.elapsed() < GIT_FRESH) {
-            return Arc::clone(g);
-        }
-    }
-    let g = Arc::new(read_git(root).await);
-    let mut kept = GIT.lock().unwrap_or_else(|e| e.into_inner());
-    kept.retain(|(r, _, _)| r != root);
-    kept.push((root.to_path_buf(), Instant::now(), Arc::clone(&g)));
-    if kept.len() > GIT_KEPT {
-        kept.remove(0);
-    }
-    g
+    GIT.get(root, GIT_FRESH, read_git(root)).await
 }
 
 async fn read_git(root: &Path) -> GitTerms {

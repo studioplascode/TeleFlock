@@ -1,9 +1,10 @@
 import { animate, motion, useMotionValue, useTransform } from "motion/react";
-import { type ReactNode, type Ref, useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { cn, LogoMark, Spinner, spring, toast } from "@/design";
 import { refreshAll } from "@/core";
 import { errorHint, errorMessage } from "./errors";
 import { haptic } from "./haptics";
+import { useScrollMemory } from "./scrollMemory";
 
 const TRIGGER = 68;
 const HOLD = 54;
@@ -13,18 +14,19 @@ export interface PullToRefreshProps {
   /** Defaults to re-fetching `state.get` from every host. */
   onRefresh?: () => Promise<unknown>;
   children: ReactNode;
+  /** The page it scrolls: it opens again where it was left (`scrollMemory.ts`). */
+  page: string;
   /** Classes for the scroll container. */
   className?: string;
-  /** Ref to the scroll container. */
-  scrollRef?: Ref<HTMLDivElement>;
 }
 
 /**
  * Mobile scroll container with pull-to-refresh: rubber-band pull, the logo mark winds up as you
  * pull, a haptic tick at the trigger point, and a spinner while the refresh runs.
  */
-export function PullToRefresh({ onRefresh = refreshAll, children, className, scrollRef }: PullToRefreshProps) {
-  const el = useRef<HTMLDivElement | null>(null);
+export function PullToRefresh({ onRefresh = refreshAll, children, page, className }: PullToRefreshProps) {
+  const el = useRef<HTMLDivElement>(null);
+  useScrollMemory(el, page);
   const pull = useMotionValue(0);
   const [refreshing, setRefreshing] = useState(false);
   const rotate = useTransform(pull, [0, TRIGGER], [-140, 0]);
@@ -96,14 +98,7 @@ export function PullToRefresh({ onRefresh = refreshAll, children, className, scr
   }, [pull]);
 
   return (
-    <div
-      ref={(node) => {
-        el.current = node;
-        if (typeof scrollRef === "function") scrollRef(node);
-        else if (scrollRef) scrollRef.current = node;
-      }}
-      className={cn("relative overflow-y-auto overscroll-y-contain", className)}
-    >
+    <div ref={el} data-page-scroll="" className={cn("relative overflow-y-auto overscroll-y-contain", className)}>
       <motion.div
         className="pointer-events-none absolute inset-x-0 top-0 z-raised flex justify-center"
         style={{ y: indicatorY, opacity }}

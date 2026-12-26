@@ -4,6 +4,7 @@ import { type KeyboardEvent, type ReactNode, useEffect, useMemo, useRef, useStat
 import { agentKey, core, draftKey, navigate, useDraft, useHostIds, useHostState, useHosts, useUi } from "@/core";
 import type { PastSession, SearchSnippet, Started, Workspace } from "@/core/gen";
 import { Button, EmptyState, Input, Kbd, SegmentedControl, Select, Skeleton, Spinner, spring, useIsMobile, useNow } from "@/design";
+import { HostSegments } from "@/features/hosts/HostSegments";
 import { openFind } from "../session/find/store";
 import { ACTIONS } from "@/features/shell/vocab";
 import { LaunchSuccess, LeaveActions, WorkingPanel } from "../workspace/shared/LaunchProgress";
@@ -517,20 +518,15 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
                 aria-label="Scope"
               />
             )}
-            {hostIds.length > 1 && (
-              <SegmentedControl
-                size="sm"
-                value={hostId ?? ""}
-                onValueChange={(id) => {
-                  setHostId(id);
-                  setPreview(null);
-                  setSelected(null);
-                  setActive(0);
-                }}
-                options={hostIds.map((id) => ({ value: id, label: profiles.find((p) => p.id === id)?.name ?? id }))}
-                aria-label="Host"
-              />
-            )}
+            <HostSegments
+              value={hostId ?? ""}
+              onPick={(id) => {
+                setHostId(id);
+                setPreview(null);
+                setSelected(null);
+                setActive(0);
+              }}
+            />
           </div>
 
           {failure}

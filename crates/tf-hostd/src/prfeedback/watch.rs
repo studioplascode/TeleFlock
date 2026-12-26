@@ -718,6 +718,7 @@ pub(super) fn notice_actions(items: &[super::store::Item], parked: bool) -> Vec<
             skip: false,
             finish: false,
             decline: false,
+            note: None,
         })
     };
     let send = match (parked, items.iter().all(|i| i.issue)) {

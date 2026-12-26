@@ -2,7 +2,7 @@ import { type InputHTMLAttributes, type ReactNode, type Ref, type TextareaHTMLAt
 import { cn } from "../lib/cn";
 
 const fieldBox =
-  "well rounded-md text-sm text-ink transition-[box-shadow,background-color] duration-200 placeholder:text-mute-2 hover:bg-well-2 focus-within:shadow-[inset_0_0_0_1.5px_var(--color-accent),0_0_0_4px_color-mix(in_srgb,var(--color-accent)_18%,transparent)] has-[:disabled]:opacity-50 aria-[invalid=true]:shadow-[inset_0_0_0_1.5px_var(--color-error)]";
+  "well rounded-md text-sm text-ink transition-[box-shadow,background-color] duration-200 placeholder:text-mute-2 hover:bg-well-2 focus-within:shadow-[inset_0_0_0_1.5px_var(--color-accent),0_0_0_4px_color-mix(in_srgb,var(--color-accent)_18%,transparent)] has-[input:disabled,textarea:disabled]:opacity-50 aria-[invalid=true]:shadow-[inset_0_0_0_1.5px_var(--color-error)]";
 
 export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   /** Icon or text before the value (e.g. a search icon). */
@@ -11,22 +11,24 @@ export interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   trailing?: ReactNode;
   /** Classes for the outer box (the <input> gets `className`). */
   boxClassName?: string;
+  /** No well and no size of its own: `boxClassName` and `className` draw it (on the ask card's sunset background, as one of its chips). */
+  bare?: boolean;
   invalid?: boolean;
   ref?: Ref<HTMLInputElement>;
 }
 
 /** Text input in a well. Focus draws the omp-purple ring on the whole box. */
-export function Input({ leading, trailing, boxClassName, className, invalid, ...rest }: InputProps) {
+export function Input({ leading, trailing, boxClassName, className, bare, invalid, ...rest }: InputProps) {
   return (
     <div
       aria-invalid={invalid || undefined}
-      className={cn(fieldBox, "flex h-10 items-center gap-2 px-3 [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-mute-2", boxClassName)}
+      className={cn(!bare && [fieldBox, "h-10 items-center gap-2 px-3 [&>svg]:size-4 [&>svg]:shrink-0 [&>svg]:text-mute-2"], "flex", boxClassName)}
     >
       {leading}
       <input
         aria-invalid={invalid || undefined}
         data-autofocus={rest.autoFocus || undefined}
-        className={cn("h-full min-w-0 flex-1 bg-transparent outline-none placeholder:text-mute-2 placeholder-shown:text-ellipsis focus-visible:outline-none", className)}
+        className={cn("min-w-0 flex-1 placeholder-shown:text-ellipsis", !bare && "h-full bg-transparent outline-none placeholder:text-mute-2 focus-visible:outline-none", className)}
         {...rest}
       />
       {trailing}
@@ -35,9 +37,11 @@ export function Input({ leading, trailing, boxClassName, className, invalid, ...
 }
 
 export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
-  /** Grow with content up to this many px (default 240). */
-  maxHeight?: number;
+  /** Grow with content up to this many px, or this CSS length (default 240). */
+  maxHeight?: number | string;
   boxClassName?: string;
+  /** No well of its own: `boxClassName` draws the box (on the ask card's sunset background). */
+  bare?: boolean;
   invalid?: boolean;
   /** Toolbar row rendered under the text (composer buttons). */
   footer?: ReactNode;
@@ -50,9 +54,9 @@ export interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElemen
 }
 
 /** Auto-growing textarea (CSS field-sizing) in a well. */
-export function Textarea({ maxHeight = 240, boxClassName, className, invalid, footer, backdrop, style, ...rest }: TextareaProps) {
+export function Textarea({ maxHeight = 240, boxClassName, className, bare, invalid, footer, backdrop, style, ...rest }: TextareaProps) {
   return (
-    <div aria-invalid={invalid || undefined} className={cn(fieldBox, "flex flex-col px-3 py-2.5", backdrop !== undefined && "relative", boxClassName)}>
+    <div aria-invalid={invalid || undefined} className={cn(!bare && fieldBox, "flex flex-col px-3 py-2.5", backdrop !== undefined && "relative", boxClassName)}>
       {backdrop}
       <textarea
         aria-invalid={invalid || undefined}

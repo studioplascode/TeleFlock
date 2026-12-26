@@ -8,7 +8,7 @@
 //! With the `zstd` feature, everything after `welcome` is one zstd stream per direction: each
 //! batch of queued lines is written and flushed as a zstd block, so nothing waits for more input.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,13 +17,14 @@ use std::time::Duration;
 use async_compression::tokio::bufread::ZstdDecoder;
 use async_compression::tokio::write::ZstdEncoder;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use tf_proto::host::{
-    ClientInfo, ClientMsg, ServerMsg, FEATURE_BROWSER, FEATURE_FORWARD, FEATURE_NOTIFY_KINDS, FEATURE_PRESENCE, FEATURE_SESSION_SYNC, FEATURE_ZSTD,
+    ClientInfo, ClientMsg, ServerMsg, FEATURE_BROWSER, FEATURE_FORWARD, FEATURE_NOTIFY_KINDS, FEATURE_NOTIFY_MISSED, FEATURE_PRESENCE,
+    FEATURE_SESSION_SYNC, FEATURE_TREE_WATCH, FEATURE_ZSTD,
 };
 use tf_proto::{ApiError, PROTOCOL_VERSION};
 
@@ -70,6 +71,10 @@ pub struct Features {
     pub browser: bool,
     /// The client takes every notification kind (`presented` and later ones; [`crate::notify`]).
     pub notify_kinds: bool,
+    /// The client lists what it missed without alerting ([`crate::notify`]).
+    pub notify_missed: bool,
+    /// The client says when it shows a session's tree ([`crate::omp::OmpSession::watch_tree`]).
+    pub tree_watch: bool,
 }
 
 impl Features {
@@ -83,6 +88,8 @@ impl Features {
             forward: has(FEATURE_FORWARD),
             browser: has(FEATURE_BROWSER),
             notify_kinds: has(FEATURE_NOTIFY_KINDS),
+            notify_missed: has(FEATURE_NOTIFY_MISSED),
+            tree_watch: has(FEATURE_TREE_WATCH),
         }
     }
 
@@ -108,6 +115,12 @@ impl Features {
         }
         if self.notify_kinds {
             out.push(FEATURE_NOTIFY_KINDS.to_string());
+        }
+        if self.notify_missed {
+            out.push(FEATURE_NOTIFY_MISSED.to_string());
+        }
+        if self.tree_watch {
+            out.push(FEATURE_TREE_WATCH.to_string());
         }
         Some(out)
     }
@@ -370,7 +383,7 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
     )
     .await;
     ctx.state.attach_client(&client);
-    ctx.notify.client_attached(&session, &client);
+    ctx.notify.client_attached(&ctx.state, &session, &client);
     ctx.auto_answer.clients_changed();
 
     let writer = tokio::spawn(write_loop(client.clone(), write));
@@ -378,6 +391,7 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
     let shutdown = daemon.shutdown.clone();
 
     let mut line = String::new();
+    let mut turns = SessionTurns::default();
     // Why it ended, for the log.
     let reason: String = loop {
         line.clear();
@@ -408,7 +422,12 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
             ClientMsg::Req { id, method, params } => {
                 let ctx = ctx.clone();
                 let client = client.clone();
+                let turn = turns.next(&method, &params);
                 tokio::spawn(async move {
+                    let _turn = match turn {
+                        Some(turn) => Some(turn.wait().await),
+                        None => None,
+                    };
                     let asked = Instant::now();
                     // A request that asks to wait for something is not slow for doing so.
                     let waits = params.get("waitMs").and_then(serde_json::Value::as_u64).map_or(Duration::ZERO, Duration::from_millis);
@@ -434,7 +453,7 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
             ClientMsg::Ping { ts } => {
                 client.send(ServerMsg::Pong { ts });
             }
-            ClientMsg::Presence { presence } => ctx.notify.presence_changed(&client, presence),
+            ClientMsg::Presence { presence } => ctx.notify.presence_changed(&ctx.state, &client, presence),
             ClientMsg::NotifyRead { ids } => ctx.notify.notify_read(&client, ids),
             ClientMsg::FwdOffer { offers } if features.forward => daemon.forward.offer(&client, offers),
             // Browser streams (kind `browser`) run on the forwarding machinery, with or without
@@ -465,6 +484,40 @@ pub async fn serve(daemon: Arc<Daemon>, read: BoxRead, mut write: BoxWrite) {
     ops::agent::client_gone(&ctx, &client_id);
     ops::term::client_gone(&ctx, &client_id).await;
     info!(client = %client_id, %reason, "client disconnected");
+}
+
+/// A client's `session.open`s and `session.close`s of one agent, in the order it sent them. Requests
+/// run side by side: a close overtaken by the open after it would end that open's subscription, and
+/// the client would wait for messages nobody sends it.
+#[derive(Default)]
+struct SessionTurns(HashMap<String, oneshot::Receiver<()>>);
+
+struct SessionTurn {
+    /// Resolves once the request before it is done (dropped its end).
+    before: Option<oneshot::Receiver<()>>,
+    done: oneshot::Sender<()>,
+}
+
+impl SessionTurns {
+    fn next(&mut self, method: &str, params: &serde_json::Value) -> Option<SessionTurn> {
+        if !matches!(method, "session.open" | "session.close") {
+            return None;
+        }
+        let agent = params.get("agentId")?.as_str()?;
+        self.0.retain(|_, over| matches!(over.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        let (done, over) = oneshot::channel();
+        Some(SessionTurn { before: self.0.insert(agent.to_owned(), over), done })
+    }
+}
+
+impl SessionTurn {
+    /// Waits for its turn; the next request's comes when the result is dropped.
+    async fn wait(self) -> oneshot::Sender<()> {
+        if let Some(before) = self.before {
+            let _ = before.await;
+        }
+        self.done
+    }
 }
 
 async fn dispatch_req(ctx: &Arc<Ctx>, method: &str, params: serde_json::Value, client: &ClientHandle) -> Result<serde_json::Value, ApiError> {
@@ -629,6 +682,29 @@ mod tests {
         assert!(c.is_closed());
     }
 
+    /// A close and the open after it run in that order however the runtime schedules them; other
+    /// agents' requests, and other methods, wait for nobody.
+    #[tokio::test]
+    async fn session_requests_of_an_agent_take_turns() {
+        let mut turns = SessionTurns::default();
+        let a = serde_json::json!({ "agentId": "a" });
+        let first = turns.next("session.close", &a).unwrap();
+        let second = turns.next("session.open", &a).unwrap();
+        assert!(turns.next("agent.prompt", &a).is_none());
+        let other = turns.next("session.open", &serde_json::json!({ "agentId": "b" })).unwrap();
+        let _b = tokio::time::timeout(Duration::from_secs(1), other.wait()).await.expect("nobody before it");
+        // The open is asked first, and still waits until the close is done.
+        let mut second = Box::pin(second.wait());
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut second).await.is_err());
+        let running = first.wait().await;
+        assert!(tokio::time::timeout(Duration::from_millis(20), &mut second).await.is_err());
+        drop(running);
+        drop(tokio::time::timeout(Duration::from_secs(1), second).await.expect("its turn"));
+        // Done ones are forgotten.
+        let _again = turns.next("session.open", &a).unwrap();
+        assert_eq!(turns.0.len(), 2, "a's newest, and b's, which still runs");
+    }
+
     /// Silence counts the daemon's running time: after the clock jumped 2 minutes (the daemon was
     /// suspended) the overdue check counts one step and the ping that waited is still read; a
     /// client that really says nothing is dropped after exactly 45 s.
@@ -693,10 +769,12 @@ mod tests {
         // An old client asks for nothing and gets the welcome it always got.
         assert_eq!(Features::negotiate(None), Features::default());
         assert_eq!(Features::default().welcome(None), None);
-        let all = vec!["zstd".to_string(), "sessionSync".into(), "presence".into(), "forward".into(), "browser".into(), "notifyKinds".into(), "fromTheFuture".into()];
+        let known: Vec<String> = ["zstd", "sessionSync", "presence", "forward", "browser", "notifyKinds", "notifyMissed", "treeWatch"].map(String::from).into();
+        let all = [known.clone(), vec!["fromTheFuture".to_string()]].concat();
         let f = Features::negotiate(Some(&all));
-        assert_eq!(f, Features { zstd: true, session_sync: true, presence: true, forward: true, browser: true, notify_kinds: true });
-        assert_eq!(f.welcome(Some(&all)), Some(vec!["zstd".to_string(), "sessionSync".into(), "presence".into(), "forward".into(), "browser".into(), "notifyKinds".into()]));
+        let all_on = Features { zstd: true, session_sync: true, presence: true, forward: true, browser: true, notify_kinds: true, notify_missed: true, tree_watch: true };
+        assert_eq!(f, all_on);
+        assert_eq!(f.welcome(Some(&all)), Some(known));
         let unknown = vec!["fromTheFuture".to_string()];
         let f = Features::negotiate(Some(&unknown));
         assert_eq!((f, f.welcome(Some(&unknown))), (Features::default(), Some(vec![])));

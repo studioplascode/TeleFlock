@@ -1,63 +1,74 @@
-import { agentKey, flushCoreEvents, parseAgentKey, toApiError, usePrefs, useSettings } from "@/core";
+import { agentKey, DEFAULT_SETTINGS, flushCoreEvents, parseAgentKey, toApiError, usePrefs, useSettings } from "@/core";
 import type { AgentTemplate, HostInfo, ModelPreset, MotionPref, Settings, ThinkingLevel } from "@/core/gen";
 import { coreStore } from "@/core/store/store";
 import { type CustomTheme, isAndroid, useThemeStore } from "@/design";
+import { hashString } from "@/design/lib/hash";
 import { isMac } from "@/design/lib/platform";
-import { MAX_PRESETS } from "@/features/agentRoles/presets";
+import { withThemeName } from "@/design/theme/css";
+import { MAX_PRESET_NAME, MAX_PRESETS } from "@/features/agentRoles/presets";
 import { useBoard } from "@/features/board/boardStore";
 import { STALE_DAYS } from "@/features/cleanup/classify";
 import { useCleanupPrefs } from "@/features/cleanup/store";
-import { mergeShared, setLearning, sharedKey, subscribeWords, wordsNow, type WordsEntry } from "@/features/dictation/dictionary";
+import { mergeShared, setLearning, sharedKey, subscribeWords, surerWord, wordsNow, type WordsEntry } from "@/features/dictation/dictionary";
 import { useMdMode } from "@/features/review/diff/mdMode";
 import { type CardId, type GroupId, useInspectorCards } from "@/features/session/inspector/cards";
 import type { SettingId } from "../catalog";
-import type { Json, SyncSource } from "./engine";
+import { canonical, type Json, type SyncSource } from "./source";
 
 /*
- * What settings sync carries: every setting a person would want the same on all their computers (or all their phones),
- * over the stores that keep them. A setting not named here never leaves its device: hosts and how to sign in to them,
+ * What settings sync carries, over the stores that keep it, and how far: what a person taught, wrote or decided about
+ * their agents is the same on all their devices; how a device looks, alerts and shows things is the same on all their
+ * computers, or all their phones. A setting not named here never leaves its device: hosts and how to sign in to them,
  * the device's name and kind, Tailscale, the microphone and speech models, the browser with its extensions, anything
  * a screen or a graphics card decides (window and column widths, the sidebar and side panels, the Wall, the terminal's
  * renderer), places (the host or page shown last), drafts, and marks of what was seen, dismissed or hidden.
  */
 
+/** Who has the same value of a setting: all of the person's devices, or those of this device's kind. */
+export type Reach = "all" | "kind";
+
 /**
- * Where each of the app's own settings goes. A new one doesn't compile until it is decided here; a synced one is then
- * named in `SCALARS`, or is a list.
+ * How far each of the app's own settings goes. A new one doesn't compile until it is decided here; one that isn't the
+ * device's is then named in `SCALARS`, or is a list.
  */
-export const APP_SETTINGS: Readonly<Record<keyof Settings, "synced" | "device">> = {
-  motion: "synced",
-  motionOnBattery: "synced",
-  motionSaver: "synced",
-  notifyNeeds: "synced",
-  notifyFinished: "synced",
-  notifyErrors: "synced",
-  notifyPresented: "synced",
+export const APP_SETTINGS = {
+  motion: "kind",
+  motionOnBattery: "kind",
+  motionSaver: "kind",
+  notifyNeeds: "kind",
+  notifyFinished: "kind",
+  notifyErrors: "kind",
+  notifyPresented: "kind",
   phoneAlertsSet: "device",
-  notifySound: "synced",
-  quietStart: "synced",
-  quietEnd: "synced",
+  notifySound: "kind",
+  quietStart: "kind",
+  quietEnd: "kind",
   // It keeps a connection open and costs this phone's battery.
   keepPosted: "device",
-  terminalFontSize: "synced",
-  defaultModel: "synced",
-  defaultThinking: "synced",
-  defaultPlan: "synced",
+  terminalFontSize: "kind",
+  defaultModel: "all",
+  defaultThinking: "all",
+  defaultPlan: "all",
   deviceName: "device",
-  mutedAgents: "synced",
-  templates: "synced",
-  autoUpdate: "synced",
-  closeDone: "synced",
-  sharePresence: "synced",
-  idleAfterMin: "synced",
+  // Silenced on the desk, an agent may still be the one to hear about on the way.
+  mutedAgents: "kind",
+  templates: "all",
+  autoUpdate: "kind",
+  closeDone: "all",
+  sharePresence: "kind",
+  idleAfterMin: "kind",
   deviceKind: "device",
-  captureShortcut: "synced",
-  modelPresets: "synced",
-};
+  captureShortcut: "kind",
+  modelPresets: "all",
+} as const satisfies Readonly<Record<keyof Settings, Reach | "device">>;
+
+/** The app's settings that leave their device. */
+type Synced = { [K in keyof Settings]-?: (typeof APP_SETTINGS)[K] extends "device" ? never : K }[keyof Settings];
 
 /** A setting with a value of its own in a store of type `S`. */
 interface Scalar<S> {
   key: string;
+  reach: Reach;
   /** Its row in Settings, where it has one. */
   id?: SettingId;
   read(s: S): Json;
@@ -71,14 +82,15 @@ interface AppScalar extends Scalar<Settings> {
 }
 
 /** An on/off setting; `on`: what it is while nothing is saved for it. */
-function flag(key: keyof Settings & string, id: SettingId, on = false): AppScalar {
-  return { key, id, read: (s) => (s[key] as boolean | undefined) ?? on, change: (v) => (typeof v === "boolean" ? { [key]: v } : null) };
+function flag(key: Synced, id: SettingId, on = false): AppScalar {
+  return { key, reach: APP_SETTINGS[key], id, read: (s) => (s[key] as boolean | undefined) ?? on, change: (v) => (typeof v === "boolean" ? { [key]: v } : null) };
 }
 
 /** A setting that is one of a kind of values; `optional`: or not set. */
-function value(key: keyof Settings & string, id: SettingId, ok: (v: Json) => boolean, optional = false): AppScalar {
+function value(key: Synced, id: SettingId, ok: (v: Json) => boolean, optional = false): AppScalar {
   return {
     key,
+    reach: APP_SETTINGS[key],
     id,
     read: (s) => (s[key] as Json | undefined) ?? null,
     change: (v) => (v === null ? (optional ? { [key]: undefined } : null) : ok(v) ? { [key]: v } : null),
@@ -110,6 +122,7 @@ const SCALARS: readonly AppScalar[] = [
   {
     // Start and end belong together: one device's end never meets another's start.
     key: "quietHours",
+    reach: APP_SETTINGS.quietStart,
     id: "quietHours",
     read: (s) => (s.quietStart && s.quietEnd ? { start: s.quietStart, end: s.quietEnd } : null),
     change: (v) => {
@@ -165,6 +178,30 @@ function mutedParts(key: string): { mark: string; agentId: string } {
   return { mark: key.slice(MUTED.length, at), agentId: key.slice(at + 1) };
 }
 
+/** The most of a device's name that goes into the name of an item. */
+const DEVICE_CHARS = 24;
+
+const clip = (s: string, max: number): string => ([...s].length > max ? `${[...s].slice(0, max - 1).join("").trimEnd()}…` : s);
+
+/**
+ * A device's version of an item that another device has in its own is kept beside that one (`SyncSource.both`). Its id
+ * comes from what it says: the same version is set aside once, whichever devices have it and however often they come
+ * together.
+ */
+function asideId<T extends { id: string }>(prefix: string, { id: _id, ...says }: T): string {
+  const text = canonical(says);
+  return `${prefix}${hashString(text).toString(36)}-${text.length.toString(36)}`;
+}
+
+/** What it is called: "Review (Pixel 9)", and where that is taken, by a version set aside before that went its own way again, "Review (Pixel 9) 2". */
+function asideName(name: string, device: string, max = Number.POSITIVE_INFINITY): string {
+  const tag = ` (${clip(device.trim(), DEVICE_CHARS)})`;
+  const at = name.lastIndexOf(tag);
+  const count = at < 0 ? 0 : name.length === at + tag.length ? 1 : Number(name.slice(at + tag.length)) || 0;
+  const end = count > 0 ? `${tag} ${count + 1}` : tag;
+  return clip(count > 0 ? name.slice(0, at) : name, max - end.length) + end;
+}
+
 const isText = (v: unknown): v is string => typeof v === "string";
 const isTemplate = (v: unknown): v is AgentTemplate => {
   const t = v as Partial<AgentTemplate> | null;
@@ -203,6 +240,8 @@ async function save(patch: Partial<Settings>): Promise<void> {
 
 const appSettings: SyncSource = {
   keys: [...SCALARS.map((x) => x.key), TEMPLATE, PRESET, MUTED],
+  shared: [...SCALARS.filter((x) => x.reach === "all").map((x) => x.key), TEMPLATE, PRESET],
+  unset: Object.fromEntries(SCALARS.map((x) => [x.key, x.read(DEFAULT_SETTINGS)])),
   read() {
     const s = useSettings.getState();
     if (!s.loaded) return null;
@@ -257,6 +296,15 @@ const appSettings: SyncSource = {
     const { mark } = mutedParts(key);
     return [...marks.values()].some((host) => host.mark === mark);
   },
+  both(_key, mine, theirs, device) {
+    if (isTemplate(mine)) {
+      const id = asideId("tpl-", mine);
+      return { value: theirs, beside: [TEMPLATE + id, { ...mine, id, name: asideName(mine.name, device) }] };
+    }
+    if (!isPreset(mine)) return { value: theirs };
+    const id = asideId("mp-", mine);
+    return { value: theirs, beside: [PRESET + id, { ...mine, id, name: asideName(mine.name, device, MAX_PRESET_NAME) }] };
+  },
 };
 
 // ───────────────────────────── the page's own ─────────────────────────────
@@ -267,10 +315,15 @@ interface StoreScalar<S> extends Scalar<S> {
 }
 
 /** A store of the page with a few settings among what it holds. */
-function pageStore<S>(store: { getState(): S; subscribe(cb: () => void): () => void }, scalars: readonly StoreScalar<S>[]): SyncSource & { scalars: readonly Scalar<S>[] } {
+function pageStore<S>(
+  store: { getState(): S; getInitialState(): S; subscribe(cb: () => void): () => void },
+  scalars: readonly StoreScalar<S>[],
+): SyncSource & { scalars: readonly Scalar<S>[] } {
   return {
     scalars,
     keys: scalars.map((x) => x.key),
+    shared: scalars.filter((x) => x.reach === "all").map((x) => x.key),
+    unset: Object.fromEntries(scalars.map((x) => [x.key, x.read(store.getInitialState())])),
     read: () => Object.fromEntries(scalars.map((x) => [x.key, x.read(store.getState())])),
     write(values) {
       for (const x of scalars) if (x.key in values) x.write(values[x.key] ?? null, store.getState());
@@ -280,19 +333,20 @@ function pageStore<S>(store: { getState(): S; subscribe(cb: () => void): () => v
 }
 
 const prefs = pageStore(usePrefs, [
-  { key: "hints", id: "hints", read: (s) => s.hints, write: (v, s) => typeof v === "boolean" && s.setHints(v) },
-  { key: "aiNaming", id: "aiNaming", read: (s) => s.aiNaming, write: (v, s) => typeof v === "boolean" && s.setAiNaming(v) },
-  { key: "rambler", id: "rambler", read: (s) => s.rambler, write: (v, s) => typeof v === "boolean" && s.setRambler(v) },
-  { key: "ramblerRole", id: "ramblerModel", read: (s) => s.ramblerRole, write: (v, s) => (v === "tiny" || v === "smol" || v === "default") && s.setRamblerRole(v) },
+  // A phone's explain what a computer's don't: a swipe, a long press.
+  { key: "hints", reach: "kind", id: "hints", read: (s) => s.hints, write: (v, s) => typeof v === "boolean" && s.setHints(v) },
+  { key: "aiNaming", reach: "all", id: "aiNaming", read: (s) => s.aiNaming, write: (v, s) => typeof v === "boolean" && s.setAiNaming(v) },
+  { key: "rambler", reach: "all", id: "rambler", read: (s) => s.rambler, write: (v, s) => typeof v === "boolean" && s.setRambler(v) },
+  { key: "ramblerRole", reach: "all", id: "ramblerModel", read: (s) => s.ramblerRole, write: (v, s) => (v === "tiny" || v === "smol" || v === "default") && s.setRamblerRole(v) },
 ]);
 
-const board = pageStore(useBoard, [{ key: "boardSort", read: (s) => s.sort, write: (v, s) => (v === "lane" || v === "project" || v === "created") && s.setSort(v) }]);
+const board = pageStore(useBoard, [{ key: "boardSort", reach: "kind", read: (s) => s.sort, write: (v, s) => (v === "lane" || v === "project" || v === "created") && s.setSort(v) }]);
 
-const review = pageStore(useMdMode, [{ key: "reviewMarkdown", read: (s) => s.mode, write: (v, s) => (v === "diff" || v === "rendered") && s.setMode(v) }]);
+const review = pageStore(useMdMode, [{ key: "reviewMarkdown", reach: "kind", read: (s) => s.mode, write: (v, s) => (v === "diff" || v === "rendered") && s.setMode(v) }]);
 
 const cleanup = pageStore(useCleanupPrefs, [
-  { key: "cleanupStaleDays", read: (s) => s.staleDays, write: (v, s) => STALE_DAYS.some((d) => d === v) && s.setStaleDays(v as number) },
-  { key: "cleanupGroupBy", read: (s) => s.groupBy, write: (v, s) => (v === "agent" || v === "repo") && s.setGroupBy(v) },
+  { key: "cleanupStaleDays", reach: "all", read: (s) => s.staleDays, write: (v, s) => STALE_DAYS.some((d) => d === v) && s.setStaleDays(v as number) },
+  { key: "cleanupGroupBy", reach: "all", read: (s) => s.groupBy, write: (v, s) => (v === "agent" || v === "repo") && s.setGroupBy(v) },
 ]);
 
 const CARD = "card:";
@@ -301,6 +355,7 @@ const GROUP = "cardGroup:";
 /** A session's cards: which are collapsed, and which of their groups are open. */
 const cards: SyncSource = {
   keys: [CARD, GROUP],
+  shared: [],
   read() {
     const { collapsed, groupsOpen } = useInspectorCards.getState();
     const all = [...Object.keys(collapsed).map((id) => CARD + id), ...Object.keys(groupsOpen).map((id) => GROUP + id)];
@@ -324,38 +379,61 @@ const isTheme = (v: unknown): v is CustomTheme => {
   return typeof t === "object" && t !== null && isText(t.id) && t.id.startsWith("custom-") && isText(t.name) && isText(t.css) && isText(t.base) && typeof t.updatedAt === "number";
 };
 
-/** The theme in use (a custom one with the CSS that was kept) and the person's own themes. One on trial isn't in use yet. */
+/** The id under which a version of a theme is kept beside another; when it was saved says nothing about it. */
+const themeAsideId = (t: CustomTheme): string => asideId("custom-", { ...t, updatedAt: 0 });
+
+/**
+ * The theme in use (a custom one with the CSS that was kept) and the person's own themes, which all their devices have: a
+ * theme is chosen for a screen, but made once. One on trial isn't in use yet.
+ */
 const themes: SyncSource = {
   keys: [THEME, CUSTOM],
+  shared: [CUSTOM],
   read() {
     const { active, activeCss, custom } = useThemeStore.getState();
     return { [THEME]: { id: active, css: activeCss }, ...Object.fromEntries(custom.map((t) => [CUSTOM + t.id, t])) };
   },
   write(values) {
-    const active = values[THEME] as { id?: unknown; css?: unknown } | null | undefined;
+    const chosen = values[THEME] as { id?: unknown; css?: unknown } | null | undefined;
     const own = Object.entries(values).filter(([key]) => key.startsWith(CUSTOM));
-    useThemeStore.getState().adopt({
+    const { active, activeCss, custom, adopt } = useThemeStore.getState();
+    // Another device's version takes the place of the theme in use: this one's, which is set aside, stays in use.
+    const inUse = custom.find((t) => t.id === active);
+    const aside = inUse && values[CUSTOM + themeAsideId(inUse)];
+    adopt({
       custom: own.map(([, v]) => v).filter(isTheme),
       gone: own.filter(([, v]) => v === null).map(([key]) => key.slice(CUSTOM.length)),
-      ...(isText(active?.id) ? { active: { id: active.id, ...(isText(active.css) ? { css: active.css } : {}) } } : {}),
+      ...(isText(chosen?.id)
+        ? { active: { id: chosen.id, ...(isText(chosen.css) ? { css: chosen.css } : {}) } }
+        : isTheme(aside)
+          ? { active: { id: aside.id, css: activeCss === inUse?.css ? aside.css : activeCss } }
+          : {}),
     });
   },
   subscribe: (changed) => useThemeStore.subscribe(changed),
+  both(_key, mine, theirs, device) {
+    if (!isTheme(mine)) return { value: theirs };
+    const id = themeAsideId(mine);
+    if (isTheme(theirs) && themeAsideId(theirs) === id) return { value: theirs };
+    const name = asideName(mine.name, device);
+    // Its CSS names it too.
+    return { value: theirs, beside: [CUSTOM + id, { ...mine, id, name, css: withThemeName(mine.css, name) }] };
+  },
 };
 
 const LEARN = "learnWords";
 
 /** What the other devices get of an entry: not how often and when it was used here, which every dictation changes. */
-const shared = new WeakMap<WordsEntry, Json>();
-function sharedOf(e: WordsEntry): Json {
-  let v = shared.get(e);
+const told = new WeakMap<WordsEntry, Json>();
+function toldOf(e: WordsEntry): Json {
+  let v = told.get(e);
   if (v === undefined) {
     const { at: _at, ...said } = e;
     if (said.kind === "word") {
       const { used: _used, ...word } = said;
       v = word;
     } else v = said;
-    shared.set(e, v);
+    told.set(e, v);
   }
   return v;
 }
@@ -363,31 +441,43 @@ function sharedOf(e: WordsEntry): Json {
 /** The person's words for dictation, and whether it learns new ones. */
 const words: SyncSource = {
   keys: [LEARN, "word:", "keep:"],
+  shared: [LEARN, "word:", "keep:"],
+  unset: { [LEARN]: true },
   read() {
     const { learn, entries } = wordsNow();
-    return { [LEARN]: learn, ...Object.fromEntries(entries.map((e) => [sharedKey(e), sharedOf(e)])) };
+    return { [LEARN]: learn, ...Object.fromEntries(entries.map((e) => [sharedKey(e), toldOf(e)])) };
   },
-  write({ [LEARN]: learn, ...entries }) {
+  write({ [LEARN]: learn, ...entries }, at) {
     if (typeof learn === "boolean") setLearning(learn);
     const all = Object.entries(entries);
     if (all.length > 0)
       mergeShared(
-        all.flatMap(([, v]) => (v === null ? [] : [v])),
+        all.flatMap(([key, v]) => (v === null ? [] : [{ entry: v, at: at(key) }])),
         all.flatMap(([key, v]) => (v === null ? [key] : [])),
       );
   },
   subscribe: subscribeWords,
+  letGo: (key) => wordsNow().letGo?.includes(key) ?? false,
+  both: (_key, mine, theirs) => ({ value: surerWord(mine, theirs) ?? theirs }),
 };
 
 /** Everything that syncs. */
 export const SOURCES: readonly SyncSource[] = [appSettings, prefs, themes, words, board, review, cleanup, cards];
 
-const IDS: ReadonlySet<SettingId> = new Set([
-  ...[...SCALARS, ...prefs.scalars].flatMap((x) => x.id ?? []),
-  ...(["theme", "templates", "modelPresets", "mutedAgents", "yourWords", "learnWords"] as const),
-]);
+const REACH: Readonly<Partial<Record<SettingId, Reach>>> = {
+  ...Object.fromEntries([...SCALARS, ...prefs.scalars].flatMap((x) => (x.id ? [[x.id, x.reach]] : []))),
+  theme: "kind",
+  mutedAgents: APP_SETTINGS.mutedAgents,
+  templates: APP_SETTINGS.templates,
+  modelPresets: APP_SETTINGS.modelPresets,
+  yourWords: "all",
+  learnWords: "all",
+};
 
-/** Whether sync carries this setting of the catalog. */
-export function isSynced(id: SettingId): boolean {
-  return IDS.has(id);
+/** Who has the same value of this setting of the catalog while this device shares `sets`; null: it stays on the device. */
+export function reachOf(id: SettingId, sets: { shared: boolean; own: boolean }): Reach | null {
+  const reach = REACH[id];
+  // Until its host can keep what all devices share, that goes with the rest.
+  if (reach === "all" && sets.shared) return "all";
+  return reach && sets.own ? "kind" : null;
 }

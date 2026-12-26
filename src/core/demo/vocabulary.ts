@@ -17,7 +17,7 @@ export function demoVocabulary(items: readonly TranscriptItem[]): Vocabulary {
   for (const it of [...items].reverse()) {
     if (it.kind === "tool") {
       const path = (it.args as { path?: unknown } | null)?.path;
-      if (typeof path === "string" && !path.startsWith("/") && !files.includes(path)) files.push(path.replace(/:[\d,+-]+$/, ""));
+      if (typeof path === "string" && !/^\/|:\/\//.test(path) && !files.includes(path)) files.push(path.replace(/:[\d,+-]+$/, ""));
     }
     const text = it.kind === "user" || it.kind === "assistant" ? it.text : "";
     for (const m of text.matchAll(IDENTIFIER)) if (!symbols.includes(m[0])) symbols.push(m[0]);

@@ -17,6 +17,7 @@ use crate::agentcfg::Store;
 use crate::ops::git::{self, git, git_remote};
 use crate::ops::Ctx;
 use crate::state::persist::ParkedRecord;
+use crate::util::bytes;
 
 const QUICK: Duration = Duration::from_secs(10);
 /// Fetching the agent's branch during the preflight (the remote's state decides what to push).
@@ -261,21 +262,6 @@ pub fn session_issues(name: &str, file: Option<&str>, stats: &std::io::Result<Se
         )],
         Ok(_) => Vec::new(),
     }
-}
-
-/// `12.3 MB`.
-pub fn bytes(n: u64) -> String {
-    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    if n < 1024 {
-        return format!("{n} B");
-    }
-    let mut v = n as f64 / 1024.0;
-    let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if v >= 100.0 { format!("{v:.0} {}", UNITS[u]) } else { format!("{v:.1} {}", UNITS[u]) }
 }
 
 // ───────────────────────────── the code ─────────────────────────────

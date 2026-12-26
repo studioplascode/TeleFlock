@@ -1,16 +1,18 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ArrowRight, Check, GitBranch, LayoutDashboard, Plus, RotateCcw, ShieldAlert, Sparkles, Split, Trash2, Trophy, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { draftKey, drafts, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useHosts, useSettings } from "@/core";
+import { draftKey, drafts, suggestBranch, useAiNaming, useAiSuggestion, useDraft, useDraftState, useHostIds, useHostState, useSettings } from "@/core";
 import type { AgentSpec, AgentTemplate, AutoAnswer, ThinkingLevel } from "@/core/gen";
 import { THINKING_LEVELS } from "@/features/ompSettings/model";
-import { Button, Chip, Field, IconButton, Input, Select, type SelectOption, SegmentedControl, Shimmer, Switch, Textarea, cn, spring, useIsMobile } from "@/design";
+import { Button, Chip, Field, IconButton, Input, Kbd, Select, type SelectOption, Shimmer, Switch, Textarea, cn, spring, useIsMobile } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { ACTIONS } from "@/features/shell/vocab";
 import { AgentRolesSection, rolesSummaryChip } from "@/features/agentRoles/AgentRolesSection";
 import { ModelPresetsSection } from "@/features/agentRoles/ModelPresets";
 import { hostTakesRoles, launchMainText, launchOverrides, overridesSummary } from "@/features/agentRoles/roles";
 import { hostDecides, specAutoAnswer } from "@/features/autoAnswer/format";
 import { AutoAnswerSection, autoAnswerChip } from "@/features/autoAnswer/PolicyEditor";
+import { HostSegments } from "@/features/hosts/HostSegments";
 import { AgentOptions } from "../workspace/shared/AgentOptions";
 import { AiMark } from "../workspace/shared/ai";
 import { useModelCatalog } from "../workspace/shared/AgentFields";
@@ -25,6 +27,7 @@ import { templateSummary } from "../workspace/shared/templates";
 import { slugFromPrompt, slugify } from "../workspace/shared/slug";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
+import { useWizardKey } from "../workspace/shared/useWizardKey";
 import { baseOptions, baseParam, fetchPreview, shownBase } from "./base";
 import { BEST, bestOfLine, judgeName } from "./bestOf";
 import { type BestState, cancelBest, compareRunning, type FanOutSent, joinsOf, launchFanOut, MIN_VARIANTS, openFanOut, registerBest, retryFanOut, type Row, type RowPhase } from "./fanOutLaunch";
@@ -114,7 +117,6 @@ function FanOut({
 }) {
   const mobile = useIsMobile();
   const hostIds = useHostIds();
-  const profiles = useHosts((s) => s.profiles);
   const templates = useSettings((s) => s.templates);
   // A task handed over is another one, unless it is the one on its way.
   const back = useLaunchBack<FanOutSent, null>(
@@ -285,6 +287,7 @@ function FanOut({
     dropLaunch(slot);
     openFanOut(sent.slug);
   };
+  useWizardKey(open, launch ? done && ok > 0 : (valid[step] ?? false), launch ? openBoard : step === 0 ? () => setStep(1) : start);
   // All good: hold the finished state for a beat (the best of registered too), then land on the board filtered to the
   // siblings. Keyed on the outcome only, so host-state patches arriving meanwhile don't restart the timer.
   const landing = open && allRunning && bestSettled;
@@ -353,7 +356,7 @@ function FanOut({
   ];
   const modelOptions: SelectOption[] = [
     { value: DEFAULT, label: "Host default", icon: <Sparkles /> },
-    ...(catalog?.models ?? []).map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider })),
+    ...(catalog?.models ?? []).map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) })),
   ];
   const thinkingOptions: SelectOption[] = [{ value: DEFAULT, label: "Default" }, ...THINKING_LEVELS.map((l) => ({ value: l, label: l }))];
   const baseChoices = baseOptions(branches.data);
@@ -389,6 +392,12 @@ function FanOut({
         </Button>
       )}
       {!mobile && <span className="flex-1" />}
+      {!mobile && (
+        <span className="flex items-center gap-1 text-2xs text-mute-2" aria-hidden>
+          <Kbd>Ctrl</Kbd>
+          <Kbd>Enter</Kbd>
+        </span>
+      )}
       {!launch ? (
         step === 0 ? (
           <Button variant="primary" trailing={<ArrowRight />} disabled={!valid[0]} onClick={() => setStep(1)} className={mobile ? "flex-1" : undefined}>
@@ -416,6 +425,7 @@ function FanOut({
 
   return (
     <ResponsiveDialog
+      wizard
       open={open}
       onOpenChange={(o) => !o && onClose()}
       title="Fan out"
@@ -431,18 +441,13 @@ function FanOut({
           <motion.div key={step} initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: -24 }} transition={spring.smooth} className="flex flex-col gap-4">
             {step === 0 && hostId && (
               <>
-                {hostIds.length > 1 && (
-                  <SegmentedControl
-                    size="sm"
-                    value={hostId}
-                    onValueChange={(id) => {
-                      setHostId(id);
-                      setRepo(null);
-                    }}
-                    options={hostIds.map((id) => ({ value: id, label: profiles.find((p) => p.id === id)?.name ?? id }))}
-                    aria-label="Host"
-                  />
-                )}
+                <HostSegments
+                  value={hostId}
+                  onPick={(id) => {
+                    setHostId(id);
+                    setRepo(null);
+                  }}
+                />
                 <FolderBrowser
                   key={hostId}
                   hostId={hostId}

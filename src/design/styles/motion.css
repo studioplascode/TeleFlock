@@ -9,6 +9,8 @@
  * - html[data-active="false"] (window hidden or unfocused, any level): every loop pauses in place.
  * No permanent `will-change`: a running animation promotes its element by itself, and a promoted
  * layer that sits still only costs GPU memory and compositing work.
+ * Nor an IntersectionObserver that stays on: with one, a transform loop is drawn by the main thread
+ * at every refresh (see `lib/inView.ts`).
  */
 
 @keyframes tf-spin { to { transform: rotate(360deg); } }
@@ -497,7 +499,8 @@ html[data-motion="reduced"] .tf-sky__bird path { animation: none; }
 
 
 .tf-pop[data-state="open"], .tf-pop[data-state="delayed-open"], .tf-pop[data-state="instant-open"] { animation: tf-pop-in 0.3s var(--ease-spring); transform-origin: var(--radix-popper-transform-origin, center); }
-.tf-pop[data-state="closed"] { animation: tf-pop-out 0.14s ease-in forwards; }
+/* on its way out it is out of the pointer's reach: a menu item takes the focus from whatever the pick just opened */
+.tf-pop[data-state="closed"] { animation: tf-pop-out 0.14s ease-in forwards; pointer-events: none; }
 .tf-fade[data-state="open"] { animation: tf-fade-in 0.25s ease-out; }
 .tf-fade[data-state="closed"] { animation: tf-fade-out 0.18s ease-in forwards; }
 .tf-dialog[data-state="open"] { animation: tf-dialog-in 0.42s var(--ease-spring); }

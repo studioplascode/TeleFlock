@@ -2,7 +2,7 @@ import { type AgentView, tightestWindow, windowsForModel } from "@/core";
 import type { AccountLimits, HostInfo, HostKind, LimitAccount, NeedsYou, PrInfo } from "@/core/gen";
 import type { PowerSnapshot } from "@/design";
 import { currentCountdown } from "@/features/autoAnswer/format";
-import { PROVIDER_NAMES, windowLabel } from "@/features/usage/limitsUi";
+import { limitsProvider, windowLabel } from "@/features/usage/limitsUi";
 
 /*
  * Before you go (architecture §6.35): the stalls TeleFlock can foresee for the night from what it
@@ -120,8 +120,11 @@ export function promptFate(a: AgentView, away: boolean, hostHasAway: boolean, no
   return { fate: "declined", why: "nobody could be reached", at: now + left };
 }
 
-/** A provider's limit runs out for `agents` before it resets (all its accounts that serve them), within the night. */
-function limitStalls(hosts: ForecastHost[], now: number, until: number): Extract<Stall, { kind: "limit" }>[] {
+/** A limit that stops the agents drawing on it until it resets. */
+export type LimitStall = Extract<Stall, { kind: "limit" }>;
+
+/** A provider's limit runs out for `agents` before it resets (all its accounts that serve them), by `until`. */
+export function limitStalls(hosts: readonly { hostId: string; online: boolean; agents: readonly AgentView[]; limits?: AccountLimits }[], now: number, until: number): LimitStall[] {
   interface AgentOut {
     key: string;
     hostId: string;
@@ -174,7 +177,7 @@ function limitStalls(hosts: ForecastHost[], now: number, until: number): Extract
       kind: "limit" as const,
       id: `limit:${provider}`,
       provider,
-      name: PROVIDER_NAMES[provider] ?? provider,
+      name: limitsProvider(provider),
       window: first.window,
       outAt: first.outAt,
       resetAt: first.resetAt,

@@ -30,7 +30,8 @@ export function UsageView(): JSX.Element;
   Today tile (`useTodayUsage` in `BentoRow.tsx`) and this page's Today tile use it, so they always agree.
 
 **Page.** Today (live chip while live spend is not indexed yet, hourly mini bars, $/h pace on the device's day) and
-limits; per-host freshness (synced N min ago, syncing, first indexing, offline/last report, sync failed); range
+limits; per-host freshness (synced N min ago, syncing, first indexing, connecting, offline/last report, sync failed); where no
+host in view has sent a figure and none is connected, what it waits for (`NothingYet`), never zeros or "no limits"; range
 control (7/30/90 days/all) and a refresh that asks every host to sync now; headline cards (spend, requests and
 error rate, cache hit rate and savings, agent time); spend per day (grouped into bars of several days on long
 ranges; today's bar is the Today figure); streak + 18-week calendar; models; who spent it; projects; tools; hour of
@@ -39,7 +40,8 @@ read N/A. Values jump (no springs on bars): calm by default (architecture §6.3)
 column with the range control above the freshness line and a 14-week calendar.
 
 **Limits** (`LimitsSection.tsx`, `host.limits`). One tile per account (merged across hosts by key, newest report
-wins): per window the % left, the reset countdown, the pace in %/h (tooltip: "Pace of the last 5 minutes"), and
+wins): per window the % left ("107% used" past the limit) and what is used or left in the provider's own unit
+("0.35 / 1 kWh", "$12.40 left"), the reset countdown, the pace in %/h (tooltip: "Pace of the last 5 minutes"), and
 `describePace`'s sentence ("At the last 5 minutes' pace you run out in ~40m (2h before it resets)", "At the last
 3 hours' pace it resets before you run out (~64% used at reset)", "No consumption in the last hour · …"); the
 striped bar is the projected use at reset. The pace (`paceFromSamples` in `src/core/limits.ts`) is the newest

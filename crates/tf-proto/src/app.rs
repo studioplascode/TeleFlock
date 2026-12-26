@@ -384,8 +384,8 @@ wire_enum! {
         /// screen was opened. The install resumes when the user comes back.
         NeedsPermission,
         /// Desktop: an update found by an automatic check is downloaded and verified, and waits
-        /// for the user ("Restart now", or "Install" when `needs_password`) or for the window to
-        /// leave the front (then it installs and restarts by itself).
+        /// for the user ("Restart now", or "Install" when `needs_password`) or until nobody is at
+        /// the computer (then it installs and restarts by itself).
         Ready,
         Error,
     }
@@ -441,8 +441,9 @@ pub enum AppEvent {
     Notify {
         host_id: String,
         notification: Notification,
-        /// `false`: the host routed it to another device in use; list it without a toast, sound
-        /// or haptic. `true` again (same id) when it escalates to this device. Absent: alert.
+        /// `false`: the host routed it to another device in use, or it came while this app was not
+        /// connected; list it without a toast, sound or haptic. `true` again (same id) when this
+        /// device is to alert for it after all. Absent: alert.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         alert: Option<bool>,
@@ -488,6 +489,9 @@ pub enum AppEvent {
     /// `Notification::presented`): the frontend opens the agent's session and shows the document
     /// (`name`: the snapshot's `session.artifact` name, kind `local`).
     OpenPresented { host_id: String, agent_id: String, name: String },
+    /// A reply typed into an OS notification didn't reach its agent: the frontend keeps `text` in
+    /// the agent's composer draft, below what is typed there.
+    KeepReply { host_id: String, agent_id: String, text: String },
     /// Tray / notification "Answer next": the frontend opens the Answer-next HUD.
     AnswerNext,
     /// Tray "Before you go…": the frontend opens the Before you go sheet (what could stall while

@@ -160,7 +160,7 @@ mod tests {
         let act = |id: &str, label: &str, cancel: bool| NotifyAction {
             id: id.into(),
             label: label.into(),
-            answer: Some(Answer { choices: vec![], text: None, cancel, chat: false, back: false, skip: false, finish: false, decline: false }),
+            answer: Some(Answer { choices: vec![], text: None, cancel, chat: false, back: false, skip: false, finish: false, decline: false, note: None }),
         };
         let n = notification(vec![act("a", "Allow", false), act("d", "Deny", true), act("x", "No thanks", false), act("y", "Extra", false)]);
         let p = present(Some(&h), &n, NotifyStyle { sound: true, silent: false, reply: true });

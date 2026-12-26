@@ -3,18 +3,22 @@ import { agentKey, parseAgentKey } from "../keys";
 import { type Expected, layAgent, layMeta, stillExpected } from "./expected";
 import { agentGone, agentSeen, dropPruned, newlyPruned, noteSuccessor } from "./lifecycle";
 import {
+  type AgentBeat,
   type AgentView,
   type CoreEvent,
   type CoreState,
   type Effect,
   emptySession,
+  type HeldAgent,
   type HostNotification,
   type SessionEntry,
 } from "./state";
+import { share } from "./share";
 import { Tx } from "./tx";
 
 const MAX_NOTIFICATIONS = 200;
-const MAX_ACTIVITY = 500;
+/** Activity events kept per host: as many as tf-hostd keeps, so all it has can be paged in. */
+const MAX_ACTIVITY = 1000;
 
 export interface ReduceResult {
   state: CoreState;
@@ -24,7 +28,9 @@ export interface ReduceResult {
 /**
  * Applies a batch of events in order and returns the next state with structural sharing:
  * untouched hosts, agents, sessions and transcript rows keep their identity, so fine-grained
- * selectors only re-render what changed. `now` dates parked agents leaving (resume following).
+ * selectors only re-render what changed. An agent's beat (`AgentBeat`) is kept apart, so an event that
+ * moves nothing else leaves the agent and its host as they are. `now` dates parked agents leaving
+ * (resume following).
  */
 export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now = Date.now()): ReduceResult {
   const tx = new Tx();
@@ -39,6 +45,8 @@ export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now 
     switch (e.type) {
       case "profiles": {
         const d = draft();
+        const kept = new Set(e.profiles.map((p) => p.id));
+        for (const p of d.profiles) if (!kept.has(p.id)) forgetHost(tx, d, p.id);
         d.profiles = e.profiles;
         d.profilesLoaded = true;
         break;
@@ -66,6 +74,8 @@ export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now 
         break;
       case "$stateGet": {
         const rev = s.hosts[e.hostId]?.rev ?? null;
+        // Newer state came while the answer was on its way.
+        if (rev !== e.asked) break;
         replaceHost(tx, draft(), e.hostId, e.state, rev, effects, now);
         break;
       }
@@ -84,6 +94,7 @@ export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now 
       }
       case "session":
         applySession(tx, draft, e.hostId, e.agentId, e.ev);
+        if (e.ev.k === "ended") relinkIfMoved(s, e.hostId, e.agentId, effects);
         break;
       case "$sessionLoading": {
         const key = agentKey(e.hostId, e.agentId);
@@ -173,15 +184,14 @@ export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now 
         d.activity = tx.own(d.activity);
         const cur = d.activity[e.hostId];
         const incoming = e.page.events.map((ev) => ({ ...ev, hostId: e.hostId }));
-        let events = incoming;
-        if (cur && e.append) {
-          const seen = new Set(cur.events.map((ev) => ev.id));
-          events = cur.events.concat(incoming.filter((ev) => !seen.has(ev.id)));
-        }
+        const seen = new Set(cur?.events.map((ev) => ev.id));
+        // A newest page that doesn't reach what is loaded leaves a hole nothing would fill: start over from it.
+        const joins = cur !== undefined && (e.older || !e.page.hasMore || incoming.some((ev) => seen.has(ev.id)));
+        const events = joins ? cur.events.concat(incoming.filter((ev) => !seen.has(ev.id))) : incoming;
         events.sort((a, b) => b.at - a.at);
         d.activity[e.hostId] = {
           events: events.slice(0, MAX_ACTIVITY),
-          hasMore: e.page.hasMore,
+          hasMore: (joins && !e.older ? cur.hasMore : e.page.hasMore) && events.length < MAX_ACTIVITY,
           loaded: true,
         };
         break;
@@ -229,13 +239,31 @@ export function reduceEvents(prev: CoreState, events: readonly CoreEvent[], now 
   return { state: s, effects };
 }
 
-function sameAgent(a: Agent, b: AgentView): boolean {
-  // Agents are small; a JSON comparison keeps identity across full snapshots.
-  const { hostId: _h, key: _k, ...rest } = b;
-  return JSON.stringify(a) === JSON.stringify(rest);
+/** A host the user removed: nothing of it stays. */
+function forgetHost(tx: Tx, d: CoreState, hostId: string): void {
+  d.hosts = tx.own(d.hosts);
+  delete d.hosts[hostId];
+  d.status = tx.own(d.status);
+  delete d.status[hostId];
+  d.activity = tx.own(d.activity);
+  delete d.activity[hostId];
+  d.agents = tx.own(d.agents);
+  d.beats = tx.own(d.beats);
+  d.expected = tx.own(d.expected);
+  d.sessions = tx.own(d.sessions);
+  for (const map of [d.agents, d.beats, d.expected, d.sessions]) {
+    for (const key of Object.keys(map)) if (key.startsWith(`${hostId}::`)) delete map[key];
+  }
+  d.notifications = d.notifications.filter((n) => n.hostId !== hostId);
 }
 
-function viewOf(hostId: string, a: Agent, expected?: Expected[]): AgentView {
+/** An agent as its host sent it, taken apart: the agent (`before` itself when nothing of it changed) and its beat. */
+function apart({ live, ...rest }: Agent, before: HeldAgent | undefined): { agent: HeldAgent; beat: AgentBeat } {
+  const { lastEventAt, tps, tpsSplit, ...still } = live;
+  return { agent: share<HeldAgent>(before, { ...rest, live: still }), beat: { lastEventAt, tps, tpsSplit } };
+}
+
+function viewOf(hostId: string, a: HeldAgent, expected?: Expected[]): AgentView {
   return { ...layAgent(a, expected), hostId, key: agentKey(hostId, a.id) };
 }
 
@@ -268,20 +296,28 @@ function replaceHost(
   now: number,
 ): void {
   d.hosts = tx.own(d.hosts);
-  const pruned = newlyPruned(d.hosts[hostId]?.state.info.pruned, state.info.pruned);
-  d.hosts[hostId] = { rev, state };
+  const before = d.hosts[hostId]?.state;
+  const pruned = newlyPruned(before?.info.pruned, state.info.pruned);
   d.agents = tx.own(d.agents);
+  d.beats = tx.own(d.beats);
+  const agents = state.agents.map((a) => {
+    const key = agentKey(hostId, a.id);
+    const { agent, beat } = apart(a, before?.agents.find((x) => x.id === a.id));
+    d.beats[key] = share(d.beats[key], beat);
+    return agent;
+  });
+  d.hosts[hostId] = { rev, state: { ...state, agents } };
   const prefix = `${hostId}::`;
   const keep = new Set<string>();
   let lanesChanged = false;
-  for (const a of state.agents) {
+  for (const a of agents) {
     const key = agentKey(hostId, a.id);
     keep.add(key);
     const old = d.agents[key];
     const expected = d.expected[key];
-    if (old && !expected && sameAgent(a, old)) continue;
+    if (old && !expected && before?.agents.includes(a)) continue;
     if (!old || old.column !== a.column) lanesChanged = true;
-    relinkIfLive(d, hostId, old, a, effects);
+    relinkIfLive(tx, d, hostId, old, a, effects);
     if (expected) expectNow(tx, d, key, expected);
     else d.agents[key] = viewOf(hostId, a);
     agentSeen(tx, d, hostId, a, now);
@@ -290,6 +326,7 @@ function replaceHost(
     const old = d.agents[key];
     if (old && key.startsWith(prefix) && !keep.has(key)) {
       delete d.agents[key];
+      delete d.beats[key];
       if (key in d.expected) expectNow(tx, d, key, []);
       agentGone(tx, d, old, now);
       lanesChanged = true;
@@ -299,10 +336,32 @@ function replaceHost(
   if (lanesChanged) effects.push({ kind: "lanes", hostId });
 }
 
-/** An open session that failed (e.g. hostd restarted before it rejoined the room) reopens once the link is live. */
-function relinkIfLive(d: CoreState, hostId: string, old: AgentView | undefined, next: Agent, effects: Effect[]): void {
-  if (next.omp?.link !== "live" || old?.omp?.link === "live") return;
-  if (d.sessions[agentKey(hostId, next.id)]?.status === "error") effects.push({ kind: "relink", hostId, agentId: next.id });
+/**
+ * An open session that failed or ended (tf-hostd restarted before it rejoined the room, omp moved to another session)
+ * opens again once the agent's link is live, or serves another session. It loads from this change on, so what shows
+ * never says that an agent which is back has ended. So does one opened while its agent had ended or was parked: its
+ * rows stay on show meanwhile, but nothing kept them current.
+ */
+function relinkIfLive(tx: Tx, d: CoreState, hostId: string, old: AgentView | undefined, next: HeldAgent, effects: Effect[]): void {
+  if (next.omp?.link !== "live" || (old?.omp?.link === "live" && old.omp.sessionId === next.omp.sessionId)) return;
+  const key = agentKey(hostId, next.id);
+  const sess = d.sessions[key];
+  if (!sess || sess.status === "loading") return;
+  if (sess.status === "live") {
+    if (!old || old.omp?.link === "live") return;
+  } else {
+    d.sessions = tx.own(d.sessions);
+    d.sessions[key] = { ...sess, status: "loading", error: undefined };
+  }
+  effects.push({ kind: "relink", hostId, agentId: next.id });
+}
+
+/** The same for an end that comes after the board already named the agent's next session. */
+function relinkIfMoved(s: CoreState, hostId: string, agentId: string, effects: Effect[]): void {
+  const key = agentKey(hostId, agentId);
+  const omp = s.agents[key]?.omp;
+  const ended = s.sessions[key]?.meta?.sessionId;
+  if (omp?.link === "live" && omp.sessionId !== undefined && ended !== undefined && omp.sessionId !== ended) effects.push({ kind: "relink", hostId, agentId });
 }
 
 function upsertById<T extends { id: string }>(list: T[], id: string, value: T | null): T[] {
@@ -321,43 +380,51 @@ function applyPatch(tx: Tx, d: CoreState, hostId: string, rev: number, ops: Stat
   const entry = tx.own(prevEntry);
   d.hosts[hostId] = entry;
   entry.rev = rev;
-  const st = tx.own(entry.state);
-  entry.state = st;
+  /** The host's state to change: a patch that only moves beats never asks for it, and the state stays the same object. */
+  const own = () => (entry.state = tx.own(entry.state));
   for (const op of ops) {
     switch (op.op) {
       case "info":
-        dropPruned(tx, d, hostId, newlyPruned(st.info.pruned, op.info.pruned));
-        st.info = op.info;
+        dropPruned(tx, d, hostId, newlyPruned(entry.state.info.pruned, op.info.pruned));
+        own().info = op.info;
         break;
       case "health":
-        st.health = op.health;
+        own().health = op.health;
         break;
       case "usage":
-        st.usage = op.usage;
+        own().usage = op.usage;
         break;
       case "workspace":
-        st.workspaces = upsertById(st.workspaces, op.id, op.value);
+        own().workspaces = upsertById(entry.state.workspaces, op.id, op.value);
         break;
       case "agent": {
-        st.agents = upsertById(st.agents, op.id, op.value);
-        d.agents = tx.own(d.agents);
         const key = agentKey(hostId, op.id);
         const old = d.agents[key];
+        d.beats = tx.own(d.beats);
         if (op.value === null) {
+          own().agents = upsertById(entry.state.agents, op.id, null);
+          delete d.beats[key];
           if (old) {
+            d.agents = tx.own(d.agents);
             delete d.agents[key];
             if (key in d.expected) expectNow(tx, d, key, []);
             agentGone(tx, d, old, now);
             effects.push({ kind: "lanes", hostId });
           }
-        } else {
-          if (!old || old.column !== op.value.column) effects.push({ kind: "lanes", hostId });
-          relinkIfLive(d, hostId, old, op.value, effects);
-          const expected = d.expected[key];
-          if (expected) expectNow(tx, d, key, expected);
-          else d.agents[key] = viewOf(hostId, op.value);
-          agentSeen(tx, d, hostId, op.value, now);
+          break;
         }
+        const before = entry.state.agents.find((a) => a.id === op.id);
+        const { agent, beat } = apart(op.value, before);
+        d.beats[key] = share(d.beats[key], beat);
+        if (agent === before) break;
+        own().agents = upsertById(entry.state.agents, op.id, agent);
+        d.agents = tx.own(d.agents);
+        if (!old || old.column !== agent.column) effects.push({ kind: "lanes", hostId });
+        relinkIfLive(tx, d, hostId, old, agent, effects);
+        const expected = d.expected[key];
+        if (expected) expectNow(tx, d, key, expected);
+        else d.agents[key] = viewOf(hostId, agent);
+        agentSeen(tx, d, hostId, agent, now);
         break;
       }
     }
@@ -401,6 +468,7 @@ function applySession(
       said: ev.snapshot.meta,
       itemIds,
       items,
+      ...(ev.snapshot.cached && { cached: true }),
       ui: ev.snapshot.ui ?? null,
       hasMore: same && olderCount > 0 ? same.hasMore : ev.snapshot.hasMore,
       cursor: same && olderCount > 0 ? same.cursor : ev.snapshot.cursor,

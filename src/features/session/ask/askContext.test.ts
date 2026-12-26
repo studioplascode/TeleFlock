@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { CONTEXT_MAX, clipContext } from "@/core/clipContext";
 import type { TranscriptItem } from "@/core/gen";
-import { CONTEXT_MAX, clipContext, contextFromRows, withoutQuestion } from "./askContext";
+import { contextFromRows, withoutQuestion } from "./askContext";
 
 const Q = "Where should the gateway read its feature flags from?";
 

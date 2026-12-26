@@ -14,6 +14,7 @@ pub mod parked;
 pub mod persist;
 pub mod procs;
 pub mod recaps;
+mod streams;
 pub mod subs;
 pub mod undo;
 
@@ -157,6 +158,8 @@ struct Inner {
     undoing: HashSet<String>,
     /// agent id → that it left Done for a message ([`undo`]).
     left_done: HashMap<String, undo::LeftDone>,
+    /// Which providers' streams omp's request traces see.
+    streams: streams::Streams,
 }
 
 struct Store {
@@ -220,6 +223,7 @@ impl StateHandle {
                     dev_servers: HashMap::new(),
                     undoing: HashSet::new(),
                     left_done: HashMap::new(),
+                    streams: streams::Streams::default(),
                 }),
                 dirty: Notify::new(),
                 resnap: Notify::new(),
@@ -609,7 +613,7 @@ impl StateHandle {
 
     /// Where each agent's process tree starts ([`loads`]): its omp process and its pane's shell.
     /// Parked agents have neither.
-    fn load_roots(&self) -> Vec<loads::Root> {
+    pub(crate) fn load_roots(&self) -> Vec<loads::Root> {
         let m = self.lock();
         let shells = m.pane_procs.shells();
         m.published
@@ -625,9 +629,19 @@ impl StateHandle {
         self.lock().published.agents.iter().filter(|a| a.parked.is_none()).filter_map(|a| a.omp.as_ref()?.pid).collect()
     }
 
-    /// The agents' loads of the latest health tick (`host.health` answers with them).
-    pub fn agent_loads(&self) -> Vec<tf_proto::model::AgentLoad> {
-        self.lock().health.as_ref().map(|h| h.agents.clone()).unwrap_or_default()
+    /// The folders the board's agents and workspaces are in (`crate::ops::health`: which disks matter).
+    pub fn work_folders(&self) -> Vec<String> {
+        let m = self.lock();
+        let agents = m.published.agents.iter().filter(|a| a.parked.is_none()).filter_map(|a| a.cwd.as_deref());
+        let workspaces = m.published.workspaces.iter().flat_map(|w| std::iter::once(w.cwd.as_str()).chain(w.repo.as_ref().map(|r| r.root.as_str())));
+        let folders: HashSet<&str> = agents.chain(workspaces).filter(|f| !f.is_empty()).collect();
+        folders.into_iter().map(str::to_string).collect()
+    }
+
+    /// The latest health tick's sample, unless the ticks paused since (`host.health` answers with it).
+    pub fn health(&self) -> Option<HostHealth> {
+        let fresh = now_ms().saturating_sub(2 * HEALTH_EVERY.as_millis() as Millis);
+        self.lock().health.clone().filter(|h| h.at >= fresh)
     }
 
     fn set_health(&self, health: HostHealth) {
@@ -791,6 +805,11 @@ impl StateHandle {
         self.inner.persist.save_now();
     }
 
+    /// [`persist::Persist::save_due`]. Blocking.
+    pub(crate) fn persist_due(&self) -> bool {
+        self.inner.persist.save_due()
+    }
+
     pub fn mark_dirty(&self) {
         self.inner.dirty.notify_one();
     }
@@ -810,7 +829,7 @@ impl StateHandle {
             return;
         }
         info!(session = %self.inner.session, agent = %n.agent_id, kind = ?n.kind, "notify: {}", n.title);
-        if let Some(line) = line_of(&ServerMsg::Notify { notification: n, alert: None }) {
+        if let Some(line) = line_of(&ServerMsg::Notify { notification: n, alert: None, missed: None }) {
             for c in &m.sinks {
                 c.send_line(line.clone(), false);
             }
@@ -1048,6 +1067,9 @@ impl StateHandle {
                 o.new_default = m.new_default.get(&id).filter(|_| o.fresh.is_none()).filter(runs).cloned();
                 // The dev servers its omp session started that listen now (`crate::devservers`).
                 o.dev_servers = sid.as_ref().and_then(|s| m.dev_servers.get(s)).cloned();
+                if let Some(r) = o.request.as_mut() {
+                    m.streams.complete(r, view.as_ref().and_then(|v| v.heard));
+                }
             }
             agent.auto_answer = store.auto_answer.get().and_then(|aa| aa.observe(&agent, now, apps));
             // What its turns left: replies on offer and follow-ups. The card stays in its column (§3.42).
@@ -1311,9 +1333,9 @@ impl StateHandle {
                         let mut m = self.lock();
                         self.notify(&mut m, build::presented_notification(&agent_id, &name, artifact, now_ms()));
                     }
-                    Signal::Compacted { tokens_before } => {
-                        let detail = tokens_before.map(|t| format!("{t} tokens before"));
-                        self.push_activity(&agent_id, &name, ActivityKind::Compacted, "Context compacted".into(), detail);
+                    Signal::Compacted { item } => {
+                        let title = tf_proto::compaction_words(item.method.as_deref()).done;
+                        self.push_activity(&agent_id, &name, ActivityKind::Compacted, title.into(), item.effect());
                     }
                     Signal::Prompted { text, author } => {
                         let detail = author.as_ref().map(|a| format!("from {a}"));
@@ -2033,8 +2055,8 @@ async fn host_loop(ctx: Arc<Ctx>) {
     let h = ctx.state.clone();
     // `start` probed just before this loop started.
     let mut last_info = Instant::now();
-    // Each agent's share of the host, measured between this board's health ticks.
-    let sampler = Arc::new(Mutex::new(loads::Sampler::default()));
+    // The host and each agent's share of it, measured between this board's health ticks.
+    let samplers = Arc::new(Mutex::new((crate::ops::health::Sampler::default(), loads::Sampler::default())));
     loop {
         let connected = tokio::select! {
             _ = ctx.cancel.cancelled() => return,
@@ -2047,21 +2069,27 @@ async fn host_loop(ctx: Arc<Ctx>) {
         // Pull requests merged or closed elsewhere, every few minutes (§3.40).
         crate::ops::pulls::look_now_and_then(&ctx);
         let roots = h.load_roots();
-        let sampler = sampler.clone();
-        if connected {
-            // A fresh baseline: the next tick measures its own interval, not the time since the
-            // last client left.
-            let _ = tokio::task::spawn_blocking(move || sampler.lock().unwrap_or_else(|p| p.into_inner()).sample(&roots)).await;
-        } else {
-            let health = tokio::task::spawn_blocking(move || {
-                let mut health = crate::ops::host::health();
-                health.agents = sampler.lock().unwrap_or_else(|p| p.into_inner()).sample(&roots);
-                health
-            })
-            .await;
-            if let Ok(health) = health {
-                h.set_health(health);
+        let look = samplers.lock().unwrap_or_else(|p| p.into_inner()).0.look_due();
+        let work = look.then(|| h.work_folders());
+        let samplers = samplers.clone();
+        let health = tokio::task::spawn_blocking(move || {
+            let mut samplers = samplers.lock().unwrap_or_else(|p| p.into_inner());
+            let (host, agents) = &mut *samplers;
+            if let Some(work) = work {
+                host.look(&work);
             }
+            if connected {
+                // A fresh baseline: the next tick measures its own interval, not the time since the
+                // last client left.
+                host.restart();
+                agents.sample(&roots);
+                return None;
+            }
+            Some(HostHealth { agents: agents.sample(&roots), ..host.sample() })
+        })
+        .await;
+        if let Ok(Some(health)) = health {
+            h.set_health(health);
         }
         // A connect re-probes (the app may have just uploaded a new extension), unless the
         // context was created for it a moment ago.
@@ -2457,7 +2485,7 @@ mod tests {
         app.take_batch(&mut lines);
         let notes: Vec<_> = lines
             .iter()
-            .filter_map(|l| if let ServerMsg::Notify { notification, alert } = serde_json::from_str(l).unwrap() { Some((notification, alert)) } else { None })
+            .filter_map(|l| if let ServerMsg::Notify { notification, alert, .. } = serde_json::from_str(l).unwrap() { Some((notification, alert)) } else { None })
             .collect();
         assert_eq!(notes.len(), 2, "{notes:?}");
         let (first, second) = (&notes[0].0, &notes[1].0);

@@ -403,8 +403,6 @@ export function FormSheet({ target, submission, onClose }: { target: FormTarget;
       footer={footer}
       // The focus stays out of the page: it may submit again only after the user clicks in it again.
       onCloseAutoFocus={(e) => e.preventDefault()}
-      // A phone shows what goes before anything is focused (no ring on the first control).
-      autoFocus={false}
     >
       <div ref={root} className="flex flex-col gap-3">
         {unseen.length > 0 && (

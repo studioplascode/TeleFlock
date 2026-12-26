@@ -381,6 +381,17 @@ pub struct BridgeCaps {
     /// (`manual_compaction_end`), and `compactCancel` is omp's Esc meanwhile.
     #[serde(default)]
     pub compaction: bool,
+    /// `btwInject` (2.13.0, omp ≥ 19.8.2): the message a side answer drafted goes to the agent as
+    /// omp's "Send as steer" sends it ([`BridgeHandle::btw_inject`]).
+    #[serde(default)]
+    pub btw_inject: bool,
+    /// `btw {aside}` (2.13.0, omp ≥ 19.8.2) asks in omp's own side conversation for what comes in
+    /// while the agent works; without it, it asks a new `/btw`.
+    #[serde(default)]
+    pub btw_aside: bool,
+    /// `browserOverride` takes an address with the lending app's secret in it (2.13.0, §3.33).
+    #[serde(default)]
+    pub browser_secret: bool,
 }
 
 impl BridgeCaps {
@@ -1067,10 +1078,14 @@ impl BridgeHandle {
 
     /// Answers dialog `req_id` (a `ui-request` live frame) with an exact option label or editor
     /// text, or an ask question's `nav.back` (bridge ≥ 2.2.0); `None` cancels (the same values a
-    /// collab guest sends).
-    pub async fn ui_response(&self, session_id: &str, req_id: u64, value: Option<&str>) -> Result<(), BridgeError> {
-        self.unit(session_id, "uiResponse", json!({ "reqId": req_id, "value": value }), QUICK)
-            .await
+    /// collab guest sends). `note`: the user's note on the question, where its `nav.note` takes one
+    /// (bridge ≥ 2.13.0).
+    pub async fn ui_response(&self, session_id: &str, req_id: u64, value: Option<&str>, note: Option<&str>) -> Result<(), BridgeError> {
+        let mut params = json!({ "reqId": req_id, "value": value });
+        if let Some(note) = note {
+            params["note"] = json!(note);
+        }
+        self.unit(session_id, "uiResponse", params, QUICK).await
     }
 
     /// [`Self::ui_response`] for a dialog TeleFlock declines because nobody could be reached
@@ -1220,7 +1235,7 @@ impl BridgeHandle {
             let reply = match tokio::time::timeout(SHOWN_AFTER, &mut call).await {
                 Ok(reply) => reply,
                 Err(_) => {
-                    h.set_compacting(conn_id, Some(tf_proto::CompactionRun { since, mode: None, auto: false, background: false, cancel: false }));
+                    h.set_compacting(conn_id, Some(tf_proto::CompactionRun { since, mode: None, auto: false, background: false, cancel: false, trigger: None }));
                     let reply = call.await;
                     h.set_compacting(conn_id, None);
                     reply
@@ -1333,14 +1348,23 @@ impl BridgeHandle {
     }
 
     /// Asks a side question through omp's own `/btw` (a follow-up when `btw_id` names an existing
-    /// conversation); the answer streams as [`BridgeEvent::BtwDelta`].
+    /// conversation, `aside` while the agent works: [`BridgeCaps::btw_aside`]); the answer streams
+    /// as [`BridgeEvent::BtwDelta`].
     pub async fn btw(
         &self,
         session_id: &str,
         question: &str,
         btw_id: Option<&str>,
+        aside: bool,
     ) -> Result<BtwStarted, BridgeError> {
-        self.typed(session_id, "btw", json!({ "question": question, "btwId": btw_id }), TUI)
+        self.typed(session_id, "btw", json!({ "question": question, "btwId": btw_id, "aside": aside }), TUI)
+            .await
+    }
+
+    /// Sends the message that turn `turn` of a side conversation drafted to the agent
+    /// ([`BridgeCaps::btw_inject`]). Answers once omp has it; one it has already is not sent again.
+    pub async fn btw_inject(&self, session_id: &str, btw_id: &str, turn: u32) -> Result<(), BridgeError> {
+        self.unit(session_id, "btwInject", json!({ "btwId": btw_id, "turn": turn }), TUI)
             .await
     }
 
@@ -3016,16 +3040,23 @@ mod tests {
         assert!(call.await.unwrap().unwrap());
 
         let h2 = h.clone();
-        let call = tokio::spawn(async move { h2.ui_response("s1", 12, Some("Blue")).await });
+        let call = tokio::spawn(async move { h2.ui_response("s1", 12, Some("Blue"), None).await });
         let req = ext.recv_req().await;
         assert_eq!((req["op"].clone(), req["params"].clone()), (json!("uiResponse"), json!({ "reqId": 12, "value": "Blue" })));
         ext.ok(&req, json!({})).await;
         call.await.unwrap().unwrap();
 
         let h2 = h.clone();
-        let call = tokio::spawn(async move { h2.ui_response("s1", 13, None).await });
+        let call = tokio::spawn(async move { h2.ui_response("s1", 13, None, None).await });
         let req = ext.recv_req().await;
         assert_eq!(req["params"], json!({ "reqId": 13, "value": null }), "a cancel is a null value");
+        ext.ok(&req, json!({})).await;
+        call.await.unwrap().unwrap();
+
+        let h2 = h.clone();
+        let call = tokio::spawn(async move { h2.ui_response("s1", 14, Some("\0skip"), Some("ask ana first")).await });
+        let req = ext.recv_req().await;
+        assert_eq!(req["params"], json!({ "reqId": 14, "value": "\0skip", "note": "ask ana first" }), "a card's note beside its value");
         ext.ok(&req, json!({})).await;
         call.await.unwrap().unwrap();
 

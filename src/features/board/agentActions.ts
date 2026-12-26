@@ -11,6 +11,7 @@ import { retryTurn } from "@/features/session/resume/actions";
 import { useSessionUi } from "@/features/session/state";
 import { stopTurn } from "@/features/session/stop";
 import { removeWorktreeTarget, type WorktreeTarget, worktreeTargetOf } from "@/features/workspace/workspaceActions";
+import { useBoard } from "./boardStore";
 import type { BulkAction } from "./selection";
 
 function isApiError(e: unknown): e is ApiError {
@@ -184,8 +185,12 @@ export async function setMuted(keys: readonly string[], muted: boolean): Promise
   }
 }
 
-/** Runs a bulk action of a multi-selection (`bulkActions`: the board's SelectionBar, the sidebar's menu) on its agents. */
+/**
+ * Runs a bulk action of a multi-selection (`bulkActions`: the board's SelectionBar, the sidebar's menu) on its agents. Those
+ * that move on by it end the selection: the next click opens a card again.
+ */
 export function runBulk({ id, keys }: BulkAction): void {
+  if (id === "markDone" || id === "reopen") useBoard.getState().clearPicked();
   if (id === "markDone") void archiveWithUndo(keys);
   else if (id === "reopen") for (const k of keys) void setArchived(k, false).catch(() => {});
   else if (id === "resume") for (const k of keys) void retryTurn(k);

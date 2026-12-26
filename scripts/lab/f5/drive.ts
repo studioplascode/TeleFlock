@@ -10,6 +10,9 @@
  *           words: refused and waiting to retry, then a reply that streams without anything to show
  *           (no stall while its events come in), then silence, which the app calls a stall after 30 s;
  *           F5 restarts it, and with the answer the card has no request any more.
+ *   bedrock a second agent on Amazon Bedrock, whose stream omp can't trace: silent for 9 s, then text.
+ *           Neither the silence nor the reply reads as "No answer" or a stall (0.10.2: "No answer from
+ *           amazon-bedrock for 2:40" under the reply), and F5 stays on offer after 30 s of silence.
  * Usage (inside the lab): scripts/lab/run <lab> -- bun scripts/lab/f5/drive.ts --lab-env /tmp/tf-lab-<lab>/lab.env
  * Exit 0: every check held; 2: a check failed; 1: error.
  */
@@ -17,7 +20,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { sleep } from "bun";
 import type { RequestTrace } from "../../../src/core/gen";
 import { requestLine } from "../../../src/features/session/resume/requestWords";
-import { type F5Facts, f5Offer, STALL_AFTER_MS, stalledSince, stallText } from "../../../src/features/session/resume/words";
+import { type F5Facts, f5Offer, requestSilentSince, STALL_AFTER_MS, stallsAt, stallText } from "../../../src/features/session/resume/words";
 
 type Json = Record<string, any>;
 const argv = process.argv.slice(2);
@@ -193,9 +196,9 @@ async function main(): Promise<number> {
 	check(streamed.at(-1)!.request.frames >= 30, `its events are counted while they come (${streamed.at(-1)!.request.frames} in ${secs.toFixed(0)} s)`);
 	check(streamed.length <= secs * 1.5 + 2, `about once a second, not per event (${streamed.length} updates)`);
 	check(!(rows.get(id) ?? []).some(r => r.kind === "assistant" && r.at > refused.request.startedAt), "nothing of the reply shows");
-	check(streamed.every(s => s.at - s.card.live.lastEventAt < 5000 && f5Offer(s.card as F5Facts, s.at) === null), "every event is the agent's last one, and nothing offers a restart");
+	check(streamed.every(s => s.at - s.card.live.lastEventAt < 5000 && f5Offer(s.card as F5Facts, s.card.live.lastEventAt, s.at) === null), "every event is the agent's last one, and nothing offers a restart");
 	check(requestLine(streamed.at(-1)!.request, Date.now(), false)?.text.startsWith("Receiving the reply") === true, "the line says the reply is coming in");
-	const lastFrameAt = await until("the silence", 60_000, () => f5Offer(agent() as F5Facts, Date.now()) === "restart" && stalledSince(agent() as F5Facts));
+	const lastFrameAt = await until("the silence", 60_000, () => f5Offer(agent() as F5Facts, agent().live?.lastEventAt, Date.now()) === "restart" && requestSilentSince(agent() as F5Facts, agent().live?.lastEventAt));
 	const quiet: RequestTrace = agent().omp.request;
 	const ping = stallText(Date.now() - lastFrameAt, quiet, Date.now());
 	note("strip", [ping.text, ping.ping].filter(Boolean).join(" · "));
@@ -204,10 +207,35 @@ async function main(): Promise<number> {
 	const r3 = await call("agent.retry", { agentId: id });
 	check(r3.started === true && r3.via === "request", "F5 restarts it", r3);
 	const again = await until("the request sent again", 60_000, () => attemptsOf(unseen).length >= 3 && seen.find(s => s.request.startedAt > quiet.startedAt));
-	check(f5Offer(again.card as F5Facts, again.at) === null, "the new request starts its own count", again.request);
+	check(f5Offer(again.card as F5Facts, again.card.live?.lastEventAt, again.at) === null, "the new request starts its own count", again.request);
 	await until("the turn to end", 60_000, () => agent().column !== "running");
 	check(!agent().omp?.request && !agent().omp?.requestRestart, "the request is over: nothing left of it on the card", agent().omp?.request);
 	onCard = () => {};
+
+	// ── bedrock: a provider whose stream omp can't see ──
+	const second = await call("agent.start", { target: { kind: "cwd", cwd: L.WORK, label: "bedrock" }, spec: { kind: "omp", name: "bedrock", model: "amazon-bedrock/lab-bedrock", plan: false } }, 180_000);
+	const bid: string = await until("the Bedrock agent", 120_000, () => second.agentId || (host.agents ?? []).find((a: Json) => a.paneId === second.paneId)?.id);
+	const bedrock = () => (host.agents ?? []).find((a: Json) => a.id === bid) ?? {};
+	await until("its live link", 180_000, () => bedrock().omp?.link === "live");
+	rows.set(bid, [...((await call("session.open", { agentId: bid, limit: 50 })).items ?? [])]);
+	await call("agent.prompt", { agentId: bid, text: `F5-LAB bedrock ${run}: think, then answer`, images: [], delivery: "auto" });
+	const asked = await until("its request in the trace", 30_000, () => bedrock().omp?.request as RequestTrace | undefined);
+	check(asked.provider === "amazon-bedrock" && asked.untraced === true, "the card says omp can't see its stream (RequestTrace.untraced)", asked);
+	const wrong: string[] = [];
+	const watch = setInterval(() => {
+		const card = bedrock();
+		const request: RequestTrace | undefined = card.omp?.request;
+		const line = request && requestLine(request, Date.now(), false)?.text;
+		if (line !== undefined || stallsAt(card as F5Facts, card.live?.lastEventAt) !== undefined) wrong.push(line ?? "stall strip");
+	}, 250);
+	await sleep(7000);
+	check(bedrock().live?.thinking === true && !mockLines().some(l => / TALKS$/.test(l)), "7 s of silence read as thinking", bedrock().live);
+	const reply = () => (rows.get(bid) ?? []).findLast((r: Json) => r.kind === "assistant")?.text ?? "";
+	await until("half of the reply", 30_000, () => /Part 20 of 40/.test(reply()));
+	check(bedrock().column === "running" && bedrock().omp?.request?.untraced === true, "the reply shows while its request runs", bedrock().omp?.request);
+	await until("the whole reply", 30_000, () => bedrock().column !== "running" && /Part 40 of 40/.test(reply()));
+	clearInterval(watch);
+	check(wrong.length === 0, "neither the silence nor the reply ever read as no answer or a stall", [...new Set(wrong)]);
 	for (const l of mockLines().filter(l => /#\d+ /.test(l))) note("mock", l.replace(/^\S+ /, ""));
 	return failures.length ? 2 : 0;
 }

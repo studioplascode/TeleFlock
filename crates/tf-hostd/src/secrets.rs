@@ -21,6 +21,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tf_proto::{valid_secret_name, Millis, SecretInfo, SecretSource, SECRET_NOTE_MAX, SECRET_VALUE_MAX};
@@ -221,6 +222,30 @@ pub fn forget_session(home: &Path, sid: &str) -> io::Result<bool> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// Removes the secrets of every session but the `named` ones, once its folder is `age` old (a
+/// younger one may be a session's that nothing shows yet): how many secrets went.
+pub fn forget_unnamed(home: &Path, age: Duration, named: impl Fn(&str) -> bool) -> io::Result<u32> {
+    let entries = match std::fs::read_dir(home.join(DIR)) {
+        Ok(e) => e,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut gone = 0;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(sid) = name.to_str().filter(|s| valid_session_id(s) && !named(s)) else { continue };
+        let old = entry.metadata()?.modified()?.elapsed().is_ok_and(|a| a >= age);
+        if old {
+            let n = count(home, sid);
+            if forget_session(home, sid)? {
+                gone += n;
+            }
+        }
+    }
+    Ok(gone)
 }
 
 #[cfg(test)]

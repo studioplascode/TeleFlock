@@ -1,9 +1,10 @@
 //! `state.json`: archive, turn counters, activity ring, parked agents and the prune list (per
 //! herdr session) and the host's daily usage ledger. Written atomically as compact JSON (pretty
 //! files from older builds load the same), at most once per second after a change; changes to the
-//! usage ledger alone (a working agent's cost moves with every reply) at most every
-//! [`USAGE_SAVE_EVERY`] and at shutdown. Every field is `serde(default)`: files from older builds
-//! load unchanged, and older builds ignore the fields they don't know.
+//! usage ledger (a working agent's cost moves with every reply) and to how far the model-access
+//! scans read, on their own, at most every [`LAZY_SAVE_EVERY`] and at shutdown. Every field is
+//! `serde(default)`: files from older builds load unchanged, and older builds ignore the fields they
+//! don't know.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,8 +23,8 @@ use tf_proto::Millis;
 pub const ACTIVITY_CAP: usize = 1000;
 /// Days of usage history kept.
 const USAGE_DAYS: usize = 90;
-/// Changes to the usage ledger alone are written at most this often (and at shutdown).
-pub const USAGE_SAVE_EVERY: Duration = Duration::from_secs(60);
+/// Lazy changes ([`Persist::update_lazily`]) alone are written at most this often (and at shutdown).
+pub const LAZY_SAVE_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -206,9 +207,9 @@ pub struct Persist {
     data: Mutex<PersistData>,
     /// Unsaved changes: the saver writes them within a second.
     dirty: AtomicBool,
-    /// Unsaved usage-ledger changes: written with the next save, else after [`USAGE_SAVE_EVERY`].
-    usage_dirty: AtomicBool,
-    /// Last successful write (paces usage-only saves).
+    /// Unsaved lazy changes: written with the next save, else after [`LAZY_SAVE_EVERY`].
+    lazy_dirty: AtomicBool,
+    /// Last successful write (paces the saves of lazy changes alone).
     saved_at: Mutex<Instant>,
     /// Held from snapshot to rename, so an older snapshot never lands after a newer one.
     saving: Mutex<()>,
@@ -233,7 +234,7 @@ impl Persist {
             path,
             data: Mutex::new(data),
             dirty: AtomicBool::new(false),
-            usage_dirty: AtomicBool::new(false),
+            lazy_dirty: AtomicBool::new(false),
             saved_at: Mutex::new(Instant::now()),
             saving: Mutex::new(()),
         })
@@ -246,14 +247,20 @@ impl Persist {
         r
     }
 
-    /// Mutates the usage ledger; `f` returns whether it changed anything. A change is saved with
-    /// the next save of anything else, else after [`USAGE_SAVE_EVERY`] or at shutdown.
-    pub fn update_usage(&self, f: impl FnOnce(&mut UsageLedger) -> bool) -> bool {
-        let changed = f(&mut self.data.lock().unwrap_or_else(|p| p.into_inner()).usage);
+    /// Mutates what a crash may set back by a minute; `f` returns whether it changed anything. A
+    /// change is saved with the next save of anything else, else after [`LAZY_SAVE_EVERY`] or at
+    /// shutdown.
+    pub fn update_lazily(&self, f: impl FnOnce(&mut PersistData) -> bool) -> bool {
+        let changed = f(&mut self.data.lock().unwrap_or_else(|p| p.into_inner()));
         if changed {
-            self.usage_dirty.store(true, Ordering::Relaxed);
+            self.lazy_dirty.store(true, Ordering::Relaxed);
         }
         changed
+    }
+
+    /// [`Self::update_lazily`] of the usage ledger.
+    pub fn update_usage(&self, f: impl FnOnce(&mut UsageLedger) -> bool) -> bool {
+        self.update_lazily(|d| f(&mut d.usage))
     }
 
     pub fn read<R>(&self, f: impl FnOnce(&PersistData) -> R) -> R {
@@ -275,22 +282,23 @@ impl Persist {
         self.save(true);
     }
 
-    /// What the saver writes each second: any change, and usage-only changes once
-    /// [`USAGE_SAVE_EVERY`] passed since the last write.
-    fn save_due(&self) {
-        self.save(false);
+    /// Writes any change, and lazy ones once [`LAZY_SAVE_EVERY`] passed since the last write (the
+    /// saver each second, the agent ledger before it is written itself). False when what was due could
+    /// not be written.
+    pub(crate) fn save_due(&self) -> bool {
+        self.save(false)
     }
 
-    fn save(&self, usage_now: bool) {
+    fn save(&self, lazy_now: bool) -> bool {
         let _one = self.saving.lock().unwrap_or_else(|p| p.into_inner());
-        let usage_due = || usage_now || self.saved_at.lock().unwrap_or_else(|p| p.into_inner()).elapsed() >= USAGE_SAVE_EVERY;
+        let lazy_due = || lazy_now || self.saved_at.lock().unwrap_or_else(|p| p.into_inner()).elapsed() >= LAZY_SAVE_EVERY;
         let dirty = self.dirty.load(Ordering::Relaxed);
-        if !dirty && !(self.usage_dirty.load(Ordering::Relaxed) && usage_due()) {
-            return;
+        if !dirty && !(self.lazy_dirty.load(Ordering::Relaxed) && lazy_due()) {
+            return true;
         }
         // Cleared before the snapshot: a change racing with this save marks it again for the next.
         self.dirty.store(false, Ordering::Relaxed);
-        self.usage_dirty.store(false, Ordering::Relaxed);
+        self.lazy_dirty.store(false, Ordering::Relaxed);
         let bytes = {
             let mut d = self.data.lock().unwrap_or_else(|p| p.into_inner());
             d.version = 1;
@@ -298,13 +306,20 @@ impl Persist {
         };
         match bytes {
             Ok(bytes) => match crate::paths::write_atomic(&self.path, &bytes) {
-                Ok(()) => *self.saved_at.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now(),
+                Ok(()) => {
+                    *self.saved_at.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+                    true
+                }
                 Err(e) => {
                     warn!("save {}: {e}", self.path.display());
                     self.dirty.store(true, Ordering::Relaxed);
+                    false
                 }
             },
-            Err(e) => warn!("encode state.json: {e}"),
+            Err(e) => {
+                warn!("encode state.json: {e}");
+                false
+            }
         }
     }
 
@@ -380,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn usage_only_changes_wait_for_the_usage_interval() {
+    fn usage_and_reading_positions_alone_wait_for_their_minute() {
         let td = tempfile::tempdir().unwrap();
         let path = td.path().join("state.json");
         let p = Persist::load(path.clone());
@@ -388,18 +403,20 @@ mod tests {
         assert!(observe(1.0));
         assert!(!observe(1.0), "nothing changed, nothing to save");
         assert!(observe(2.0));
-        p.save_due();
-        assert!(!path.exists(), "usage alone waits for USAGE_SAVE_EVERY");
+        p.update_lazily(|d| d.model_access_scans.insert("s1".into(), crate::model_access::Cursor { offset: 7, ..Default::default() }).is_none());
+        assert!(p.save_due());
+        assert!(!path.exists(), "neither is written before LAZY_SAVE_EVERY");
         // Any other change saves at once, the usage with it.
         p.session("lab", |s| s.turns.insert("t".into(), 1));
         p.save_due();
         let saved = |path: &std::path::Path| Persist::load(path.to_path_buf()).read(|d| d.usage.day("d").cost_usd);
         assert_eq!(saved(&path), 1.0);
+        assert_eq!(Persist::load(path.clone()).read(|d| d.model_access_scans["s1"].offset), 7);
         assert!(observe(3.5));
         p.save_due();
         assert_eq!(saved(&path), 1.0, "too soon after the last save");
         let last = *p.saved_at.lock().unwrap();
-        *p.saved_at.lock().unwrap() = last.checked_sub(USAGE_SAVE_EVERY).unwrap();
+        *p.saved_at.lock().unwrap() = last.checked_sub(LAZY_SAVE_EVERY).unwrap();
         p.save_due();
         assert_eq!(saved(&path), 2.5);
         // Shutdown writes whatever is left.

@@ -12,7 +12,9 @@
 //!   `canFinish`, `answered`, `canDecline`, answered (`Answer.skip`, `finish`, `decline`) with the
 //!   `nav` value as `back` is.
 //! * a `<booldeck>` card (bridge ≥ 2.9.0, `card`) is an ask of its two sides with `step.card`; the
-//!   pictures of a form's text (`media`) go to the session's `UiRequest` only.
+//!   pictures of a form's text (`media`) go to the session's `UiRequest` only. A card takes a note
+//!   (bridge ≥ 2.13.0, `step.canNote`): `Answer.note` goes out beside the value.
+//! * a form's text field says what it takes (bridge ≥ 2.13.0, `step.input`).
 //!
 //! Multi-step answers are driven here: "Other" answers send the sentinel and then the text to the
 //! follow-up `Custom answer:` editor; multi-select answers toggle one label per round (each round is
@@ -42,6 +44,15 @@ pub struct UiReply {
     pub req_id: u64,
     /// Exact option label or editor text; `None` cancels.
     pub value: Option<String>,
+    /// The user's note on the question, where it takes one (the bridge's `nav.note`).
+    pub note: Option<String>,
+}
+
+impl UiReply {
+    /// A reply without a note.
+    pub(crate) fn plain(req_id: u64, value: Option<String>) -> UiReply {
+        UiReply { req_id, value, note: None }
+    }
 }
 
 /// What a ui-request belongs to, read off the transcript ([`super::Replica`]).
@@ -148,17 +159,22 @@ fn step(frame: &UiRequestFrame) -> Option<AskStep> {
         no: c.no.clone(),
         content: c.content.as_deref().filter(|t| !t.trim().is_empty()).map(super::ask_context::bound),
     });
+    // Back to a password: the field has it from the dialog. The step is the board's too, which apps keep on disk.
+    let password = nav.input.as_ref().is_some_and(|i| i.kind == "password");
     Some(AskStep {
         index: nav.index,
         total: nav.total,
         can_back: nav.back.is_some(),
         choices: answer.map(|a| a.choices.iter().filter(|c| offered.contains(&c.as_str())).cloned().collect()).unwrap_or_default(),
-        text: answer.and_then(|a| a.text.clone()),
+        text: answer.and_then(|a| a.text.clone()).filter(|_| !password),
         can_skip: nav.skip.is_some(),
         can_finish: nav.finish.is_some(),
         answered: nav.answered,
         can_decline: nav.decline.is_some(),
         card,
+        can_note: nav.note,
+        note: answer.and_then(|a| a.note.clone()).filter(|_| nav.note),
+        input: nav.input.clone(),
     })
 }
 
@@ -305,7 +321,8 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                 .filter(|o| !matches!(o.label(), OTHER_LABEL | CHAT_LABEL | NEXT_LABEL))
                 .enumerate()
                 .map(|(i, o)| {
-                    let (label, marked) = match o.label().strip_suffix(RECOMMENDED_SUFFIX) {
+                    // omp's consent for tool calls a model writes as text has the mark in lower case.
+                    let (label, marked) = match o.label().strip_suffix(RECOMMENDED_SUFFIX).or_else(|| o.label().strip_suffix(" (recommended)")) {
                         Some(l) if !l.trim().is_empty() => (l, true),
                         _ => (o.label(), false),
                     };
@@ -315,7 +332,7 @@ fn map(frame: &UiRequestFrame, call: &RequestCall, now: Millis) -> (UiRequest, N
                         description: o.description().map(str::to_owned),
                         // An approval is never an ask call's question.
                         recommended: marked || (!approval && call.recommended == Some(i)),
-                        tone: if *approval && label.starts_with("Deny") { OptionTone::Danger } else { OptionTone::Neutral },
+                        tone: if (*approval && label.starts_with("Deny")) || label.starts_with("Dangerously ") { OptionTone::Danger } else { OptionTone::Neutral },
                     }
                 })
                 .collect();
@@ -623,13 +640,13 @@ impl UiState {
         // Anything but the round a driver waits for ends the drive.
         match (self.driver.take(), frame) {
             (Some(Driver::Other { text }), UiRequestFrame::Editor { title, secret: None, .. }) if title.starts_with(CUSTOM_ANSWER_PREFIX) => {
-                self.replies.push(UiReply { req_id, value: Some(text) });
+                self.replies.push(UiReply::plain(req_id, Some(text)));
                 hidden = true;
             }
             (Some(Driver::Multi { title, want, other }), UiRequestFrame::Select { title: t, .. }) if *t == title && is_checkbox(frame) => {
                 if let Ok(label) = multi_step(frame, &want, other.is_some()) {
                     self.driver = multi_driver(&label, title, want, other);
-                    self.replies.push(UiReply { req_id, value: Some(label) });
+                    self.replies.push(UiReply::plain(req_id, Some(label)));
                     hidden = true;
                 }
             }
@@ -649,8 +666,8 @@ impl UiState {
             .get(&req_id)
             .ok_or_else(|| ApiError::new("not_found", format!("no pending dialog {request_id}")).retryable())?;
         let frame = p.frame.clone();
-        let one = |value: Option<String>| Ok(vec![UiReply { req_id, value }]);
         if frame.secret().is_some() {
+            let one = |value: Option<String>| Ok(vec![UiReply::plain(req_id, value)]);
             // A secret: the text exactly as given (spaces and a trailing newline are part of it),
             // else a decline. Nothing else answers it, and no error repeats what was sent.
             self.driver = None;
@@ -669,8 +686,15 @@ impl UiState {
         }
         if answer.cancel {
             self.driver = None;
-            return one(None);
+            return Ok(vec![UiReply::plain(req_id, None)]);
         }
+        // A note goes along with the first reply, whatever that answers; an empty one takes the
+        // question's note back.
+        let note = answer.note.as_ref().filter(|_| frame.nav().is_some_and(|n| n.note));
+        if note.is_none() && answer.note.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+            return Err(invalid("this question takes no note"));
+        }
+        let one = |value: Option<String>| Ok(vec![UiReply { req_id, value, note: note.cloned() }]);
         if answer.back {
             let Some(back) = frame.nav().and_then(|n| n.back.clone()) else {
                 return Err(invalid("this question has no previous question to go back to"));
@@ -786,7 +810,7 @@ mod tests {
     }
 
     fn answer(choices: &[&str], text: Option<&str>) -> Answer {
-        Answer { choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }
+        Answer { choices: choices.iter().map(|c| c.to_string()).collect(), text: text.map(str::to_owned), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None }
     }
 
     fn no_call() -> RequestCall {
@@ -803,7 +827,7 @@ mod tests {
         assert_eq!(req.options.iter().map(|o| o.label.as_str()).collect::<Vec<_>>(), ["Red", "Blue", "Green"]);
         assert!(req.options.iter().all(|o| !o.recommended), "no recommendation: nothing is ★");
         assert!(ui.answer("2", &answer(&["blue"], None)).is_err());
-        assert_eq!(ui.answer("2", &answer(&["Blue"], None)).unwrap(), vec![UiReply { req_id: 2, value: Some("Blue".into()) }]);
+        assert_eq!(ui.answer("2", &answer(&["Blue"], None)).unwrap(), vec![UiReply::plain(2, Some("Blue".into()))]);
         let chat = Answer { chat: true, ..answer(&[], None) };
         assert_eq!(ui.answer("2", &chat).unwrap()[0].value.as_deref(), Some(CHAT_LABEL));
         let cancel = Answer { cancel: true, ..answer(&[], None) };
@@ -841,7 +865,7 @@ mod tests {
         assert_eq!(ui.answer("3", &answer(&[], Some("teal"))).unwrap()[0].value.as_deref(), Some(OTHER_LABEL));
         ui.end(3);
         ui.request(&UiRequestFrame::Editor { req_id: 4, title: "Custom answer: Colors?".into(), prefill: None, nav: None, about: None, secret: None, media: vec![] }, &no_call(), 0);
-        assert_eq!(ui.take_replies(), vec![UiReply { req_id: 4, value: Some("teal".into()) }]);
+        assert_eq!(ui.take_replies(), vec![UiReply::plain(4, Some("teal".into()))]);
         assert!(ui.current().is_none(), "driven editor stays hidden");
     }
 
@@ -881,7 +905,21 @@ mod tests {
         ui.request(&nav_ask(2, false, vec![], false, 0, None), &no_call(), 0);
         assert_eq!(
             ui.current().unwrap().step,
-            Some(AskStep { index: 0, total: 3, can_back: false, choices: vec![], text: None, can_skip: false, can_finish: false, answered: None, can_decline: false, card: None })
+            Some(AskStep {
+                index: 0,
+                total: 3,
+                can_back: false,
+                choices: vec![],
+                text: None,
+                can_skip: false,
+                can_finish: false,
+                answered: None,
+                can_decline: false,
+                card: None,
+                can_note: false,
+                note: None,
+                input: None,
+            })
         );
         let back = Answer { back: true, ..answer(&[], None) };
         assert_eq!(ui.answer("2", &back).unwrap_err().code, "invalid_params");
@@ -889,15 +927,15 @@ mod tests {
         // The second does; back answers with the bridge's value.
         ui.request(&nav_ask(3, false, vec![], false, 1, None), &no_call(), 0);
         assert!(ui.needs(true).unwrap().step.is_some_and(|s| s.can_back && s.index == 1));
-        assert_eq!(ui.answer("3", &back).unwrap(), vec![UiReply { req_id: 3, value: Some("\0back".into()) }]);
+        assert_eq!(ui.answer("3", &back).unwrap(), vec![UiReply::plain(3, Some("\0back".into()))]);
         ui.end(3);
         // The first question comes back with its answer; an unknown label is not an option id.
-        let earlier = AskNavAnswer { choices: vec!["Blue".into(), "Mauve".into()], text: None };
+        let earlier = AskNavAnswer { choices: vec!["Blue".into(), "Mauve".into()], ..AskNavAnswer::default() };
         ui.request(&nav_ask(4, false, vec![], false, 0, Some(earlier)), &no_call(), 0);
         assert_eq!(ui.current().unwrap().step.as_ref().unwrap().choices, ["Blue"]);
         // An earlier "Other" text comes back for the field.
         ui.end(4);
-        ui.request(&nav_ask(5, false, vec![], false, 0, Some(AskNavAnswer { choices: vec![], text: Some("teal".into()) })), &no_call(), 0);
+        ui.request(&nav_ask(5, false, vec![], false, 0, Some(AskNavAnswer { text: Some("teal".into()), ..AskNavAnswer::default() })), &no_call(), 0);
         assert_eq!(ui.needs(true).unwrap().step.unwrap().text.as_deref(), Some("teal"));
     }
 
@@ -905,7 +943,7 @@ mod tests {
     #[test]
     fn multi_select_from_the_ticks_it_came_back_with() {
         let mut ui = UiState::default();
-        let earlier = AskNavAnswer { choices: vec!["Red".into()], text: None };
+        let earlier = AskNavAnswer { choices: vec!["Red".into()], ..AskNavAnswer::default() };
         ui.request(&nav_ask(5, true, vec![0], true, 1, Some(earlier.clone())), &no_call(), 0);
         assert_eq!(ui.current().unwrap().step.as_ref().unwrap().choices, ["Red"]);
         assert_eq!(ui.answer("5", &answer(&["Blue"], None)).unwrap()[0].value.as_deref(), Some("Blue"));
@@ -959,7 +997,7 @@ mod tests {
         assert_eq!(ui.needs(true).unwrap().since, 1_000, "the second question");
         ui.answer("3", &Answer { back: true, ..answer(&[], None) }).unwrap();
         ui.end(3);
-        let earlier = AskNavAnswer { choices: vec!["Blue".into()], text: None };
+        let earlier = AskNavAnswer { choices: vec!["Blue".into()], ..AskNavAnswer::default() };
         ui.request(&nav_ask(4, false, vec![], false, 0, Some(earlier)), &call, 9_000);
         assert_eq!(ui.needs(true).unwrap().since, 1_000, "the first question again, after Back");
         // Its "Other" editor too.
@@ -1137,6 +1175,26 @@ mod tests {
         assert_eq!(n.context, None, "a select keeps the call's context (none here)");
     }
 
+    /// omp 19.8's own questions, as the bridge offers them.
+    #[test]
+    fn omps_text_call_consent_and_changed_defaults_read_as_question_and_detail() {
+        let (off, on) = ("Keep off (recommended)", "Dangerously enable for this model (saved)");
+        let mut ui = UiState::default();
+        let attempt = "local/qwen-coder tried to run this tool call by writing plain text. Nothing ran.\n  bash\n    command: ls\n\nAnything the model reads can get it to write out a tool call.";
+        ui.request(&select(1, &format!("Dangerously enable in-band text tool calls?\n\n{attempt}"), &[off, on]), &no_call(), 0);
+        let n = ui.needs(true).unwrap();
+        assert_eq!((n.kind, n.title.as_str()), (NeedsKind::Ask, "Choose"));
+        assert_eq!((n.question.as_str(), n.detail.as_deref()), ("Dangerously enable in-band text tool calls?", Some(attempt)));
+        assert_eq!(n.options.iter().map(|o| (o.label.as_str(), o.recommended, o.tone)).collect::<Vec<_>>(), [("Keep off", true, OptionTone::Neutral), (on, false, OptionTone::Danger)]);
+        assert_eq!(ui.answer("1", &answer(&[off], None)).unwrap()[0].value.as_deref(), Some(off));
+        let mut ui = UiState::default();
+        let choices = ["Keep my setting: Answer aside", "Try the new default: Steer the task"];
+        ui.request(&select(2, "Steering target has a new default\nWhat happens to a message you send while omp is working.", &choices), &no_call(), 0);
+        let n = ui.needs(true).unwrap();
+        assert_eq!((n.question.as_str(), n.detail.as_deref()), ("Steering target has a new default", Some("What happens to a message you send while omp is working.")));
+        assert!(n.options.iter().all(|o| !o.recommended), "nobody decides that for the user");
+    }
+
     #[test]
     fn an_ask_forms_own_text_follows_what_the_agent_said() {
         // Bridge ≥ 2.5.0: each field of omp's HTML-form ask carries the form's text before it.
@@ -1199,8 +1257,8 @@ mod tests {
         let mut ui = UiState::default();
         ui.request(&secret_frame(4, serde_json::json!({ "name": "KEY" })), &no_call(), 0);
         let value = "  hunter2 with spaces\n";
-        assert_eq!(ui.answer("4", &answer(&[], Some(value))).unwrap(), vec![UiReply { req_id: 4, value: Some(value.into()) }]);
-        assert_eq!(ui.answer("4", &Answer { cancel: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 4, value: None }]);
+        assert_eq!(ui.answer("4", &answer(&[], Some(value))).unwrap(), vec![UiReply::plain(4, Some(value.into()))]);
+        assert_eq!(ui.answer("4", &Answer { cancel: true, ..answer(&[], None) }).unwrap(), vec![UiReply::plain(4, None)]);
         // An older app's Confirm (no text), a choice, chat or an empty text: refused, nothing echoed.
         for bad in [answer(&[], None), answer(&["Yes"], Some("hunter2")), Answer { chat: true, ..answer(&[], Some("hunter2")) }, answer(&[], Some(""))] {
             let err = ui.answer("4", &bad).unwrap_err();
@@ -1245,8 +1303,8 @@ mod tests {
         assert!(step.can_skip && step.can_finish && step.can_back && !step.can_decline);
         assert_eq!(step.answered, Some(1));
         assert_eq!(ui.needs(true).unwrap().step, Some(step));
-        assert_eq!(ui.answer("2", &Answer { skip: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 2, value: Some("\0skip".into()) }]);
-        assert_eq!(ui.answer("2", &Answer { finish: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 2, value: Some("\0finish".into()) }]);
+        assert_eq!(ui.answer("2", &Answer { skip: true, ..answer(&[], None) }).unwrap(), vec![UiReply::plain(2, Some("\0skip".into()))]);
+        assert_eq!(ui.answer("2", &Answer { finish: true, ..answer(&[], None) }).unwrap(), vec![UiReply::plain(2, Some("\0finish".into()))]);
         let refused = ui.answer("2", &Answer { decline: true, ..answer(&[], None) }).unwrap_err();
         assert_eq!(refused.code, "invalid_params");
         // A question without them (an older bridge, a lone question, nothing answered yet) refuses them.
@@ -1261,8 +1319,8 @@ mod tests {
         ui.end(3);
         ui.request(&editor, &no_call(), 0);
         assert!(ui.current().unwrap().step.as_ref().is_some_and(|s| s.can_decline && !s.can_skip));
-        assert_eq!(ui.answer("4", &Answer { decline: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 4, value: Some("\0decline".into()) }]);
-        assert_eq!(ui.answer("4", &Answer { cancel: true, ..answer(&[], None) }).unwrap(), vec![UiReply { req_id: 4, value: None }]);
+        assert_eq!(ui.answer("4", &Answer { decline: true, ..answer(&[], None) }).unwrap(), vec![UiReply::plain(4, Some("\0decline".into()))]);
+        assert_eq!(ui.answer("4", &Answer { cancel: true, ..answer(&[], None) }).unwrap(), vec![UiReply::plain(4, None)]);
     }
 
     #[test]
@@ -1291,12 +1349,63 @@ mod tests {
         let needs = ui.needs(true).unwrap();
         assert_eq!((needs.kind, needs.title.as_str()), (NeedsKind::Ask, "Question"));
         assert_eq!(needs.step.and_then(|s| s.card).map(|c| c.yes), Some("Yes".into()));
-        assert_eq!(ui.answer("7", &answer(&["No"], None)).unwrap(), vec![UiReply { req_id: 7, value: Some("No".into()) }]);
+        assert_eq!(ui.answer("7", &answer(&["No"], None)).unwrap(), vec![UiReply::plain(7, Some("No".into()))]);
         assert!(ui.answer("7", &answer(&[], Some("maybe"))).is_err(), "a card takes one of its sides");
+        // Bridge < 2.13.0: the card takes no note, and one is never dropped without a word.
+        assert_eq!((step.can_note, step.note.as_deref()), (false, None));
+        assert_eq!(ui.answer("7", &Answer { note: Some("only staging".into()), ..answer(&["No"], None) }).unwrap_err().code, "invalid_params");
         // A card whose sides are not the select's options is a plain select.
         let odd: UiRequestFrame = serde_json::from_value(serde_json::json!({ "kind": "select", "reqId": 8, "title": "Q", "options": ["A", "B"], "card": { "yes": "X", "no": "B" }, "nav": { "index": 0, "total": 2 } })).unwrap();
         ui.end(7);
         ui.request(&odd, &no_call(), 0);
         assert!(ui.current().unwrap().step.as_ref().is_some_and(|s| s.card.is_none()));
+    }
+
+    /// Bridge ≥ 2.13.0: a card says it takes a note and the one it has (a skipped card's too); the
+    /// answer's note goes to the bridge beside any value, an empty one to take it back.
+    #[test]
+    fn a_cards_note_goes_along_with_whatever_answers_it() {
+        let mut ui = UiState::default();
+        let frame: UiRequestFrame = serde_json::from_value(serde_json::json!({
+            "kind": "select", "reqId": 7, "title": "Ship it?", "options": ["Fix", "Ignore"], "card": { "yes": "Fix", "no": "Ignore" },
+            "nav": { "index": 1, "total": 3, "back": "\u{0}back", "skip": "\u{0}skip", "finish": "\u{0}finish", "answered": 1, "note": true, "answer": { "choices": [], "note": "ask ana first" } }
+        }))
+        .unwrap();
+        ui.request(&frame, &no_call(), 0);
+        let step = ui.current().unwrap().step.clone().unwrap();
+        assert_eq!((step.can_note, step.note.as_deref(), step.choices.is_empty()), (true, Some("ask ana first"), true));
+        let note = |text: &str| Some(text.to_owned());
+        let reply = |value: &str, text: Option<&str>| vec![UiReply { req_id: 7, value: Some(value.into()), note: text.map(str::to_owned) }];
+        assert_eq!(ui.answer("7", &Answer { note: note("only staging"), ..answer(&["Fix"], None) }).unwrap(), reply("Fix", Some("only staging")));
+        assert_eq!(ui.answer("7", &Answer { note: note("later"), skip: true, ..answer(&[], None) }).unwrap(), reply("\0skip", Some("later")));
+        assert_eq!(ui.answer("7", &Answer { note: note("wait"), back: true, ..answer(&[], None) }).unwrap(), reply("\0back", Some("wait")));
+        assert_eq!(ui.answer("7", &Answer { note: note(""), finish: true, ..answer(&[], None) }).unwrap(), reply("\0finish", Some("")));
+        // An app that knows no notes leaves the one it has alone; a cancel carries none.
+        assert_eq!(ui.answer("7", &answer(&["Ignore"], None)).unwrap(), reply("Ignore", None));
+        assert_eq!(ui.answer("7", &Answer { cancel: true, note: note("x"), ..answer(&[], None) }).unwrap(), vec![UiReply::plain(7, None)]);
+    }
+
+    /// Bridge ≥ 2.13.0: a form's text field says what it takes, a lone one too.
+    #[test]
+    fn a_text_field_says_what_it_takes() {
+        let mut ui = UiState::default();
+        let frame: UiRequestFrame = serde_json::from_value(serde_json::json!({
+            "kind": "editor", "reqId": 3, "title": "Port", "nav": { "index": 0, "total": 1, "answered": 0, "input": { "type": "number", "placeholder": "8080" } }
+        }))
+        .unwrap();
+        ui.request(&frame, &no_call(), 0);
+        let step = ui.needs(true).unwrap().step.unwrap();
+        let input = step.input.unwrap();
+        assert_eq!((input.kind.as_str(), input.placeholder.as_deref(), step.total, step.can_skip), ("number", Some("8080"), 1, false));
+        // One gone back to brings its answer along; a password's stays out of the step, which goes on the board.
+        for (kind, kept) in [("number", Some("8081")), ("password", None)] {
+            let frame: UiRequestFrame = serde_json::from_value(serde_json::json!({
+                "kind": "editor", "reqId": 4, "title": "Again", "prefill": "8081",
+                "nav": { "index": 0, "total": 2, "answered": 1, "input": { "type": kind }, "answer": { "choices": [], "text": "8081" } }
+            }))
+            .unwrap();
+            let (req, needs) = map(&frame, &no_call(), 0);
+            assert_eq!((req.initial.as_deref(), needs.step.unwrap().text.as_deref()), (Some("8081"), kept), "{kind}");
+        }
     }
 }

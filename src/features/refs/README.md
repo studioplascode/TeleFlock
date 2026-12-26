@@ -16,8 +16,8 @@ export function pickerQueryAt(text, caret): { start; query } | null; // the `#qu
 export interface RefScope { hostId: string; cwd: string }        // a host and a folder of the checkout
 export function wantRef(scope, id): void;                         // ask (batched per scope, 40 ms, ≤ 50 a call)
 export function useForgeRef(scope, id, ask?): ForgeItem | null | undefined; // item, null = names nothing, undefined = not known
-export function readDetail(scope, id): void;                      // again with checks and review (hover cards)
-export function listItems(scope, { query, mine, label, kind? }): Promise<ForgeItemsResult>;
+export function readDetail(scope, id): void;                      // again with description, checks and review (hover cards)
+export function listItems(scope, { query, mine, label, kind? }, show): Promise<void>; // `show(list, more)`: the last list at once, then the newer one
 export function useScopeRepo(scope), useScopeDown(scope);          // the repository; why nothing resolves for now
 export function flushRefs(), resetRefs();                         // test seams
 
@@ -54,13 +54,17 @@ export function BranchIssueChip({ agentKey, branch });            // board cards
   Assigned to me, label chips; a caret moved after a reference leaves it shut); Enter, Tab or a click inserts the
   reference; Dispatch adds check boxes (⇧Enter) and
   **Start one per issue (N)**, which opens Dispatch's confirm step (`DispatchView`'s `startIssues`).
+- **Never waits for the forge twice**: the picker shows the last list at once (this app's, else the host's, which keeps
+  one per query) and swaps the newer one in under the marked row (`forge.items {waitMs}`, hosts ≥ 0.10.3). Its rows
+  carry no description and no checks on GitHub (`detailed: false`); the hover card reads them.
 - **Quiet where it can't help**: a host before 0.10.0 or a folder on no forge shows nothing; gh or glab missing or
   signed out leaves chips as text and says why in the picker.
 
 ## Tests
 
 `bun test src/features/refs src/features/dispatch/issues.test.ts` (references incl. `!n`, code, URLs and paste
-tokens; the picker's query; batching, freshness, quiet scopes, detail reads; issue prompts and names).
+tokens; the picker's query, the last list at once and the newer one after it; batching, freshness, quiet scopes,
+detail reads; issue prompts and names).
 `cargo test -p tf-hostd --lib ops::refs` (host). Lab: `scripts/lab/refs/setup.sh`, then the page it prints
 (Dispatch → gh-app → `#` → check two → Start one per issue) and `scripts/lab/run refs -- bun
 scripts/lab/refs/drive.ts dispatch refs`. In `?demo`: open an agent of `teleflock` and type `#`, or hover

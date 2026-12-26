@@ -1,4 +1,4 @@
-import { AlertTriangle, RefreshCw } from "lucide-react";
+import { AlertTriangle, RefreshCw, WifiOff } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -18,9 +18,11 @@ import {
   useHosts,
   useTodaySpend,
 } from "@/core";
-import { AgentGlyph, Button, cn, EmptyState, formatAge, formatCompact, formatUsd, IconButton, NumberTicker, PageHeader, SegmentedControl, Skeleton, Tile, Tooltip, useIsMobile, useNow, useWindowActive } from "@/design";
+import { AgentGlyph, Button, cn, EmptyState, formatAge, formatCompact, formatUsd, IconButton, NumberTicker, PageHeader, SegmentedControl, Skeleton, Spinner, Tile, Tooltip, useIsMobile, useNow, useWindowActive } from "@/design";
+import { connAction } from "@/features/hosts/ConnStatusCard";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { LinkRow } from "@/features/shell/MoreView";
+import { PHASE_TEXT, phaseBusy } from "@/features/shell/status";
 import { VIEWS } from "@/features/shell/vocab";
 import { LimitsSection } from "./LimitsSection";
 import { activeDays, bars, daySeries, heatmap, hourProfile, mergeInsights, streaks } from "./usageData";
@@ -137,12 +139,16 @@ function Freshness({ hostIds, byHost, names, now }: { hostIds: string[]; byHost:
       {hostIds.map((id, i) => {
         const u = byHost[id];
         const online = phases[i] === "online";
+        const busy = phaseBusy(phases[i]);
         const stale = usageIsStale(u, online, USAGE_PAGE_EVERY_MS, now);
         const idx = u?.index;
+        const warn = (stale && !busy) || idx?.error !== undefined;
         const text = !u?.receivedAt
           ? online
             ? "loading…"
-            : "offline · no report yet"
+            : busy
+              ? "connecting…"
+              : "offline · no report yet"
           : idx && !idx.ready
             ? idx.syncing
               ? "indexing omp's sessions for the first time…"
@@ -153,10 +159,10 @@ function Freshness({ hostIds, byHost, names, now }: { hostIds: string[]; byHost:
                 ? `synced ${formatAge(now - idx.syncedAt)}`
                 : "index not synced since the host started";
         return (
-          <span key={id} data-status={stale || idx?.error ? "needs-you" : idx?.syncing ? "running" : undefined} className={cn("flex items-center gap-1.5", (stale || idx?.error) && "st-text")}>
-            {(stale || idx?.error) && <AlertTriangle className="size-3" />}
+          <span key={id} data-status={warn ? "needs-you" : idx?.syncing ? "running" : undefined} className={cn("flex items-center gap-1.5", warn && "st-text")}>
+            {warn && <AlertTriangle className="size-3" />}
             {hostIds.length > 1 && <b className="text-ink-2">{names[id] ?? id}</b>}
-            {stale ? `${online ? "last good report" : "offline · last report"} from ${formatAge(now - (u?.receivedAt ?? now))}` : text}
+            {stale ? `${online ? "last good report" : busy ? "connecting… · last report" : "offline · last report"} from ${formatAge(now - (u?.receivedAt ?? now))}` : text}
             {idx?.error && <span title={idx.error}> · last sync failed</span>}
           </span>
         );
@@ -220,6 +226,29 @@ function AgentsTile({ hostFilter, className }: { hostFilter: string; className?:
   );
 }
 
+/** No host in view has sent a figure yet: what it waits for, instead of zeros and "no limits" about hosts nobody has heard from. */
+function NothingYet({ hostIds, names }: { hostIds: string[]; names: Record<string, string> }) {
+  const status = useHosts(useShallow((s) => hostIds.map((id) => s.status[id])));
+  const busy = status.some((st) => phaseBusy(st?.phase));
+  const only = hostIds.length === 1 ? hostIds[0] : undefined;
+  const action = only !== undefined ? connAction(status[0], only) : busy ? null : { label: "Open hosts", run: () => navigate({ name: "hosts" }) };
+  return (
+    <EmptyState
+      icon={busy ? <Spinner size={24} /> : <WifiOff />}
+      title={only !== undefined ? `${names[only] ?? only} ${PHASE_TEXT[status[0]?.phase ?? "idle"]}` : busy ? "Your hosts are connecting…" : "None of your hosts is connected"}
+      description={`Spend, tokens and limits show here once ${only !== undefined ? "it answers" : "one answers"}.`}
+      action={
+        action && (
+          <Button size="sm" variant="secondary" onClick={action.run}>
+            {action.label}
+          </Button>
+        )
+      }
+      className="mt-10"
+    />
+  );
+}
+
 /**
  * Usage: today next to subscription limits, then the selected range's history and insights
  * from omp's stats index on every host in view (spec §5 Usage, architecture §3.16).
@@ -230,6 +259,7 @@ export function UsageView() {
   const hostIds = filter === "all" ? ids : [filter];
   const profiles = useHosts((s) => s.profiles);
   const names = Object.fromEntries(profiles.map((p) => [p.id, p.name]));
+  const phases = useHosts(useShallow((s) => hostIds.map((id) => s.status[id]?.phase ?? "idle")));
   const [range, setRange] = useState<Exclude<UsageRange, "today">>("30d");
   const every = useWindowActive() ? USAGE_PAGE_EVERY_MS : null;
   const now = useNow(30_000);
@@ -243,7 +273,8 @@ export function UsageView() {
   const since = rangeSince(range, now, cal) ?? merged.hours[0]?.start ?? now;
   const days = useMemo(() => daySeries(merged.hours, cal, since, now), [merged, since, Math.floor(now / 3_600_000)]);
   const dayMap = useMemo(() => activeDays(merged.activity, cal), [merged]);
-  const loading = hostIds.some((id) => byHost[id]?.loading) && !hostIds.some((id) => byHost[id]?.insights);
+  const reported = hostIds.some((id) => byHost[id]?.receivedAt);
+  const loading = !reported && hostIds.some((id, i) => byHost[id]?.loading || phaseBusy(phases[i]));
   const notReady = hostIds.length > 0 && hostIds.every((id) => byHost[id]?.index && !byHost[id]?.index?.ready);
   const best = days.reduce<{ key: string; cost: number } | undefined>((b, d) => (!b || d.cost > b.cost ? { key: d.key, cost: d.cost } : b), undefined);
   const refresh = () => {
@@ -263,6 +294,8 @@ export function UsageView() {
   const body =
     hostIds.length === 0 ? (
       <EmptyState title="No hosts connected" description="Usage is read from each host's omp sessions." className="mt-10" />
+    ) : !reported && today.tokens === 0 && !phases.includes("online") ? (
+      <NothingYet hostIds={hostIds} names={names} />
     ) : (
       <div className={cn("grid items-start", mobile ? "grid-cols-1 gap-5" : "grid-cols-2 gap-x-3 gap-y-7 @3xl:grid-cols-3")}>
         <TodayTile t={today} />
@@ -276,6 +309,8 @@ export function UsageView() {
             <Skeleton className="min-h-56 rounded-tile" />
           ) : notReady ? (
             <EmptyState title="Indexing omp's sessions" description="omp has not built its stats index on this host yet. TeleFlock started omp's own sync; history appears here when it finishes." />
+          ) : !reported ? (
+            <EmptyState title="No report for this range yet" description="It is asked for once a host in view is connected." />
           ) : (
             <div className={cn("grid", mobile ? "grid-cols-1 gap-2.5" : "grid-cols-2 gap-3 @3xl:grid-cols-3")}>
               <Highlights m={merged} className={cn(!mobile && "col-span-2 @3xl:col-span-3")} />

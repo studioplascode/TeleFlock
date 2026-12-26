@@ -2,13 +2,14 @@ import { Focus, MessagesSquare } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useMemo, useRef } from "react";
 import { agentKey, useAgent, useUi } from "@/core";
-import { spring, useCalmMotion, useIsMobile, useMinWidth } from "@/design";
+import { Dialog, DialogContent, spring, useCalmMotion, useIsMobile, useMinWidth, useWindowEvent } from "@/design";
 import { usePaletteCommands } from "@/features/palette/registry";
-import { Inspector } from "./inspector/Inspector";
+import { Inspector, InspectorTabs } from "./inspector/Inspector";
 import { MobileSession } from "./mobile/MobileSession";
 import { SessionPane } from "./SessionPane";
 import { openBoard } from "./irc/boardUi";
 import { useHasAgentChat } from "./irc/store";
+import { useSessionUi } from "./state";
 
 function isEditable(t: EventTarget | null): boolean {
   return t instanceof HTMLElement && (t.isContentEditable || t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.tagName === "SELECT");
@@ -19,7 +20,8 @@ const RAIL_MIN_PX = 864;
 
 /**
  * Route view for `#/agent/:hostId/:agentId`. Desktop: session + inspector rail; the rail
- * drops out when the view is too narrow for both (e.g. beside a terminal split).
+ * drops out when the view is too narrow for both (e.g. beside a terminal split); a panel asked for
+ * then (`/btw`, `/tree`, a side answer's message) opens in a dialog.
  * Focus mode (desktop): rail and shell chrome go away, the transcript centres at a reading
  * measure and the composer floats. Phone: full-screen pager between agents with an inspector sheet.
  */
@@ -39,9 +41,9 @@ export function SessionView({ hostId, agentId }: { hostId: string; agentId: stri
   useEffect(() => () => useUi.getState().setFocusMode(false), []);
 
   // F toggles focus (outside text fields); Esc leaves it (unless an overlay or the composer used it).
-  useEffect(() => {
-    if (mobile) return;
-    const onKey = (e: KeyboardEvent) => {
+  useWindowEvent(
+    "keydown",
+    (e) => {
       if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
       if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [cmdk-root]')) return;
       const ui = useUi.getState();
@@ -52,10 +54,9 @@ export function SessionView({ hostId, agentId }: { hostId: string; agentId: stri
         e.preventDefault();
         ui.setFocusMode(false);
       }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [mobile]);
+    },
+    { on: !mobile },
+  );
 
   const hasChat = useHasAgentChat(key);
   const commands = useMemo(
@@ -91,8 +92,15 @@ export function SessionView({ hostId, agentId }: { hostId: string; agentId: stri
   );
   usePaletteCommands(commands);
 
+  const live = agent?.omp?.link === "live";
+  const rail = live && !focus && wide;
+  const sheet = useSessionUi((s) => s.sheet[key] === true);
+  // The rail showed what was asked for: nothing opens by itself once it leaves.
+  useEffect(() => {
+    if (rail && sheet && !mobile) useSessionUi.getState().setSheet(key, false);
+  }, [rail, sheet, mobile, key]);
+
   if (mobile) return <MobileSession hostId={hostId} agentId={agentId} />;
-  const rail = agent?.omp?.link === "live" && !focus && wide;
   const transition = calm ? { duration: 0 } : spring.smooth;
   // focus mode and the rail are all that move these two: they measure their layout only when one changes
   const arrangement = `${focus}/${rail}`;
@@ -121,6 +129,15 @@ export function SessionView({ hostId, agentId }: { hostId: string; agentId: stri
           </motion.div>
         )}
       </AnimatePresence>
+      {live && !rail && (
+        <Dialog open={sheet} onOpenChange={(open) => useSessionUi.getState().setSheet(key, open)}>
+          <DialogContent title={agent.name} description="Note, context, btw, todos, subagents, files, agent chat and tree">
+            <div data-session-root={key}>
+              <InspectorTabs agentKey={key} />
+            </div>
+          </DialogContent>
+        </Dialog>
+      )}
     </div>
   );
 }

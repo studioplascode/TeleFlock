@@ -17,7 +17,7 @@ export interface StatusMeta {
   loud: boolean;
 }
 
-/** Colours: `data-status` on an element gives its subtree --st-1, --st-2, --st-solid, --st-ink, --st-grad, --st-glow (tokens.css). */
+/** Colours: `data-status` on an element gives its subtree --st-1, --st-2, --st-solid, --st-ink, --st-grad, --st-fill, --st-glow (tokens.css). */
 export const STATUS: Record<Status, StatusMeta> = {
   running: { label: "Running", live: true, loud: false },
   "needs-you": { label: "Needs you", live: true, loud: true },
@@ -45,5 +45,14 @@ export const z = {
 /** px; Tailwind spacing is a 4px grid, so `p-3` = 12px. */
 export const radius = { xs: 6, sm: 10, md: 14, lg: 18, xl: 22, tile: 28, sheet: 34 } as const;
 
-/** Breakpoint below which the app uses the phone layout (bottom nav, sheets). Matches Tailwind `md`. */
-export const MOBILE_MAX_WIDTH = 767;
+/**
+ * A phone turned sideways (`sideways:` in styles/tokens.css). By the screen's height, not the window's: a tablet's
+ * keyboard leaves a short window too, and the layout must not change under the field typed in.
+ */
+export const PHONE_SIDEWAYS = "(pointer: coarse) and (max-device-height: 500px)";
+
+/**
+ * When the app uses the phone layout (bottom nav, sheets): in a narrow window, and on a phone turned sideways. `max-md:`
+ * and `md:` ask the same (styles/tokens.css), so the styles switch with the layout.
+ */
+export const PHONE_LAYOUT = `(max-width: 767px), ${PHONE_SIDEWAYS}`;

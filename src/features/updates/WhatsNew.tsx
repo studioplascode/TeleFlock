@@ -136,7 +136,7 @@ export function WhatsNew() {
                 Read on GitHub
               </Button>
             )}
-            <Button variant="primary" data-autofocus onClick={dismissWhatsNew}>
+            <Button variant="primary" autoFocus onClick={dismissWhatsNew}>
               Got it
             </Button>
           </>

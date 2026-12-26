@@ -69,7 +69,6 @@ root="/tmp/tf-lab-$lab"
 session="tf-lab-$lab"
 mock_port=18781
 dev_port=7481
-token="refusal-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -79,6 +78,7 @@ port_busy "$relay" && { echo "setup: relay port $relay is taken" >&2; exit 69; }
 [ -e "$root/teleflock/run/hostd.sock" ] && "$run" "$lab" -- "$hostd" --relay-port "$relay" stop >/dev/null 2>&1 || true
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 home="$root/teleflock"
 agent="$root/omp-agent"
 work="$root/work"
@@ -138,7 +138,7 @@ wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 
 if [ -n "$ui" ]; then
   start devserver "$logs/devserver.log" env "${hostd_env[@]}" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" \
-    --hostd-bin "$hostd" --static "$ui" --token "$token"
+    --hostd-bin "$hostd" --static "$ui" --token-file "$root/devserver.token"
   wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
   wait_for "tf-hostd daemon (the devserver deploys and starts it)" 90 test -S "$home/run/hostd.sock"
   url="http://127.0.0.1:$dev_port/?token=$token"

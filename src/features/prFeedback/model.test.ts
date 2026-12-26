@@ -83,8 +83,17 @@ describe("PR feedback words", () => {
   });
 
   test("the excerpt skips the HTML comments review bots open with", () => {
-    expect(excerpt("<!-- walkthrough_start -->\n\n**Actionable comments posted: 2**\nmore")).toBe("**Actionable comments posted: 2**");
+    expect(excerpt("<!-- walkthrough_start -->\n\n**Actionable comments posted: 2**\nmore")).toBe("Actionable comments posted: 2");
     expect(excerpt("x".repeat(300), 10)).toBe(`${"x".repeat(9)}…`);
+  });
+
+  test("the excerpt reads as words, not as Markdown", () => {
+    expect(excerpt("**nit:** `parseUrl` returns _null_ for [relative links](https://example.com/a_b), see ~~old~~ docs")).toBe("nit: parseUrl returns null for relative links, see old docs");
+    expect(excerpt("---\n### ⚠️ Potential issue\nbody")).toBe("⚠️ Potential issue");
+    expect(excerpt("> - [ ] quoted item")).toBe("[ ] quoted item");
+    expect(excerpt("```ts\nconst a = 1;\n```")).toBe("const a = 1;");
+    // Names, globs and sums are none.
+    expect(excerpt("use snake_case_name in `__init__.py`, 2 * 3 * 4 and src/**/*.ts")).toBe("use snake_case_name in __init__.py, 2 * 3 * 4 and src/**/*.ts");
   });
 
   test("feedback that needs a tap says why", () => {

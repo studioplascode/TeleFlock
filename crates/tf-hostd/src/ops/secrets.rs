@@ -3,6 +3,11 @@
 //! it (`secretRegister`, bridge 2.9.0 `caps.secrets`), reading the file itself. Nothing here logs,
 //! records or returns a value: activity and logs name the secret, errors never repeat what was sent.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
 use tf_proto::methods::PromptParams;
 use tf_proto::model::HerdrState;
 use tf_proto::{
@@ -11,8 +16,11 @@ use tf_proto::{
 };
 use tracing::{info, warn};
 
+use crate::bridge::BridgeHandle;
 use crate::clients::ClientHandle;
+use crate::daemon::Daemon;
 use crate::ops::Ctx;
+use crate::state::persist::Persist;
 
 fn bad_name(name: &str) -> ApiError {
     ApiError::new("invalid_params", format!("`{name}` is not a secret name"))
@@ -208,6 +216,113 @@ pub async fn forget_agent(ctx: &Ctx, agent_id: &str, own: Option<String>) -> u32
     n
 }
 
+/// The first clean-up after the daemon's start: the boards and the bridges are back by then.
+const CLEAN_UP_FIRST: Duration = Duration::from_secs(10 * 60);
+const CLEAN_UP_EVERY: Duration = Duration::from_secs(24 * 3600);
+/// While a board can't tell its agents yet (herdr is down).
+const CLEAN_UP_AGAIN: Duration = Duration::from_secs(3600);
+/// Secrets of a session nothing names go once neither they nor the session changed for this long.
+const CLEAN_UP_AGE: Duration = Duration::from_secs(24 * 3600);
+
+/// Deletes, once a day, the secrets of agents that ended without Mark done ([`forget_agent`]): a
+/// pane closed in the terminal, a session left with `/new`, a card that aged out. No list shows
+/// them any more, so nobody could delete them.
+pub fn start(daemon: &Arc<Daemon>) {
+    let (weak, shutdown) = (Arc::downgrade(daemon), daemon.shutdown.clone());
+    tokio::spawn(async move {
+        let mut wait = CLEAN_UP_FIRST;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let Some(d) = weak.upgrade() else { return };
+            let (sessions, ctxs) = (super::host::omp_agent_dir().join("sessions"), d.all_ctxs().await);
+            wait = match clean_up(&d.paths.home, sessions, &d.persist, &d.bridge, &ctxs).await {
+                Some(_) => CLEAN_UP_EVERY,
+                None => CLEAN_UP_AGAIN,
+            };
+        }
+    });
+}
+
+/// The session a session file goes on from (its header's `parentSession`: omp's id, or the parent's
+/// file), if any. The header is the first line, or the second after omp's title line.
+fn parent_session(file: &Path) -> Option<String> {
+    use std::io::BufRead;
+    let lines = std::io::BufReader::new(std::fs::File::open(file).ok()?).lines();
+    let header = lines.take(2).map_while(Result::ok).find_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok().filter(|v| v["type"] == "session"))?;
+    header["parentSession"].as_str().map(str::to_owned)
+}
+
+/// Every session those in `files` go on from, ids and files alike.
+fn ancestors(sessions: &Path, mut files: Vec<PathBuf>) -> HashSet<String> {
+    let mut all = HashSet::new();
+    while let Some(parent) = files.pop().map(|f| parent_session(&f)) {
+        if let Some(parent) = parent.filter(|p| !all.contains(p)) {
+            files.extend(if Path::new(&parent).is_absolute() { Some(PathBuf::from(&parent)) } else { crate::artifacts::find_session_file(sessions, &parent) });
+            all.insert(parent);
+        }
+    }
+    all
+}
+
+/// Deletes the secrets of every omp session that no agent, card (done and ended ones too),
+/// restart-ledger entry or connected bridge names, over all herdr sessions, unless it changed
+/// lately ([`CLEAN_UP_AGE`]; `sessions`: where omp keeps them). A session goes on from another when
+/// the user forked it: its conversation still names the other's secrets, so they stay too. How many
+/// went; `None` when a board can't tell its agents yet (nothing is deleted then).
+async fn clean_up(home: &Path, sessions: PathBuf, persist: &Persist, bridge: &BridgeHandle, ctxs: &[Arc<Ctx>]) -> Option<u32> {
+    let mut ids: HashSet<String> = bridge.sessions().into_iter().map(|s| s.session_id).collect();
+    let mut files: Vec<String> = Vec::new();
+    for ctx in ctxs {
+        ids.extend(ctx.state.omp_sessions_in_use()?);
+        for o in ctx.state.snapshot().agents.iter().filter_map(|a| a.omp.as_ref()) {
+            ids.extend(o.session_id.clone());
+            files.extend(o.session_file.clone());
+        }
+    }
+    persist.read(|p| {
+        for r in p.sessions.values().flat_map(|s| s.parked.values()) {
+            ids.extend(r.session_id.clone());
+            files.push(r.session_file.clone());
+        }
+    });
+    let at = home.to_path_buf();
+    let gone = blocking("deleting ended agents' secrets", move || {
+        for (id, file) in crate::restart::ledger::omp_sessions(&at) {
+            ids.extend(id);
+            files.push(file);
+        }
+        let changed = |sid: &str| crate::artifacts::find_session_file(&sessions, sid)?.metadata().ok()?.modified().ok()?.elapsed().ok();
+        // Read only when a folder's session has no other claim.
+        let forked_from = std::cell::LazyCell::new(|| {
+            let of_ids = ids.iter().filter_map(|id| crate::artifacts::find_session_file(&sessions, id));
+            ancestors(&sessions, files.iter().map(PathBuf::from).chain(of_ids).collect())
+        });
+        // omp names a session's file after its id.
+        let named = |sid: &str| {
+            ids.contains(sid)
+                || files.iter().any(|f| f.contains(sid))
+                || changed(sid).is_some_and(|ago| ago < CLEAN_UP_AGE)
+                || forked_from.iter().any(|f| f.contains(sid))
+        };
+        crate::secrets::forget_unnamed(&at, CLEAN_UP_AGE, named)
+    })
+    .await;
+    match gone {
+        Ok(0) => Some(0),
+        Ok(n) => {
+            info!(secrets = n, "secrets of ended agents deleted");
+            Some(n)
+        }
+        Err(e) => {
+            warn!("{}", e.message);
+            Some(0)
+        }
+    }
+}
+
 /// The note on the activity entry of a Mark done that deleted secrets.
 pub fn deleted_note(n: u32) -> String {
     format!("Its {n} secret{} deleted", if n == 1 { " was" } else { "s were" })
@@ -233,6 +348,70 @@ mod tests {
         assert!(off.contains("secrets.enabled: off") && off.contains("it replaces the one sent") && !off.contains("$$"), "{off}");
         let none = message(&info(None), Some("$$IGNORED$$"), SecretMasking::Unsupported, false);
         assert!(none.contains("Nothing hides the value") && !none.contains("$$IGNORED$$"), "{none}");
+    }
+
+    /// The daily clean-up takes the secrets of an agent that ended without Mark done, and nobody's
+    /// that a board, a card, the restart ledger or a bridge still names, nor of a session that was
+    /// used or given one today. While the board can't tell its agents, nothing goes.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_clean_up_takes_only_what_nothing_names() {
+        use crate::bridge::fake::{FakeExt, handle};
+        use crate::restart::ledger;
+        use crate::state::persist::ParkedRecord;
+        use tf_herdr::{AgentInfo, AgentSession, AgentSessionKind, Snapshot};
+
+        let (bridge, _bridge_dir) = handle();
+        let td = tempfile::tempdir().unwrap();
+        let persist = Persist::load(td.path().join("state.json"));
+        let stopped = tokio_util::sync::CancellationToken::new();
+        stopped.cancel();
+        let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+        let state = crate::state::StateHandle::new("lab", persist.clone(), omp.clone(), bridge.clone());
+        let ctx = Ctx::for_test("lab", td.path(), state.clone(), omp, bridge.clone()).await;
+        let (home, sessions) = (ctx.paths.home.clone(), td.path().join("sessions"));
+
+        let mut ext = FakeExt::connect(&bridge).await;
+        ext.hello_caps(4001, "s-bridge", "2.10.0", Some(serde_json::json!({ "live": 1 }))).await;
+        let record = |id: &str| ParkedRecord { agent_id: id.into(), kind: "omp".into(), session_file: format!("/s/w/1_s-{id}.jsonl"), ..Default::default() };
+        state.park(record("done"));
+        ledger::open(&ledger::book(&home, "another")).entries.insert("ended".into(), ledger::Entry { record: record("ended"), ..Default::default() });
+        std::fs::create_dir_all(sessions.join("w")).unwrap();
+        std::fs::write(sessions.join("w").join("1_s-used.jsonl"), "").unwrap();
+        // The live agent's session was forked from one that itself went on from another.
+        let session = |id: &str, parent: serde_json::Value| {
+            let file = sessions.join("w").join(format!("1_{id}.jsonl"));
+            std::fs::write(&file, format!("{}\n{}\n", serde_json::json!({ "type": "title", "v": 1 }), serde_json::json!({ "type": "session", "id": id, "parentSession": parent }))).unwrap();
+            std::fs::File::options().append(true).open(&file).unwrap().set_modified(std::time::SystemTime::now() - 2 * CLEAN_UP_AGE).unwrap();
+            file
+        };
+        let first = session("s-first", serde_json::Value::Null);
+        session("s-parent", serde_json::json!(first));
+        session("s-live", serde_json::json!("s-parent"));
+
+        let all = ["s-live", "s-bridge", "s-done", "s-ended", "s-used", "s-given", "s-parent", "s-first", "s-gone"];
+        for sid in all {
+            crate::secrets::store(&home, sid, "TOKEN", b"v", SecretSource::Sent, None, 1).unwrap();
+            if sid != "s-given" {
+                let folder = std::fs::File::open(crate::secrets::session_dir(&home, sid).unwrap()).unwrap();
+                folder.set_modified(std::time::SystemTime::now() - 2 * CLEAN_UP_AGE).unwrap();
+            }
+        }
+        let left = || all.iter().copied().filter(|sid| crate::secrets::count(&home, sid) == 1).collect::<Vec<_>>();
+        let ctxs = [ctx.clone()];
+        assert_eq!(clean_up(&home, sessions.clone(), &persist, &bridge, &ctxs).await, None);
+        assert_eq!(left(), all);
+
+        let live = AgentInfo {
+            pane_id: "w1:p1".into(),
+            terminal_id: "live".into(),
+            agent: Some("omp".into()),
+            agent_session: Some(AgentSession { kind: AgentSessionKind::Id, value: "s-live".into(), ..Default::default() }),
+            ..Default::default()
+        };
+        state.rebuild_with(Some(Snapshot { agents: vec![live], ..Default::default() }));
+        assert_eq!(clean_up(&home, sessions, &persist, &bridge, &ctxs).await, Some(1));
+        assert_eq!(left(), all[..8]);
     }
 
     #[test]

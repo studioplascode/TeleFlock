@@ -6,7 +6,8 @@ import type { LimitAccount, LimitWindow } from "@/core/gen";
 import { Chip, cn, EmptyState, formatAge, IconButton, Skeleton, spring, Tile, Tooltip, useIsMobile, useNow, useWindowActive } from "@/design";
 import { ExpiredLogin } from "@/features/accounts/ExpiredLogin";
 import { providerName } from "@/features/accounts/providers";
-import { formatPlan, PROVIDER_NAMES, paceAlert, paceStatus, tierLabel, windowLabel } from "./limitsUi";
+import { phaseBusy } from "@/features/shell/status";
+import { balanceLeft, formatPlan, limitsOwner, limitsProvider, paceAlert, paceStatus, tierLabel, usedAmount, windowLabel, windowLeft } from "./limitsUi";
 import { ModelAccessLines } from "./ModelAccessLines";
 
 /** One account across the hosts that report it (the same login is often on several hosts). */
@@ -38,15 +39,25 @@ function WindowRow({ w, pace, index }: { w: LimitWindow; pace: WindowPace; index
   const used = Math.min(1, pace.used ?? 0);
   const projected = pace.outcome === "runsOut" ? 1 : pace.outcome === "resetsFirst" ? (pace.atReset ?? used) : used;
   const ratePct = pace.ratePerHour != null ? pace.ratePerHour * 100 : undefined;
-  const absolute = w.amount != null && w.limit != null ? `${Math.round(w.amount).toLocaleString()} / ${Math.round(w.limit).toLocaleString()} ${w.unit}` : undefined;
+  const absolute = usedAmount(w);
   const name = windowLabel(w);
   const tier = tierLabel(w);
+  const balance = balanceLeft(w);
+  // A balance without a limit has no share to fill a bar with, and no pace.
+  if (balance)
+    return (
+      <li className="flex items-baseline gap-2 text-xs" data-limit={w.id}>
+        <span className="min-w-0 truncate font-bold text-ink">{name}</span>
+        {tier && <span className="shrink-0 font-semibold text-mute-2">{tier}</span>}
+        <span className="ml-auto shrink-0 font-display text-base font-bold text-ink tabular">{balance}</span>
+      </li>
+    );
   return (
     <li className="flex flex-col gap-1.5" data-limit={w.id}>
       <div className="flex items-baseline gap-2 text-xs">
         <span className="min-w-0 truncate font-bold text-ink">{name}</span>
         {tier && <span className="shrink-0 font-semibold text-mute-2">{tier}</span>}
-        <span className="ml-auto shrink-0 font-display text-base font-bold text-ink tabular">{pace.remaining != null ? `${formatPct(pace.remaining)} left` : "—"}</span>
+        <span className="ml-auto shrink-0 font-display text-base font-bold text-ink tabular">{windowLeft(pace) ?? "—"}</span>
       </div>
       <Tooltip content={pace.used != null ? `${formatPct(pace.used)} used${projected > used ? ` · striped: projected ${formatPct(projected)} by the reset` : ""}` : "No amount reported"}>
         <div
@@ -95,6 +106,7 @@ function WindowRow({ w, pace, index }: { w: LimitWindow; pace: WindowPace; index
 
 function AccountTile({ row, hostNames, now }: { row: AccountRow; hostNames: Record<string, string>; now: number }) {
   const { account } = row;
+  const owner = limitsOwner(account);
   const fetchedAt = account.fetchedAt ?? undefined;
   const stale = fetchedAt == null || now - fetchedAt > 15 * 60_000;
   const paces = account.windows.map((w) => projectWindow(w, fetchedAt, now));
@@ -102,10 +114,12 @@ function AccountTile({ row, hostNames, now }: { row: AccountRow; hostNames: Reco
     <Tile className="flex flex-col gap-3 p-5 max-md:p-4" data-account={account.key}>
       <div className="flex min-w-0 items-start gap-2">
         <div className="min-w-0 flex-1">
-          <div className="text-[10.5px] font-extrabold tracking-[0.08em] text-mute uppercase">{PROVIDER_NAMES[account.provider] ?? account.provider}</div>
-          <div className="truncate text-sm font-extrabold text-ink" title={account.label}>
-            {account.label}
-          </div>
+          <div className="text-[10.5px] font-extrabold tracking-[0.08em] text-mute uppercase">{limitsProvider(account.provider)}</div>
+          {owner && (
+            <div className="truncate text-sm font-extrabold text-ink" title={owner}>
+              {owner}
+            </div>
+          )}
           {account.org && <div className="truncate text-[11px] font-semibold text-mute-2">{account.org}</div>}
         </div>
         <div className="flex shrink-0 flex-wrap justify-end gap-1">
@@ -163,7 +177,9 @@ export function LimitsSection({ hostIds, className }: { hostIds: string[]; class
   const [spinning, setSpinning] = useState(false);
   const rows = mergeAccounts(byHost);
   const hosts = Object.entries(byHost);
-  const loading = hosts.some(([, h]) => h.loading) && rows.length === 0;
+  // Nobody has heard yet from a host that is connecting: whether it has accounts is open.
+  const connecting = useHosts((s) => hosts.some(([id, h]) => !h.data && phaseBusy(s.status[id]?.phase)));
+  const loading = rows.length === 0 && (connecting || hosts.some(([, h]) => h.loading));
   const errors = hosts.filter(([, h]) => h.error || h.data?.error).map(([id, h]) => ({ id, message: h.data?.error ?? h.error ?? "" }));
   const received = Math.max(0, ...hosts.map(([, h]) => h.data?.fetchedAt ?? 0));
   const refresh = () => {
@@ -203,12 +219,15 @@ export function LimitsSection({ hostIds, className }: { hostIds: string[]; class
           <Skeleton className="min-h-56 rounded-tile" />
         </div>
       ) : rows.length === 0 ? (
-        errors.length === 0 && (
+        errors.length === 0 &&
+        (hosts.some(([, h]) => h.data) ? (
           <EmptyState
             title="No subscription limits"
             description="omp reports limits for OAuth subscriptions (Claude, ChatGPT/Codex, Copilot, Gemini, …). Log in with /login in omp; API-key providers have no quota windows."
           />
-        )
+        ) : (
+          <EmptyState title="No limits yet" description="They show here once a host in view is connected." />
+        ))
       ) : (
         <div className={grid}>
           {rows.map((r) => (

@@ -99,7 +99,7 @@ function EditorBody({ target, onClose }: { target: EditorTarget; onClose(): void
     >
       <div className="grid gap-4 md:grid-cols-[minmax(0,1.05fr)_minmax(0,1fr)]">
         <div className="flex min-w-0 flex-col gap-3">
-          <Input value={name} onChange={(e) => setName(e.target.value)} aria-label="Theme name" placeholder="Theme name" maxLength={60} />
+          <Input value={name} onChange={(e) => setName(e.target.value)} aria-label="Theme name" placeholder="Theme name" maxLength={60} autoFocus={!mobile} />
           <div className="well rounded-md">
             <textarea
               ref={textRef}

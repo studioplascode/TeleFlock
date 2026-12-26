@@ -1,38 +1,52 @@
-import { ExternalLink, EyeOff, FileText, MessageSquareText, Pause, Pencil, Play, Send, ShieldAlert, X } from "lucide-react";
+import { ChevronDown, ExternalLink, EyeOff, FileText, MessageSquareText, Pause, Pencil, Play, Send, ShieldAlert, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { useState } from "react";
 import { openLink, useAgent } from "@/core";
 import type { PrFeedbackItem } from "@/core/gen";
-import { Button, cn, IconButton, Popover, PopoverClose, PopoverContent, PopoverTrigger, spring, useNow } from "@/design";
-import { dismissFeedback, editFeedback, pauseAutoSend, sendFeedback, useAgentFeedback } from "./api";
+import { Button, cn, IconButton, Popover, PopoverClose, PopoverContent, PopoverTrigger, spring, useIsMobile, useNow, useSideways } from "@/design";
+import { dismissFeedback, editFeedback, maySend, pauseAutoSend, sendFeedback, useAgentFeedback } from "./api";
 import { FullTextDialog } from "./FullText";
 import { asideLine, autoLine, chipGroups, clock, excerpt, goesLine, groupLabel, mineNote, onPull, ownPostLine, pullRef, reviveLabel, shown, sources, strippedNote, stripTitle, trustNote, writer } from "./model";
+
+/** Chips the strip shows before the rest folds into "N more"; on a phone turned sideways they all fold away. */
+const PHONE_CHIPS = 2;
+const DESKTOP_CHIPS = 4;
 
 /**
  * Above the composer: outside feedback on the agent's pull requests, and new comments on the issues it
  * was started from, that wait for the user: one chip each (`💬 @alice · src/url.ts:42`; an issue's
  * comments by one author a few minutes apart as one, `💬 @you · 23:31`; another agent's post
- * `💬 posted by ana · 23:32`) with Send · Edit · Dismiss, Send all (exactly the chips shown: what
- * arrives meanwhile keeps waiting), and auto-send's rounds with Pause / Resume while auto-send is on for
+ * `💬 posted by ana · 23:32`) with Send · Edit · Dismiss, Send all (exactly the chips the strip holds:
+ * what arrives meanwhile keeps waiting), and auto-send's rounds with Pause / Resume while auto-send is on for
  * one of its pull requests or issues. What auto-send took shows with when it goes by itself (`goes by
  * itself in ≈3 min`) and Pause in place of Send, and counts nowhere as waiting for the user. Chips name
  * their pull request or issue (`#412`) when the strip holds more than one. A chip opens its details:
  * where, what it says, why it needs a tap, Full text (the whole message the agent gets, as plain text)
  * and Open on the forge. What only looks like the agent's own post waits hidden behind
  * "Looks like an agent's own post · Show"; what was put aside because too many waited is counted
- * ("12 older outsider comments set aside"). Nothing shows while nothing waits and auto-send hasn't acted
- * (tf-hostd ≥ 0.10.0 with PR feedback on, §6.36).
+ * ("12 older outsider comments set aside"). Many chips fold into "N more", so the transcript keeps its room (Send all
+ * then names what needs a check among the folded ones); while a phone's keyboard is up only the title line stays.
+ * Nothing shows while nothing waits and auto-send hasn't acted (tf-hostd ≥ 0.10.0 with PR feedback on, §6.36).
  */
 export function FeedbackStrip({ hostId, agentId, agentKey, onEdit }: { hostId: string; agentId: string; agentKey: string; onEdit(text: string): void }) {
   const { items: all, pulls, aside } = useAgentFeedback(hostId, agentId);
-  const parked = useAgent(agentKey)?.parked != null;
+  const agent = useAgent(agentKey);
+  const parked = agent?.parked != null;
+  const mobile = useIsMobile();
+  const sideways = useSideways();
+  const cap = sideways ? 0 : mobile ? PHONE_CHIPS : DESKTOP_CHIPS;
   const [busy, setBusy] = useState<string | null>(null);
   const [reveal, setReveal] = useState(false);
+  const [unfolded, setUnfolded] = useState(false);
   const items = shown(all, reveal);
   const hidden = reveal ? undefined : ownPostLine(all);
   const setAside = asideLine(aside);
   const auto = pulls.filter((p) => p.autoSend && (p.rounds > 0 || p.paused || all.some((i) => onPull(i, p))));
   const groups = chipGroups(items);
+  /** The chips as they stand: only a change of it moves one (else motion measures the page on every render, each key typed). */
+  const row = groups.map((g) => `${g[0]!.id}×${g.length}`).join();
+  const chips = unfolded ? groups : groups.slice(0, cap);
+  const folded = groups.slice(chips.length).flat();
   const waiting = items.filter((i) => !i.auto);
   const sendable = groups.filter((g) => !g[0]!.auto);
   const named = sources(items) > 1;
@@ -46,6 +60,18 @@ export function FeedbackStrip({ hostId, agentId, agentKey, onEdit }: { hostId: s
     } finally {
       setBusy(null);
     }
+  };
+  const sendAll = async () => {
+    // untrusted comments nobody sees among the chips: said first
+    if (folded.some((i) => !i.auto && !i.trusted) && !(await maySend(waiting, agent?.name ?? agentId))) return;
+    await run("all", () =>
+      sendFeedback(
+        hostId,
+        agentId,
+        waiting.map((i) => i.id),
+        parked,
+      ),
+    );
   };
   const edit = (ids: string[], key: string) =>
     run(key, async () => {
@@ -70,7 +96,7 @@ export function FeedbackStrip({ hostId, agentId, agentKey, onEdit }: { hostId: s
               {waiting.length > 0 ? ` · ${waiting.length}` : ""}
             </span>
             {auto.map((p) => (
-              <span key={`${p.issue ? "i" : "p"}:${p.repo}#${p.number}`} className="flex min-w-0 items-center gap-1 text-[11px] font-semibold text-mute">
+              <span key={`${p.issue ? "i" : "p"}:${p.repo}#${p.number}`} className="flex min-w-0 items-center gap-1 text-[11px] font-semibold text-mute kb:hidden">
                 <span className="truncate">{autoLine(p)}</span>
                 <IconButton
                   label={p.paused ? `Resume auto-send on ${pullRef(p)}` : `Pause auto-send on ${pullRef(p)}`}
@@ -82,30 +108,26 @@ export function FeedbackStrip({ hostId, agentId, agentKey, onEdit }: { hostId: s
                 </IconButton>
               </span>
             ))}
-            {sendable.length > 1 && (
-              <Button
-                size="sm"
-                variant="secondary"
-                className="ml-auto"
-                loading={busy === "all"}
-                disabled={busy !== null}
-                onClick={() =>
-                  void run("all", () =>
-                    sendFeedback(
-                      hostId,
-                      agentId,
-                      waiting.map((i) => i.id),
-                      parked,
-                    ),
-                  )
-                }
+            {groups.length > cap && (
+              <button
+                type="button"
+                aria-expanded={unfolded}
+                onClick={() => setUnfolded(!unfolded)}
+                className="relative flex touch-hit items-center gap-1 rounded-sm text-[11px] font-bold text-accent-ink pressable focus-ring kb:hidden"
               >
+                {folded.some((i) => !i.trusted) && <ShieldAlert className="size-3 shrink-0 text-warn" aria-label="Some need your check" />}
+                {unfolded ? "Fewer" : cap > 0 ? `${groups.length - cap} more` : "Show"}
+                <ChevronDown className={cn("size-3 shrink-0 transition-transform", unfolded && "rotate-180")} aria-hidden />
+              </button>
+            )}
+            {sendable.length > 1 && (
+              <Button size="sm" variant="secondary" className="ml-auto" loading={busy === "all"} disabled={busy !== null} onClick={() => void sendAll()}>
                 {parked ? `${reviveLabel(waiting)} all` : `Send all ${waiting.length}`}
               </Button>
             )}
           </div>
           {(hidden || setAside) && (
-            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold text-mute">
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-semibold text-mute kb:hidden">
               {hidden && (
                 <span className="flex items-center gap-1" data-testid="pr-feedback-own-post">
                   <EyeOff className="size-3 shrink-0" aria-hidden />
@@ -119,16 +141,18 @@ export function FeedbackStrip({ hostId, agentId, agentKey, onEdit }: { hostId: s
               {setAside && <span data-testid="pr-feedback-aside">{setAside}</span>}
             </div>
           )}
-          {items.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5">
-              <AnimatePresence initial={false} mode="popLayout">
-                {groups.map((g) => {
+          {chips.length > 0 && (
+            <motion.div layoutScroll className={cn("flex flex-wrap items-center gap-1.5 kb:hidden", unfolded && "max-h-[40dvh] overflow-y-auto overscroll-contain")}>
+              {/* folded and unfolded each its own list: chips move for what comes and goes, not for that */}
+              <AnimatePresence key={String(unfolded)} initial={false} mode="popLayout">
+                {chips.map((g) => {
                   const ids = g.map((i) => i.id);
                   const first = g[0]!;
                   const thread = first.auto ? pulls.find((p) => onPull(first, p)) : undefined;
                   return (
                     <Chip
                       key={first.id}
+                      row={row}
                       group={g}
                       named={named}
                       busy={busy}
@@ -143,7 +167,7 @@ export function FeedbackStrip({ hostId, agentId, agentKey, onEdit }: { hostId: s
                   );
                 })}
               </AnimatePresence>
-            </div>
+            </motion.div>
           )}
           {full && (
             <FullTextDialog
@@ -194,6 +218,7 @@ function ChipTip({ group }: { group: PrFeedbackItem[] }) {
 }
 
 function Chip({
+  row,
   group,
   named,
   busy,
@@ -205,6 +230,8 @@ function Chip({
   onDismiss,
   onFullText,
 }: {
+  /** The strip's chips, in order: when it changes, this one may have to move. */
+  row: string;
   group: PrFeedbackItem[];
   named: boolean;
   busy: string | null;
@@ -223,6 +250,7 @@ function Chip({
   return (
     <motion.span
       layout
+      layoutDependency={row}
       initial={{ opacity: 0, scale: 0.85, y: 6 }}
       animate={{ opacity: 1, scale: 1, y: 0, transition: spring.bouncy }}
       exit={{ opacity: 0, scale: 0.85, y: -8, transition: { duration: 0.2 } }}

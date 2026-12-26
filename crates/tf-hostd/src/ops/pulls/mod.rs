@@ -51,13 +51,14 @@ use crate::forge::{self, Repo};
 use crate::ops::{Ctx, to_value};
 use crate::util::{clip, new_id, now_ms};
 use github::Cache;
-use store::{Presented, StoreData};
+use store::{Presented, Store, StoreData};
 pub(crate) use watch::look_now_and_then;
 
 /// Pull requests read from GitHub at once.
 const PARALLEL: usize = 4;
-/// A merge can wait for GitHub's checks of the base branch.
-const MERGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// A merge can wait for GitHub's checks of the base branch. Public for the app's request timeouts
+/// (tf-client `timeout_for`), which must outlast it.
+pub const MERGE_TIMEOUT: Duration = Duration::from_secs(180);
 /// The agent's summary of a set.
 const SET_NOTE_MAX: usize = 8 * 1024;
 const TITLE_MAX: usize = 120;
@@ -160,8 +161,7 @@ fn forge_field(f: Forge) -> Option<Forge> {
 
 /// One per hostd home: the sets, the cache of what GitHub and GitLab said and their pictures.
 pub struct Pulls {
-    file: PathBuf,
-    data: Mutex<StoreData>,
+    store: Arc<Store>,
     pub(crate) cache: Cache,
     images: image::Images,
     watch: watch::Watch,
@@ -183,8 +183,7 @@ pub fn service(home: &Path) -> Arc<Pulls> {
 impl Pulls {
     pub fn open(file: PathBuf) -> Self {
         Self {
-            data: Mutex::new(StoreData::load(&file)),
-            file,
+            store: Arc::new(Store::open(file)),
             cache: Cache::default(),
             images: image::Images::default(),
             watch: watch::Watch::default(),
@@ -192,21 +191,22 @@ impl Pulls {
     }
 
     fn read<R>(&self, f: impl FnOnce(&StoreData) -> R) -> R {
-        f(&self.data.lock().unwrap())
+        self.store.read(f)
     }
 
-    /// A change, written down at once (`rev` moves with every change: while it stands, there is
-    /// nothing to write).
-    fn with<R>(&self, f: impl FnOnce(&mut StoreData) -> R) -> R {
-        let mut data = self.data.lock().unwrap();
-        let rev = data.rev;
-        let out = f(&mut data);
-        if data.rev != rev
-            && let Err(e) = data.save(&self.file)
-        {
-            tracing::warn!(path = %self.file.display(), "pull requests: save failed: {e}");
+    /// A change, on disk when this returns.
+    async fn with<R>(&self, f: impl FnOnce(&mut StoreData) -> R) -> R {
+        let (out, changed) = self.store.change(f);
+        if changed {
+            let _ = self.write().await;
         }
         out
+    }
+
+    /// Writes what changed, on the blocking pool, awaited or not.
+    fn write(&self) -> tokio::task::JoinHandle<()> {
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.save())
     }
 }
 
@@ -253,15 +253,16 @@ pub fn follow(ctx: &Ctx) {
     for m in &moved {
         info!(set = %m.set, agent = %m.agent_id, "pull requests: the set's agent is {} now", m.agent_name);
     }
-    svc.with(|d| d.follow(session, moved));
+    svc.store.change(|d| d.follow(session, moved));
+    svc.write();
     publish(ctx, &svc);
 }
 
 /// What the forge says of pull requests of `repo` now, noted in every set that has them. A set they
 /// finish is no longer the user's turn on any device; what announced it is read there too (`by`:
 /// the device that merged, else the forge).
-fn note(ctx: &Ctx, svc: &Pulls, repo: SetRepo<'_>, pulls: &[PullRequest], by: &str) {
-    let seen = svc.with(|d| d.seen(repo, pulls, now_ms()));
+async fn note(ctx: &Ctx, svc: &Pulls, repo: SetRepo<'_>, pulls: &[PullRequest], by: &str) {
+    let seen = svc.with(|d| d.seen(repo, pulls, now_ms())).await;
     for (session, notification) in seen.finished {
         ctx.notify
             .read_everywhere(&session, notification.into_iter().collect(), by);
@@ -310,7 +311,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
         M::PullsDiff(p) => to_value(diff_of(ctx, &svc, &p).await?),
         M::PullsImage(p) => to_value(image_of(ctx, &svc, &p).await?),
         M::PullsUpdate(p) => {
-            let set = svc.with(|d| {
+            let update = |d: &mut StoreData| {
                 d.update(
                     &ctx.herdr_session,
                     &p.id,
@@ -319,7 +320,8 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
                     p.status,
                     now_ms(),
                 )
-            })?;
+            };
+            let set = svc.with(update).await?;
             publish(ctx, &svc);
             if p.status == Some(PullSetStatus::Dismissed) {
                 announced_read(ctx, &set, &client.info().device);
@@ -375,7 +377,7 @@ async fn get(ctx: &Ctx, svc: &Pulls, id: &str, refresh: bool) -> Result<PullSetV
             Err(e) => errors.push(format!("{}: {}", words.n(n), e.message)),
         }
     }
-    note(ctx, svc, SetRepo::of(&set), &pulls, words.site());
+    note(ctx, svc, SetRepo::of(&set), &pulls, words.site()).await;
     let set = svc.read(|d| d.get(&ctx.herdr_session, id).cloned())?;
     let plan = plan::plan(&set.pulls, &pulls);
     Ok(PullSetView {
@@ -444,7 +446,7 @@ async fn send(
         .filter_map(|(n, r)| r.ok().map(|f| (n, f.pr)))
         .collect();
     let live: Vec<PullRequest> = pulls.values().cloned().collect();
-    note(ctx, svc, SetRepo::of(&set), &live, words.site());
+    note(ctx, svc, SetRepo::of(&set), &live, words.site()).await;
     let set = svc.read(|d| d.get(&ctx.herdr_session, &p.id).cloned())?;
     let plan = plan::plan(&set.pulls, &live);
     let (text, order) = message::compose(
@@ -493,7 +495,9 @@ async fn send(
         order: order.clone(),
         text: text.clone(),
     };
-    let set = svc.with(|d| d.sent(&ctx.herdr_session, &p.id, send))?;
+    let set = svc
+        .with(|d| d.sent(&ctx.herdr_session, &p.id, send))
+        .await?;
     announced_read(ctx, &set, &client.info().device);
     let (approved, changes) = store::verdicts(&set);
     let listed = || {
@@ -673,7 +677,8 @@ async fn merge(
             repo,
             std::slice::from_ref(pr),
             &client.info().device,
-        );
+        )
+        .await;
     }
     let merged = now.as_ref().is_some_and(|pr| pr.state == "MERGED");
     let auto = now.as_ref().is_some_and(|pr| pr.auto_merge.is_some());
@@ -708,7 +713,7 @@ async fn merge(
         );
     }
     info!(set = %set.id, number = p.number, merged, auto, "pull requests: {message}");
-    svc.with(|d| d.rev += 1);
+    svc.with(|d| d.rev += 1).await;
     publish(ctx, svc);
     Ok(PullMergeResult {
         merged,
@@ -1367,7 +1372,9 @@ pub async fn present(c: &Caller, p: Present, how: String) -> Result<Reply, ApiEr
     let now = now_ms();
     let session = c.ctx.herdr_session.clone();
     let words = Words::of(p.presented.forge);
-    let (set, new) = svc.with(|d| d.present(&session, p.presented, || new_id("ps"), now))?;
+    let (set, new) = svc
+        .with(|d| d.present(&session, p.presented, || new_id("ps"), now))
+        .await?;
     let count = set.pulls.len();
     if set.finished.is_none() {
         let notification = new_id("n");
@@ -1391,7 +1398,7 @@ pub async fn present(c: &Caller, p: Present, how: String) -> Result<Reply, ApiEr
             }],
             waits: Some(true),
         });
-        svc.with(|d| d.noted(&session, &set.id, notification));
+        svc.with(|d| d.noted(&session, &set.id, notification)).await;
     }
     publish(&c.ctx, &svc);
     let plan = plan::plan(&set.pulls, &p.pulls);

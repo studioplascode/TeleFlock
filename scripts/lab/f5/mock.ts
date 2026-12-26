@@ -15,9 +15,13 @@
  * attempt 2 streams thinking nobody can see (its signature only) for 10 s and then sends nothing but
  * a ping every 2 s, attempt 3 answers. omp retries the 429 inside the request, so its trace has both.
  *
+ * It also plays Amazon Bedrock (`api: bedrock-converse-stream`; POST /model/<id>/converse-stream, AWS
+ * event-stream frames), whose stream omp's request trace never sees: 9 s without an event, as a model
+ * that thinks unseen, then 40 pieces of text in 10 s.
+ *
  * Log (`MOCK_LOG`, else `$HOME/f5-mock.log`): `#<n> attempt=<k> users=<u> msgs=<m> last-user="…"` per
- * turn request, `#<n> STALLS` / `REFUSES` / `THINKS` (then `SILENT`) / `ANSWERS`, `#<n> closed by
- * client`. 127.0.0.1:18791 (`MOCK_PORT`).
+ * turn request, `#<n> STALLS` / `REFUSES` / `THINKS` (then `SILENT`) / `ANSWERS`, `#<n> CONVERSES` (then
+ * `TALKS`), `#<n> closed by client`. 127.0.0.1:18791 (`MOCK_PORT`).
  */
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
@@ -89,6 +93,50 @@ function sse(n: number, model: string, reply: string | null | { unseen: true }, 
 	return new Response(out, { headers: { "content-type": "text/event-stream; charset=utf-8", "cache-control": "no-cache" } });
 }
 
+/** One AWS event-stream message: lengths and their CRC, string headers, the JSON payload, a CRC over all of it. */
+function awsFrame(event: string, payload: Json): Uint8Array {
+	const headers = Object.entries({ ":message-type": "event", ":event-type": event, ":content-type": "application/json" }).flatMap(([name, value]) => [name.length, ...encoder.encode(name), 7, value.length >> 8, value.length & 255, ...encoder.encode(value)]);
+	const body = encoder.encode(JSON.stringify(payload));
+	const out = new Uint8Array(16 + headers.length + body.length);
+	const view = new DataView(out.buffer);
+	view.setUint32(0, out.length);
+	view.setUint32(4, headers.length);
+	view.setUint32(8, Bun.hash.crc32(out.subarray(0, 8)));
+	out.set(headers, 12);
+	out.set(body, 12 + headers.length);
+	view.setUint32(out.length - 4, Bun.hash.crc32(out.subarray(0, out.length - 4)));
+	return out;
+}
+
+/** Bedrock's reply: silent for 9 s, then text for 10 s. */
+function converse(n: number): Response {
+	let closed = false;
+	const out = new ReadableStream<Uint8Array>({
+		async start(controller) {
+			const send = (event: string, payload: Json) => {
+				if (!closed) controller.enqueue(awsFrame(event, payload));
+			};
+			send("messageStart", { role: "assistant" });
+			await Bun.sleep(9000);
+			log(`#${n} TALKS`);
+			for (let i = 1; i <= 40; i++) {
+				send("contentBlockDelta", { contentBlockIndex: 0, delta: { text: `Part ${i} of 40. ` } });
+				await Bun.sleep(250);
+			}
+			send("contentBlockStop", { contentBlockIndex: 0 });
+			send("messageStop", { stopReason: "end_turn" });
+			send("metadata", { usage: { inputTokens: 100, outputTokens: 200, totalTokens: 300 }, metrics: { latencyMs: 19_000 } });
+			if (!closed) controller.close();
+			closed = true;
+		},
+		cancel() {
+			closed = true;
+			log(`#${n} closed by client`);
+		},
+	});
+	return new Response(out, { headers: { "content-type": "application/vnd.amazon.eventstream", "x-amzn-requestid": `f5-${n}` } });
+}
+
 const server = Bun.serve({
 	hostname: "127.0.0.1",
 	port: PORT,
@@ -96,6 +144,11 @@ const server = Bun.serve({
 	async fetch(req) {
 		const path = new URL(req.url).pathname.replace(/\/+$/, "");
 		if (req.method === "POST" && path.endsWith("/messages/count_tokens")) return Response.json({ input_tokens: 100 });
+		if (req.method === "POST" && path.endsWith("/converse-stream")) {
+			const n = ++seq;
+			log(`#${n} CONVERSES`);
+			return converse(n);
+		}
 		if (req.method !== "POST" || !path.endsWith("/messages")) return new Response("ok\n");
 		const n = ++seq;
 		const raw = await req.text();

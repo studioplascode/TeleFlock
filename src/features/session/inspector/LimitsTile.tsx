@@ -1,9 +1,9 @@
 import { Gauge } from "lucide-react";
 import type { ReactNode } from "react";
-import { describePace, formatPct, formatSpan, LIMITS_EVERY_MS, paceBasis, parseAgentKey, type SessionLimits, sessionLimits, tightestWindow, useAccountLimits, useAgent, type WindowPace } from "@/core";
+import { describePace, formatSpan, LIMITS_EVERY_MS, paceBasis, parseAgentKey, type SessionLimits, sessionLimits, tightestWindow, useAccountLimits, useAgent, useTps, type WindowPace } from "@/core";
 import type { LimitWindow } from "@/core/gen";
 import { cn, formatAge, type Status, Tooltip, useNow, useWindowActive } from "@/design";
-import { PROVIDER_NAMES, paceStatus } from "@/features/usage/limitsUi";
+import { limitsOwner, limitsProvider, paceStatus, windowLeft } from "@/features/usage/limitsUi";
 
 export interface SessionLimitsView {
   limits?: SessionLimits;
@@ -27,12 +27,15 @@ export function useSessionLimits(agentKey: string): SessionLimitsView {
   return { limits, tight, unpinned, now };
 }
 
-function estimateText(v: SessionLimitsView, tps: number | undefined): string {
+/** Where the estimate comes from (the meter's tooltip). */
+function Estimate({ agentKey, view: v }: { agentKey: string; view: SessionLimitsView }) {
+  const tps = useTps(agentKey);
   const { limits, tight } = v;
   if (!limits || !tight) return "";
   const { pace, window } = tight;
+  const owner = limitsOwner(limits.account);
   const lines = [
-    `${PROVIDER_NAMES[limits.account.provider] ?? limits.account.provider} · ${limits.account.label}${limits.pinned ? "" : " (the provider's only account)"}.`,
+    `${limitsProvider(limits.account.provider)}${owner ? ` · ${owner}` : ""}${limits.pinned ? "" : " (the provider's only account)"}.`,
     `Tightest of ${limits.windows.length} window${limits.windows.length === 1 ? "" : "s"} for this model: ${window.label}.`,
   ];
   if (pace.ratePerHour != null)
@@ -84,7 +87,7 @@ export function Meter({ term, reading, fill, status, detail, label }: { term: Re
 }
 
 /** "limit 41% left": the session account's tightest window, as a bar of what is left, plus time left at the current pace. */
-export function LimitsMeter({ agentKey, tps }: { agentKey: string; tps?: number }) {
+export function LimitsMeter({ agentKey }: { agentKey: string }) {
   const v = useSessionLimits(agentKey);
   const { limits, tight } = v;
   if (!limits || !tight) {
@@ -98,16 +101,16 @@ export function LimitsMeter({ agentKey, tps }: { agentKey: string; tps?: number 
   }
   const { window, pace } = tight;
   const status = paceStatus(window, pace);
-  const remaining = pace.remaining ?? 0;
+  const left = windowLeft(pace) ?? "0% left";
   return (
-    <Tooltip content={estimateText(v, tps)} className="max-w-80">
+    <Tooltip content={<Estimate agentKey={agentKey} view={v} />} className="max-w-80">
       <div data-limits-tile tabIndex={0} className="focus-ring min-w-0 flex-1 rounded-sm">
         <Meter
           term="limit"
-          reading={`${formatPct(remaining)} left`}
-          fill={remaining * 100}
+          reading={left}
+          fill={(pace.remaining ?? 0) * 100}
           status={status === "needs-you" || status === "error" ? status : undefined}
-          label={`${formatPct(remaining)} of ${window.label} left`}
+          label={`${window.label}: ${left}`}
           detail={
             <>
               <span className={cn("block", (pace.outcome === "runsOut" || pace.outcome === "exhausted") && "text-ink-2")}>

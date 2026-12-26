@@ -1,4 +1,4 @@
-import type { RambleFix } from "@/core/ai";
+import type { RambleFix } from "@/core/ramblePrompt";
 import { fold, trailingNonWord } from "./dictionary";
 import { spokenWords } from "./vocabulary";
 

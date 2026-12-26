@@ -55,6 +55,8 @@ use crate::util::{clip, new_id, now_ms};
 const IDLE: Duration = Duration::from_secs(30);
 /// Changes are written at most this often.
 const SAVE_EVERY: Duration = Duration::from_secs(1);
+/// After a save that failed (a full disk), the next try.
+const SAVE_AGAIN: Duration = Duration::from_secs(30);
 /// Countdowns and policies of gone agents, and review items past their time, are swept this often.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// `deliver` found the policy no longer allows an answer now (not an error: the countdown stands).
@@ -74,6 +76,8 @@ pub struct AutoAnswers {
 struct Shared {
     session: String,
     file: PathBuf,
+    /// Held from the copy of the core to its file's rename: an older state never lands after a newer one.
+    saving: tokio::sync::Mutex<()>,
     core: Mutex<Core>,
     /// Wakes the worker: a policy changed, an app connected or disconnected, a countdown started.
     wake: Notify,
@@ -88,7 +92,7 @@ impl AutoAnswers {
     }
 
     fn with(file: PathBuf, session: &str, data: SessionData, now: Millis) -> Self {
-        Self { inner: Arc::new(Shared { session: session.to_string(), file, core: Mutex::new(Core::new(data, now)), wake: Notify::new() }) }
+        Self { inner: Arc::new(Shared { session: session.to_string(), file, saving: Default::default(), core: Mutex::new(Core::new(data, now)), wake: Notify::new() }) }
     }
 
     fn core(&self) -> MutexGuard<'_, Core> {
@@ -97,6 +101,35 @@ impl AutoAnswers {
 
     fn wake(&self) {
         self.inner.wake.notify_one();
+    }
+
+    /// Changes a setting, once it is saved: `f` on a copy that goes to the file, then on the core
+    /// itself, which went on meanwhile. On an error everything is as before.
+    async fn change<T>(&self, f: impl Fn(&mut Core) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        let _one = self.inner.saving.lock().await;
+        let mut next = self.core().clone();
+        f(&mut next)?;
+        if let Some((data, _)) = next.unsaved() {
+            self.write(data).await?;
+        }
+        f(&mut self.core())
+    }
+
+    /// Saves what changed since the last save; after an error it is still to save.
+    async fn save(&self) -> Result<(), ApiError> {
+        let _one = self.inner.saving.lock().await;
+        let Some((data, change)) = self.core().unsaved() else {
+            return Ok(());
+        };
+        self.write(data).await?;
+        self.core().saved(change);
+        Ok(())
+    }
+
+    async fn write(&self, data: SessionData) -> Result<(), ApiError> {
+        let (file, session) = (self.inner.file.clone(), self.inner.session.clone());
+        let res = tokio::task::spawn_blocking(move || store::save(&file, &session, &data)).await;
+        res.map_err(std::io::Error::other).flatten().map_err(|e| ApiError::new("io_error", format!("write {}: {e}", self.inner.file.display())))
     }
 
     /// The board built `agent` (`has_clients`: an app is connected to this session): starts,
@@ -150,25 +183,35 @@ fn changed(ctx: &Ctx) {
 }
 
 /// `host.autoAnswerSet`: the session's default.
-pub fn set_default(ctx: &Ctx, policy: AutoAnswer) -> Result<AutoAnswer, ApiError> {
+pub async fn set_default(ctx: &Ctx, policy: AutoAnswer) -> Result<AutoAnswer, ApiError> {
     policy.validate()?;
     // The board's rebuild locks the store, then the core: never the other way round.
-    let apps = ctx.state.has_clients();
-    ctx.auto_answer.core().set_default(policy.clone(), now_ms(), apps);
+    let (now, apps) = (now_ms(), ctx.state.has_clients());
+    ctx.auto_answer
+        .change(|c| {
+            c.set_default(policy.clone(), now, apps);
+            Ok(())
+        })
+        .await?;
     info!(session = %ctx.herdr_session, enabled = policy.enabled, after_secs = policy.after_secs, only_when_no_app = policy.only_when_no_app, "decide for me: host default set");
     changed(ctx);
     Ok(policy)
 }
 
 /// `agent.setAutoAnswer`.
-pub fn set_agent(ctx: &Ctx, p: SetAutoAnswerParams) -> Result<(), ApiError> {
+pub async fn set_agent(ctx: &Ctx, p: SetAutoAnswerParams) -> Result<(), ApiError> {
     known_omp_agent(ctx, &p.agent_id)?;
     if let Some(policy) = &p.policy {
         policy.validate()?;
     }
+    let (now, apps) = (now_ms(), ctx.state.has_clients());
+    ctx.auto_answer
+        .change(|c| {
+            c.set_own(&p.agent_id, p.policy.clone(), now, apps);
+            Ok(())
+        })
+        .await?;
     info!(session = %ctx.herdr_session, agent = %p.agent_id, policy = ?p.policy, "decide for me: agent policy set");
-    let apps = ctx.state.has_clients();
-    ctx.auto_answer.core().set_own(&p.agent_id, p.policy, now_ms(), apps);
     changed(ctx);
     Ok(())
 }
@@ -213,14 +256,16 @@ pub fn forget(ctx: &Ctx, agent_id: &str) {
 
 /// `host.awaySet` from device `by`: the user is away for the next `secs` (or back now), for every
 /// app of the session (`HostInfo.away`); clocks start or stop at once.
-pub fn set_away(ctx: &Ctx, by: &str, p: AwaySetParams) -> Result<AwayInfo, ApiError> {
+pub async fn set_away(ctx: &Ctx, by: &str, p: AwaySetParams) -> Result<AwayInfo, ApiError> {
     // The board's rebuild locks the store, then the core: never the other way round.
-    let apps = ctx.state.has_clients();
-    let info = {
-        let mut c = ctx.auto_answer.core();
-        c.set_away(p.secs, p.plan, by, || new_id("away"), now_ms(), apps)?;
-        c.away_info()
-    };
+    let (now, apps, id) = (now_ms(), ctx.state.has_clients(), new_id("away"));
+    let info = ctx
+        .auto_answer
+        .change(|c| {
+            c.set_away(p.secs, p.plan.clone(), by, || id.clone(), now, apps)?;
+            Ok(c.away_info())
+        })
+        .await?;
     let w = info.window.as_ref();
     info!(session = %ctx.herdr_session, by, secs = ?p.secs, until = ?w.map(|w| w.until), ended = ?w.and_then(|w| w.ended_at), plan = w.map_or(0, |w| w.plan.len()), "decide for me: away");
     changed(ctx);
@@ -377,7 +422,7 @@ fn typed_note(waited_ms: i64, away_left: Option<i64>) -> String {
 fn decline_answer(kind: Declinable, needs: Option<&NeedsYou>, waited_ms: i64, away_left: Option<i64>) -> Answer {
     let no = (kind == Declinable::Confirm).then(|| needs.and_then(|n| n.options.iter().find(|o| o.id == "No"))).flatten();
     let typed = (kind == Declinable::Ask && needs.is_some_and(|n| n.allow_other && n.secret.is_none())).then(|| typed_note(waited_ms, away_left));
-    Answer { choices: no.map(|o| vec![o.id.clone()]).unwrap_or_default(), cancel: no.is_none() && typed.is_none(), text: typed, chat: false, back: false, skip: false, finish: false, decline: false }
+    Answer { choices: no.map(|o| vec![o.id.clone()]).unwrap_or_default(), cancel: no.is_none() && typed.is_none(), text: typed, chat: false, back: false, skip: false, finish: false, decline: false, note: None }
 }
 
 // ───────────────────────────── worker ─────────────────────────────
@@ -392,7 +437,7 @@ pub fn start_session(ctx: &Arc<Ctx>) {
 
 async fn run(ctx: Arc<Ctx>) {
     let aa = ctx.auto_answer.clone();
-    let mut last_save: Option<Instant> = None;
+    let mut save_from = Instant::now();
     let mut last_sweep = Instant::now();
     loop {
         let now = now_ms();
@@ -416,8 +461,7 @@ async fn run(ctx: Arc<Ctx>) {
         if !notes.is_empty() {
             // Saved before they go out: a note handed out is never sent twice, not even after a
             // restart (it counts as delivered then).
-            save(&aa).await;
-            last_save = Some(Instant::now());
+            save_from = save(&aa).await;
             for n in notes {
                 tokio::spawn(send_note(ctx.clone(), n));
             }
@@ -438,12 +482,9 @@ async fn run(ctx: Arc<Ctx>) {
         }
         let mut sleep = next.map_or(IDLE, |at| Duration::from_millis((at - now).clamp(0, IDLE.as_millis() as i64) as u64));
         if aa.core().is_dirty() {
-            match last_save.map(|t| t.elapsed()) {
-                Some(since) if since < SAVE_EVERY => sleep = sleep.min(SAVE_EVERY - since),
-                _ => {
-                    save(&aa).await;
-                    last_save = Some(Instant::now());
-                }
+            match save_from.saturating_duration_since(Instant::now()) {
+                Duration::ZERO => save_from = save(&aa).await,
+                left => sleep = sleep.min(left),
             }
         }
         tokio::select! {
@@ -457,15 +498,16 @@ async fn run(ctx: Arc<Ctx>) {
     }
 }
 
-async fn save(aa: &AutoAnswers) {
-    let Some(data) = aa.core().take_dirty() else {
-        return;
+/// Saves what changed; when the worker may save again.
+async fn save(aa: &AutoAnswers) -> Instant {
+    let pause = match aa.save().await {
+        Ok(()) => SAVE_EVERY,
+        Err(e) => {
+            warn!(session = %aa.inner.session, "decide for me: {}; trying again", e.message);
+            SAVE_AGAIN
+        }
     };
-    let (file, session) = (aa.inner.file.clone(), aa.inner.session.clone());
-    let res = tokio::task::spawn_blocking(move || store::save(&file, &session, &data)).await;
-    if let Ok(Err(e)) | Err(e) = res.map_err(std::io::Error::other) {
-        warn!(session = %aa.inner.session, "decide for me: saving {}: {e}", store::FILE);
-    }
+    Instant::now() + pause
 }
 
 /// Answers (or declines) a countdown that fell due, and records what happened: an answer sent
@@ -616,7 +658,7 @@ fn ready(ctx: &Ctx, f: &Fire) -> Result<(Agent, Arc<crate::omp::OmpSession>), Ap
 /// the board showed it then (its question and options, for the review item).
 async fn deliver(ctx: &Ctx, f: &Fire) -> Result<Agent, ApiError> {
     let (agent, s) = ready(ctx, f)?;
-    s.answer(&f.request_id, &Answer { choices: f.picks.clone(), text: f.text.clone(), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false }).await?;
+    s.answer(&f.request_id, &Answer { choices: f.picks.clone(), text: f.text.clone(), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None }).await?;
     Ok(agent)
 }
 
@@ -752,7 +794,7 @@ pub fn start(daemon: &Arc<Daemon>) {
         let file = store::path(&daemon.paths);
         let sessions: BTreeMap<String, SessionData> = tokio::task::spawn_blocking(move || store::sessions(&file)).await.unwrap_or_default();
         for (session, data) in sessions {
-            if !wants_context(&data) {
+            if !wants_context(&data) || crate::herdr_health::dropped(&session) {
                 continue;
             }
             let name = (session != "default").then_some(session.as_str());
@@ -1061,6 +1103,33 @@ mod tests {
         assert!(d.earlier && d.text.as_deref() == Some("MariaDB") && d.options.iter().all(|o| !o.picked));
     }
 
+    /// A disk that takes no writes (here: the folder is missing): a setting that could not be saved
+    /// is not confirmed and changes nothing; what changed otherwise is saved once it can be.
+    #[tokio::test]
+    async fn a_setting_counts_once_it_is_saved_and_a_failed_save_is_made_up_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("home").join(store::FILE);
+        let aa = AutoAnswers::with(file.clone(), "lab", SessionData::default(), 0);
+        let on = AutoAnswer { enabled: true, after_secs: 600, only_when_no_app: false };
+        let switch_on = |c: &mut Core| {
+            c.set_default(on.clone(), 5, false);
+            Ok(())
+        };
+        assert_eq!(aa.change(switch_on).await.unwrap_err().code, "io_error");
+        assert_eq!(aa.host_default(), AutoAnswer::OFF);
+
+        // A launch gave its agent a policy: nobody to tell, so it is still to save.
+        aa.core().set_own("a1", Some(on.clone()), 5, false);
+        assert!(aa.save().await.is_err());
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        aa.save().await.unwrap();
+        assert_eq!(store::load(&file, "lab").agents["a1"].policy, on);
+        assert!(!aa.core().is_dirty());
+
+        aa.change(switch_on).await.unwrap();
+        assert_eq!((aa.host_default(), store::load(&file, "lab").default), (on.clone(), Some(on)));
+    }
+
     fn drain(c: &crate::clients::ClientHandle) -> Vec<tf_proto::host::ServerMsg> {
         let mut lines = Vec::new();
         c.take_batch(&mut lines);
@@ -1122,7 +1191,7 @@ mod tests {
         let (desk, phone, old) = (app("c1", "Desk", true), app("c2", "Pixel", true), app("c3", "Old", false));
         for c in [&desk, &phone, &old] {
             state.attach_client(c);
-            notify.client_attached("lab", c);
+            notify.client_attached(&state, "lab", c);
             assert_eq!(decision_ids(&drain(c)), [["d1", "d2"]], "in the snapshot of an app that connects afterwards");
         }
 

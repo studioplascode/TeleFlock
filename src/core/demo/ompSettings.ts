@@ -15,6 +15,9 @@ const DEMO_VALUES: Record<string, unknown> = {
   "compaction.enabled": true,
   "statusLine.leftSegments": ["model", "mode", "path", "git", "pr", "context_pct"],
   "loop.conditionTimeoutMs": 120000,
+  // Two of TeleFlock's recommended settings are in place (./ompRecommend).
+  "startup.setupWizard": false,
+  "task.isolation.enabled": true,
   // Codex plan rate-limited → the same models on the API key; the default role's own chain.
   "retry.fallbackChains": { "openai-codex/*": ["openai/*"], default: ["anthropic/claude-sonnet-5:high", "openai/gpt-5.5:xhigh"] },
 };

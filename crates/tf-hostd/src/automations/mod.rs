@@ -525,10 +525,15 @@ impl Automations {
         a
     }
 
+    /// Writes down what automations did (their runs, cursors, worktrees).
     fn persist(&self, data: &StoreData) {
-        if let Err(e) = data.save(&self.paths.automations) {
-            warn!(path = %self.paths.automations.display(), "automations: save failed: {e}");
+        if let Err(e) = self.write(data) {
+            warn!("automations: {}", e.message);
         }
+    }
+
+    fn write(&self, data: &StoreData) -> Result<(), ApiError> {
+        data.save(&self.paths.automations).map_err(|e| ApiError::new("io_error", format!("write {}: {e}", self.paths.automations.display())))
     }
 
     /// The watches of `forge`.
@@ -646,11 +651,12 @@ impl Automations {
             info!(id = %id, path = %o.facts.path, branch = %o.facts.branch, "automation: made its own worktree");
             data.made(own_entry(&id, &d.name, session, &o.facts, None));
         }
+        let mut next = data.clone();
         let dedicated = own.map(|o| o.facts);
         let worktree = mode != AutomationWorktreeMode::InPlace;
         let triggers = d.triggers.take().unwrap_or_default();
         if let Some(given) = &d.id {
-            let Some(cur) = data.automations.iter_mut().find(|a| &a.id == given && a.herdr_session == session) else {
+            let Some(cur) = next.automations.iter_mut().find(|a| &a.id == given && a.herdr_session == session) else {
                 // Deleted meanwhile: the worktree it made stays in the ledger.
                 self.persist(&data);
                 return Err(not_found(given));
@@ -675,7 +681,7 @@ impl Automations {
             cur.auto_answer = d.auto_answer;
             cur.updated_at = now;
         } else {
-            data.automations.push(Automation {
+            next.automations.push(Automation {
                 id: id.clone(),
                 name: d.name,
                 enabled: d.enabled,
@@ -702,9 +708,10 @@ impl Automations {
             });
         }
         // Times before an edit never fire (nor count as missed), nor does a one-time run still owed.
-        data.scheduled_through.insert(id.clone(), now);
-        data.owed.remove(&id);
-        self.persist(&data);
+        next.scheduled_through.insert(id.clone(), now);
+        next.owed.remove(&id);
+        self.write(&next)?;
+        *data = next;
         let a = data.get(&id).expect("just saved");
         info!(id = %a.id, name = %a.name, triggers = a.triggers.len(), schedule = %a.schedule, enabled = a.enabled, mode = ?mode, "automation saved");
         let out = self.decorate(&data, a, now, &cron::local_tz());
@@ -744,8 +751,10 @@ impl Automations {
         if !data.get(id).is_some_and(|a| a.herdr_session == session) {
             return Err(not_found(id));
         }
-        data.remove(id);
-        self.persist(&data);
+        let mut next = data.clone();
+        next.remove(id);
+        self.write(&next)?;
+        *data = next;
         drop(data);
         info!(id, "automation deleted");
         self.kick.notify_one();
@@ -1410,6 +1419,56 @@ mod tests {
             next_run_at: None,
             last_run: None,
         }
+    }
+
+    /// A disk that takes no writes (here: the folder is missing): an automation that can't be
+    /// switched off or deleted for good stays as it was, instead of being back after a restart.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_that_cant_be_saved_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().join("home"), true);
+        let a = Automations::new(paths.clone(), 0, Weak::new());
+        let cwd = dir.path().display().to_string();
+        let hourly = AutomationTriggerSpec::Schedule { cron: "0 * * * *".into() };
+        let au1 = Automation { cwd: cwd.clone(), worktree: false, worktree_mode: Some(AutomationWorktreeMode::InPlace), herdr_session: "lab".into(), ..automation("au1", vec![hourly.clone()]) };
+        a.data.lock().unwrap().automations.push(au1.clone());
+        let off = AutomationDraft {
+            id: Some("au1".into()),
+            name: au1.name.clone(),
+            enabled: false,
+            schedule: au1.schedule.clone(),
+            triggers: Some(vec![hourly]),
+            cwd,
+            worktree: false,
+            worktree_mode: Some(AutomationWorktreeMode::InPlace),
+            prompt: au1.prompt.clone(),
+            model: None,
+            thinking: None,
+            plan: false,
+            role_models: Default::default(),
+            fallback_chains: Default::default(),
+            catch_up: false,
+            auto_answer: None,
+        };
+        let persist = crate::state::persist::Persist::load(dir.path().join("state.json"));
+        let stopped = tokio_util::sync::CancellationToken::new();
+        stopped.cancel();
+        let (bridge, _bridge_dir) = crate::bridge::fake::handle();
+        let omp = crate::omp::OmpHandle::start(0, persist.clone(), stopped, bridge.clone()).await;
+        let state = crate::state::StateHandle::new("lab", persist, omp.clone(), bridge.clone());
+        let ctx = Ctx::for_test("lab", dir.path(), state, omp, bridge).await;
+        let kept = || a.data.lock().unwrap().get("au1").map(|a| a.enabled);
+
+        assert_eq!(a.save(&ctx, off.clone()).await.unwrap_err().code, "io_error");
+        assert_eq!(a.delete("lab", "au1").unwrap_err().code, "io_error");
+        assert_eq!(kept(), Some(true));
+
+        std::fs::create_dir_all(&paths.home).unwrap();
+        assert!(!a.save(&ctx, off).await.unwrap().enabled);
+        assert!(!StoreData::load(&paths.automations).automations[0].enabled);
+        a.delete("lab", "au1").unwrap();
+        assert!(kept().is_none() && StoreData::load(&paths.automations).automations.is_empty());
     }
 
     #[test]

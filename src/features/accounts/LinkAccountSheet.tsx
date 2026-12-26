@@ -264,7 +264,7 @@ export function LinkAccountSheet({ hostId, host, open, onOpenChange, providers, 
 
   if (mobile)
     return (
-      <BottomSheet open={open} onOpenChange={onOpenChange} title={title} description={description} maxHeight="92dvh" autoFocus={false}>
+      <BottomSheet open={open} onOpenChange={onOpenChange} title={title} description={description} maxHeight="92dvh">
         {body}
       </BottomSheet>
     );

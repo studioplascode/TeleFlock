@@ -148,8 +148,8 @@ function report(s: AccountSpec, now: number): LimitAccount {
 
 /**
  * What omp reports for an account linked during the demo (or linked again after it expired):
- * Claude and ChatGPT accounts report their windows at once, on a steady pace of their own; other
- * providers report none.
+ * Claude and ChatGPT accounts report their windows at once, on a steady pace of their own,
+ * Neuralwatt the energy it meters and a prepaid balance; other providers report none.
  */
 export function demoLinkedReport(hostId: string, now: number, a: { provider: string; label: string; org?: string; plan?: string }): LimitAccount {
   const h = hash(keyOf(a));
@@ -157,6 +157,19 @@ export function demoLinkedReport(hostId: string, now: number, a: { provider: str
   const off = offset(hostId);
   const windows = a.provider === "anthropic" ? claude(0.05 + (h % 7) / 100, 0.003, 0.001, phase, off) : a.provider === "openai-codex" ? codex(0.07, 0.002, phase, off) : [];
   if (windows.length > 0) return report({ ...a, plan: a.plan ?? (a.provider === "anthropic" ? "pro" : "plus"), windows, work: AROUND_THE_CLOCK }, now);
+  if (a.provider === "neuralwatt")
+    return {
+      key: keyOf(a),
+      provider: a.provider,
+      label: a.label,
+      fetchedAt: now - REPORT_LAG,
+      windows: [
+        { id: "neuralwatt:daily-free", label: "Daily free", window: "Daily free", durationMs: DAY, resetsAt: now - (now % DAY) + DAY, used: 0.3518, status: "ok", amount: 0.3518, limit: 1, unit: "kwh", notes: [], samples: [] },
+        { id: "neuralwatt:credits", label: "API credits", status: "ok", remaining: 9.2, unit: "usd", notes: [], samples: [] },
+      ],
+      notes: ["Metered this month: $0.58 · 1.9342 kWh"],
+      disabled: false,
+    };
   return { key: keyOf(a), provider: a.provider, label: a.label, org: a.org, plan: a.plan, windows: [], notes: [], error: "omp reported no limit windows for this account", disabled: false };
 }
 

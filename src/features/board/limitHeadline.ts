@@ -1,6 +1,6 @@
-import { type HostLimits, describePace, formatPct, formatSpan, tightestWindow, type WindowPace } from "@/core";
+import { type HostLimits, describePace, formatSpan, tightestWindow, type WindowPace } from "@/core";
 import type { LimitWindow } from "@/core/gen";
-import { PROVIDER_NAMES } from "@/features/usage/limitsUi";
+import { limitsOwner, limitsProvider, windowLeft } from "@/features/usage/limitsUi";
 
 export interface LimitHeadline {
   /** "Claude 5h · 43% left · resets 2h 45m" (account named when several report limits). */
@@ -21,7 +21,7 @@ export function shortWindow(w: Pick<LimitWindow, "window" | "label">): string {
 const OUTCOME_RANK: Record<WindowPace["outcome"], number> = { exhausted: 0, runsOut: 1, resetsFirst: 2, idle: 2, unknown: 2, reset: 3 };
 
 interface AccountTightest {
-  label: string;
+  owner?: string;
   provider: string;
   best: { window: LimitWindow; pace: WindowPace };
 }
@@ -37,7 +37,7 @@ export function limitHeadline(byHost: Record<string, HostLimits>, now: number): 
     for (const a of h.data?.accounts ?? []) {
       if (accounts.has(a.key) || a.disabled) continue;
       const best = tightestWindow(a.windows, a.fetchedAt ?? h.data?.fetchedAt, now);
-      if (best) accounts.set(a.key, { label: a.label, provider: a.provider, best });
+      if (best) accounts.set(a.key, { owner: limitsOwner(a), provider: a.provider, best });
     }
   let top: AccountTightest | undefined;
   for (const c of accounts.values()) {
@@ -53,10 +53,9 @@ export function limitHeadline(byHost: Record<string, HostLimits>, now: number): 
   }
   if (!top) return null;
   const { window: w, pace } = top.best;
-  const provider = PROVIDER_NAMES[top.provider] ?? top.provider;
   const parts = [
-    `${provider} ${shortWindow(w)}${w.tier ? ` ${w.tier}` : ""}${accounts.size > 1 ? ` (${top.label})` : ""}`,
-    pace.remaining !== undefined ? `${formatPct(pace.remaining)} left` : undefined,
+    `${limitsProvider(top.provider)} ${shortWindow(w)}${w.tier ? ` ${w.tier}` : ""}${accounts.size > 1 && top.owner ? ` (${top.owner})` : ""}`,
+    windowLeft(pace),
     pace.resetsInMs !== undefined && pace.resetsInMs > 0 ? `resets ${formatSpan(pace.resetsInMs)}` : undefined,
   ];
   return {

@@ -1,6 +1,6 @@
 import { agentKey, getHostStates, getTranscript, markAgentNotificationsRead, navigate } from "@/core";
 import type { HostPage, Notification } from "@/core/gen";
-import { MOBILE_MAX_WIDTH } from "@/design";
+import { phoneLayout } from "@/design";
 import { focusDecisions } from "@/features/autoAnswer/reviewFocus";
 import { useIdleShellsPrefs } from "@/features/cleanup/idleShellsStore";
 import type { DocRef } from "@/features/session/artifacts/load";
@@ -55,7 +55,7 @@ export function openPresented(hostId: string, agentId: string, name: string): vo
   const card = getTranscript(key).items.find((i) => i.kind === "tool" && i.artifact?.name === name);
   const doc: DocRef = card?.kind === "tool" && card.artifact ? presentedDoc(key, card.artifact) : { agentKey: key, kind: "local", name };
   navigate({ name: "agent", hostId, agentId });
-  openDoc(doc, typeof window !== "undefined" && window.innerWidth <= MOBILE_MAX_WIDTH);
+  openDoc(doc, phoneLayout());
 }
 
 /**

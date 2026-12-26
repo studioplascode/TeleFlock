@@ -21,7 +21,7 @@
 #   --devserver BIN  a tf-devserver built with --features voice (default target/shared/debug/tf-devserver)
 #   --rate MB/S      the mirror's speed (default 25), slow enough to watch a download's progress
 #   --ui             build the UI once from this worktree (vite build into <root>/ui, about a minute)
-#                    and serve it from the devserver: http://127.0.0.1:7469/
+#                    and serve it from the devserver: 127.0.0.1:7469, the page's address is URL in lab.env
 #   --vite           the UI from `vite dev` on 127.0.0.1:1469 instead; its hot reloads (any edit
 #                    under src/) reload the page, which ends a dictation session
 #   --fresh          stop the lab and delete /tmp/tf-lab-<lab> first
@@ -92,7 +92,6 @@ mirror_port=18790
 dev_port=7469
 vite_port=1469
 relay=47789
-token="dictation-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -103,6 +102,7 @@ if [ -n "$models" ] && port_busy "$mirror_port"; then echo "setup: 127.0.0.1:$mi
 if [ "$vite" = 1 ] && port_busy "$vite_port"; then echo "setup: 127.0.0.1:$vite_port is taken" >&2; exit 69; fi
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 home="$root/home"
 agent="$root/omp-agent"
 logs="$root/logs"
@@ -171,11 +171,11 @@ fi
 dev_env=(RUST_LOG="info,tf_client=debug,tf_dictation=debug" "TF_DICTATION_FAKE_MIC=$mic")
 [ -n "$mirror" ] && dev_env+=("TF_DICTATION_MIRROR=$mirror")
 start devserver "$logs/devserver.log" env "${dev_env[@]}" \
-  "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token "$token" ${serve[@]+"${serve[@]}"}
+  "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token-file "$root/devserver.token" ${serve[@]+"${serve[@]}"}
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 url=""
-[ "$ui" = 1 ] && url="http://127.0.0.1:$dev_port/"
+[ "$ui" = 1 ] && url="http://127.0.0.1:$dev_port/?token=$token"
 if [ "$vite" = 1 ]; then
   TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --host 127.0.0.1 --port "$vite_port" --strictPort
   wait_for "vite (127.0.0.1:$vite_port)" 60 port_busy "$vite_port"

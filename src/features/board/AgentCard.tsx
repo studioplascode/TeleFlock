@@ -3,10 +3,11 @@ import { AnimatePresence, motion, useAnimate } from "motion/react";
 import { type ReactNode, useEffect, useState } from "react";
 import { navigate, useAgent, useCore, useHostStale, useHosts } from "@/core";
 import { isChat } from "@/core/chats";
-import type { Agent, Column, HerdrHealth } from "@/core/gen";
+import type { Agent, Column } from "@/core/gen";
 import {
   AgentGlyph,
   Card,
+  CutName,
   GlowBorder,
   IconButton,
   ProgressRing,
@@ -14,7 +15,6 @@ import {
   TiltCard,
   Tooltip,
   cn,
-  formatAge,
   spring,
   useCalmMotion,
   useLivelyMotion,
@@ -22,10 +22,10 @@ import {
 } from "@/design";
 import { CountdownChip } from "@/features/autoAnswer/CountdownChip";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
-import { herdrAgentWord, herdrCardTime, herdrOrbStatus } from "@/features/hosts/herdrHealth";
+import { herdrAgentWord, herdrOrbStatus } from "@/features/hosts/herdrHealth";
 import { hostAccent } from "@/features/hosts/kinds";
 import { ShipStepper } from "@/features/review/ShipPanel";
-import { ACTIONS, type AgentStateId, agentStateId, agentStateWord, stateTime } from "@/features/shell/vocab";
+import { ACTIONS, type AgentStateId, agentStateId, agentStateWord } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import { archiveWithUndo, canReview, deleteWorktree, openAgent, openTerminal, promptAgent, useMuted } from "./agentActions";
 import { AgentSaid } from "@/features/session/ask/AgentSaid";
@@ -46,12 +46,14 @@ import { QuickAnswer } from "./QuickAnswer";
 import { FollowUpsChip } from "@/features/replies/FollowUps";
 import { ReplyOffer } from "@/features/replies/ReplyOffer";
 import { RepoTag } from "./RepoTag";
+import { StateTime } from "./StateTime";
 import { BranchIssueChip } from "@/features/refs/OriginChip";
-import { useShipMemo } from "./shipMemo";
+import { localStep, useShipMemo } from "./shipMemo";
 import { PrProbe, shippedWords, useShippedPr } from "./worktreePr";
 import { JobsMeter, WaitingForJobs } from "./JobsMeter";
 import { ProgressChip } from "./ProgressChip";
 import { AgentNote } from "@/features/notes/AgentNote";
+import { useNoteEditing } from "@/features/notes/editor";
 import { LoadChip } from "./LoadChip";
 import { useNotableLoad } from "@/features/hosts/agentLoad";
 import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
@@ -158,27 +160,6 @@ const PILL: Record<AgentStateId, string> = {
   done: "st-soft",
 };
 
-/** Zone 1, right: the state's time with its verb ("turn 27:24", "waiting 6:13", "finished 25m ago"). Ticks on its own. */
-function StateTime({ agent, state, stale, herdr, className }: { agent: Agent & { hostId: string }; state: AgentStateId; stale: boolean; herdr?: HerdrHealth; className?: string }) {
-  const lastOnlineAt = useHosts((s) => s.status[agent.hostId]?.lastOnlineAt);
-  const reconnecting = useHosts((s) => s.status[agent.hostId]?.phase === "reconnecting" || s.status[agent.hostId]?.phase === "connecting");
-  const ticking = !stale && !herdr && (state === "running" || state === "needs");
-  const now = useNow(ticking ? 1000 : 30_000);
-  // herdr is down: the time stops where the outage began
-  if (herdr && !stale) return <span className={className}>{herdrCardTime(herdr)}</span>;
-  if (stale)
-    return (
-      <span className={cn(className, reconnecting && "tf-shimmer-text")} title="Last seen while the host was online">
-        last seen {lastOnlineAt ? formatAge(now - lastOnlineAt) : "—"}
-      </span>
-    );
-  // an ended card (its omp ended without anyone closing it): since then; its pill says "Ended"
-  const ended = state === "review" || state === "fresh" ? agent.parked?.ended : undefined;
-  if (ended) return <span className={className}>{stateTime("ended", ended.at, now)}</span>;
-  const since = state === "needs" ? agent.needs?.since : state === "running" ? (agent.omp?.turnStartedAt ?? agent.stateSince) : agent.stateSince;
-  return <span className={className}>{stateTime(state, since, now)}</span>;
-}
-
 /**
  * "Delete worktree…" for a Review/Done card whose linked worktree's pull request (a GitLab merge request) is
  * merged or closed (`useShippedPr`; the card's `PrProbe` asks gh.prStatus). Renders nothing until then.
@@ -210,8 +191,7 @@ function ReviewBody({ agent, agentKey }: { agent: Agent & { hostId: string }; ag
   const dirty = repo?.dirty ?? 0;
   const ahead = repo?.ahead ?? 0;
   // uncommitted / unpushed work always comes first; past that only Review's last reading knows the PR stage
-  const next =
-    dirty > 0 ? `Commit ${dirty} file${dirty === 1 ? "" : "s"}` : ahead > 0 ? `Push ${ahead} commit${ahead === 1 ? "" : "s"}` : memo?.pr !== undefined ? memo.next : ACTIONS.review.label;
+  const next = localStep({ dirty, ahead }) ?? (memo?.pr !== undefined ? memo.next : ACTIONS.review.label);
   const stage = dirty > 0 ? 0 : ahead > 0 ? 1 : (memo?.stage ?? 0);
   const ticket = agent.parked?.ended && agent.autoResume ? ticketActions(agent.autoResume, { ended: agent.parked.ended }) : null;
   const stop = (e: { stopPropagation(): void }) => e.stopPropagation();
@@ -301,8 +281,10 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
   const lively = useLivelyMotion();
   const retry = retryOf(agent);
   const quiet = useQuiet(lane === "running" && !stale, agent);
+  // the card holds still under the hand that writes a note on it: no nudge, no tilt, no wrapper that comes and goes
+  const writing = useNoteEditing(agentKey, "card") !== null;
   // a muted agent still waits visibly, it just stops tugging at your sleeve
-  const nudge = useNudge(lane === "needs" && !stale && !muted);
+  const nudge = useNudge(lane === "needs" && !stale && !muted && !writing);
   const burst = useArrival(agentKey, lane, floating);
   // its processes take a notable share of the host (CPU or memory): a meter says how much
   const heavy = useNotableLoad(agentKey);
@@ -395,8 +377,8 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
         )}
         <div className="mt-2 flex min-w-0 items-center gap-2">
           {/* when quiet, the chip replaces the age label: one signal per fact; a retry wait says it all in its line above */}
-          <AgentHeartbeat agentKey={agentKey} status={quiet || retry ? "idle" : status} lastEventAt={agent.live.lastEventAt} height={20} showAge={!quiet && !retry} className="min-w-0 flex-1" />
-          {quiet ? <QuietChip since={agent.live.lastEventAt ?? 0} /> : !retry && <TpsSparkline tps={agent.live.tps} status={status} />}
+          <AgentHeartbeat agentKey={agentKey} status={quiet || retry ? "idle" : status} height={20} showAge={!quiet && !retry} className="min-w-max flex-1" />
+          {quiet ? <QuietChip agentKey={agentKey} /> : !retry && <TpsSparkline agentKey={agentKey} status={status} />}
         </div>
       </>
     );
@@ -468,7 +450,7 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
           data-status={status}
           className={cn(
             "min-w-0 truncate rounded-full px-2 py-0.5 font-display text-[9.5px] font-bold tracking-[0.12em] uppercase",
-            isHero ? "bg-[rgb(40_0_20/0.28)] text-white" : herdr ? "bg-ink/6 text-mute" : PILL[state],
+            isHero ? "bg-sun-well/28 text-on-sun" : herdr ? "bg-ink/6 text-mute" : PILL[state],
           )}
         >
           {herdr ? herdrAgentWord(herdr) : <AgentWord agentKey={agentKey}>{agentStateWord({ ...agent, column: lane })}</AgentWord>}
@@ -502,14 +484,10 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
-            {lane === "running" && <AgentOrb agentKey={agentKey} status={status} tool={stale ? undefined : agent.live.tool} quiet={quiet} size={7} />}
-            <span
-              data-morph={floating ? undefined : "name"}
-              data-morph-key={floating ? undefined : agentKey}
-              className="max-w-full min-w-[4ch] truncate font-extrabold text-ink"
-              title={agent.name}
-            >
-              {agent.name}
+            {/* the orb stays beside the name, which gives way in its middle */}
+            <span className="inline-flex max-w-full min-w-0 items-center gap-1.5">
+              {lane === "running" && <AgentOrb agentKey={agentKey} status={status} tool={stale ? undefined : agent.live.tool} quiet={quiet} size={7} />}
+              <CutName name={agent.name} data-morph={floating ? undefined : "name"} data-morph-key={floating ? undefined : agentKey} className="font-extrabold text-ink" />
             </span>
             {agent.kind !== "omp" && <span className="shrink-0 rounded-xs bg-ink/6 px-1 text-[9.5px] font-bold text-mute uppercase">{agent.kind}</span>}
             {muted && (
@@ -603,14 +581,10 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
   const body2 = (
     <div ref={nudge} className="relative">
       <motion.div animate={{ y: picked ? -3 : 0, scale: picked ? 1.01 : 1 }} transition={spring.snappy}>
-        <TiltCard maxTilt={floating ? 0 : 4} disabled={floating} className="rounded-xl">
-          {glowing ? (
-            <GlowBorder status={status} radius={22} className="rounded-xl">
-              {card}
-            </GlowBorder>
-          ) : (
-            card
-          )}
+        <TiltCard maxTilt={floating ? 0 : 4} disabled={floating || writing} className="rounded-xl">
+          <GlowBorder status={status} active={glowing} radius={22} className="rounded-xl">
+            {card}
+          </GlowBorder>
         </TiltCard>
       </motion.div>
       <AnimatePresence>{burst && <ArrivalBurst key={burst} lane={burst} />}</AnimatePresence>

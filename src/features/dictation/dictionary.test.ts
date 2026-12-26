@@ -2,6 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import {
   addPair,
   capWords,
+  entryKey,
+  forgetEntry,
   isAuto,
   keepPair,
   keptOf,
@@ -213,11 +215,12 @@ describe("the cap and what goes first", () => {
 describe("on this device", () => {
   const stored = new Map<string, string>();
   let demo = false;
-  let now = 1_000;
+  let now = 10_000;
+  const io = { read: (k: string) => stored.get(k) ?? null, write: (k: string, v: string) => void stored.set(k, v), now: () => now++, demo: () => demo };
   const use = () => {
     stored.clear();
     demo = false;
-    setWordsIo({ read: (k) => stored.get(k) ?? null, write: (k, v) => void stored.set(k, v), now: () => now++, demo: () => demo });
+    setWordsIo(io);
   };
   afterEach(() => setWordsIo(null));
 
@@ -279,19 +282,32 @@ describe("on this device", () => {
     expect(wordsNow().entries.map((e) => (e as WordEntry).written)).toEqual(["Real"]);
   });
 
-  test("the words of another device join these: what each was used for here stays, and a full list keeps its own", () => {
+  test("the words of another device join these: what each was used for here stays", () => {
     use();
     stored.set("tf.dictation.words", serializeWords({ learn: true, entries: [word("Rambler", "Rambla", { learned: 1, used: 7, at: 5 }), word("Komet", undefined, { manual: true })] }));
     const gone = sharedKey(word("Komet", undefined));
-    mergeShared([{ kind: "word", written: "Rambler", heard: "Rambla", learned: 2, reverted: 0 }, { kind: "word", written: "NX809J", learned: 0, reverted: 0, manual: true }, { kind: "word", written: "one two three four five six" }, "nonsense"], [gone]);
-    expect(wordsNow().entries).toHaveLength(2);
-    expect(wordsNow().entries).toMatchObject([{ written: "NX809J", manual: true, used: 0 }, word("Rambler", "Rambla", { learned: 2, used: 7, at: 5 })]);
+    const theirs = [{ kind: "word", written: "Rambler", heard: "Rambla", learned: 2, reverted: 0 }, { kind: "word", written: "NX809J", learned: 0, reverted: 0, manual: true }, { kind: "word", written: "one two three four five six" }, "nonsense"];
+    mergeShared(theirs.map((entry) => ({ entry, at: 3 })), [gone]);
+    expect(wordsNow().entries).toEqual([word("NX809J", undefined, { manual: true, at: 3 }), word("Rambler", "Rambla", { learned: 2, used: 7, at: 5 })]);
+  });
 
+  test("a full list keeps what was used or changed last on any device; what makes room for it is let go, not deleted, until it is back", () => {
     use();
-    stored.set("tf.dictation.words", serializeWords({ learn: true, entries: Array.from({ length: WORDS_MAX }, (_, i) => word(`Term${i}`, `term ${i}`, { learned: 1 })) }));
-    const before = wordsNow().entries;
-    mergeShared([{ kind: "word", written: "NX809J", learned: 0, reverted: 0, manual: true }], []);
-    expect(wordsNow().entries).toEqual(before);
+    // Term0 was used here the longest ago.
+    stored.set("tf.dictation.words", serializeWords({ learn: true, entries: Array.from({ length: WORDS_MAX }, (_, i) => word(`Term${i}`, `term ${i}`, { learned: 1, at: 10 + i })) }));
+    const names = () => wordsNow().entries.map((e) => (e as WordEntry).written);
+    const taught = (written: string, at: number) => ({ entry: { kind: "word", written, heard: written.toLowerCase(), learned: 1, reverted: 0 }, at });
+    mergeShared([taught("Older", 5), taught("Newer", 15)], []);
+    expect([names().includes("Older"), names().includes("Newer"), names().includes("Term0"), names().length]).toEqual([false, true, false, WORDS_MAX]);
+    expect([...(wordsNow().letGo ?? [])].sort()).toEqual(["word:Older→older", "word:Term0→term 0"]);
+    // It is still known after a restart, and no longer once the word is here again.
+    setWordsIo(io);
+    learnCorrections([{ heard: "term 0", written: "Term0" }]);
+    expect([names().includes("Term0"), names().includes("Term1")]).toEqual([true, false]);
+    expect([...(wordsNow().letGo ?? [])].sort()).toEqual(["word:Older→older", "word:Term1→term 1"]);
+    // One the person deletes is deleted.
+    forgetEntry(entryKey(word("Term2", "term 2")));
+    expect(wordsNow().letGo).not.toContain("word:Term2→term 2");
   });
 
   test("with learning off nothing is learned, and the words keep working", () => {

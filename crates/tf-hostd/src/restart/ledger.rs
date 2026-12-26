@@ -185,11 +185,29 @@ pub struct Book {
     file: PathBuf,
     session: String,
     pub entries: BTreeMap<String, Entry>,
-    dirty: bool,
+    /// Moves with every [`Book::touch`]; `saved`: the one on disk.
+    rev: u64,
+    saved: u64,
     saved_at: Millis,
+    /// Copies taken to be written ([`Page`]).
+    pages: u64,
 }
 
-static LOCK: Mutex<()> = Mutex::new(());
+/// A book as it was when it was due, to be written with or without its lock.
+struct Page {
+    file: PathBuf,
+    session: String,
+    entries: BTreeMap<String, Entry>,
+    rev: u64,
+    /// Something that matters changed, not last-seen times alone.
+    changed: bool,
+    /// Which of the book's copies it is, the newest highest.
+    number: u64,
+}
+
+/// Held while a ledger file is read or written. Per book (file, herdr session) the number of the
+/// newest [`Page`] in the file: an older one that comes late is left out.
+static WRITTEN: LazyLock<Mutex<HashMap<(PathBuf, String), u64>>> = LazyLock::new(Default::default);
 static BOOKS: LazyLock<Mutex<HashMap<(PathBuf, String), Arc<Mutex<Book>>>>> = LazyLock::new(Default::default);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -213,10 +231,10 @@ pub fn book(home: &Path, session: &str) -> Arc<Mutex<Book>> {
         .entry((file.clone(), session.to_string()))
         .or_insert_with(|| {
             let entries = {
-                let _g = lock(&LOCK);
+                let _g = lock(&WRITTEN);
                 read(&file).sessions.remove(session).unwrap_or_default()
             };
-            Arc::new(Mutex::new(Book { file, session: session.to_string(), entries, dirty: false, saved_at: 0 }))
+            Arc::new(Mutex::new(Book { file, session: session.to_string(), entries, rev: 0, saved: 0, saved_at: 0, pages: 0 }))
         })
         .clone()
 }
@@ -230,7 +248,7 @@ pub fn open(b: &Arc<Mutex<Book>>) -> MutexGuard<'_, Book> {
 /// their contexts, so herdr runs again and they come back with no app connected).
 pub fn sessions(home: &Path) -> Vec<String> {
     let file = path(home);
-    let _g = lock(&LOCK);
+    let _g = lock(&WRITTEN);
     read(&file).sessions.into_iter().filter(|(_, e)| !e.is_empty()).map(|(s, _)| s).collect()
 }
 
@@ -244,6 +262,17 @@ pub fn any(home: &Path) -> bool {
     !sessions(home).is_empty()
 }
 
+/// The omp session of every entry of `home`, over all herdr sessions: its id, when known, and its file.
+pub fn omp_sessions(home: &Path) -> Vec<(Option<String>, String)> {
+    let file = path(home);
+    let of = |entries: &BTreeMap<String, Entry>| -> Vec<_> { entries.values().map(|e| (e.record.session_id.clone(), e.record.session_file.clone())).collect() };
+    let loaded: Vec<Arc<Mutex<Book>>> = lock(&BOOKS).iter().filter(|((f, _), _)| *f == file).map(|(_, b)| b.clone()).collect();
+    let mut out: Vec<_> = loaded.iter().flat_map(|b| of(&lock(b).entries)).collect();
+    let _g = lock(&WRITTEN);
+    out.extend(read(&file).sessions.values().flat_map(of));
+    out
+}
+
 /// The entry that runs (or ran) omp session `file` / `id` in herdr session `session`.
 pub fn find(home: &Path, session: &str, file: Option<&str>, id: Option<&str>) -> Option<(String, Entry)> {
     let b = book(home, session);
@@ -251,21 +280,15 @@ pub fn find(home: &Path, session: &str, file: Option<&str>, id: Option<&str>) ->
     g.entries.iter().find(|(_, e)| e.runs(file, id)).map(|(k, e)| (k.clone(), e.clone()))
 }
 
-impl Book {
-    /// Something that matters changed: written with the next [`Book::save`].
-    pub fn touch(&mut self) {
-        self.dirty = true;
-    }
-
-    /// Writes the book when it changed, or (`seen`: only last-seen times moved) at most every
-    /// `every` ms. Replaces this session's part of the file. False when a write was due and did
-    /// not happen (the book stays dirty and is written again).
-    pub fn save(&mut self, now: Millis, seen: bool, every: Millis) -> bool {
-        if !self.dirty && !(seen && now - self.saved_at >= every) {
+impl Page {
+    /// Writes it, unless a newer one is in the file: that one has all it says. Replaces the session's
+    /// part of the file. False when it could not be written.
+    fn write(self) -> bool {
+        let mut written = lock(&WRITTEN);
+        let newest = written.entry((self.file.clone(), self.session.clone())).or_default();
+        if *newest > self.number {
             return true;
         }
-        let changed = self.dirty;
-        let _g = lock(&LOCK);
         // Other sessions' entries are in the file: a read that failed for any reason but "there is
         // no file" must not be taken for an empty file (the write would drop them). Try again later.
         let mut all = match std::fs::read(&self.file) {
@@ -282,13 +305,12 @@ impl Book {
         if self.entries.is_empty() {
             all.sessions.remove(&self.session);
         } else {
-            all.sessions.insert(self.session.clone(), self.entries.clone());
+            all.sessions.insert(self.session, self.entries);
         }
         match serde_json::to_vec(&all).map_err(std::io::Error::other).and_then(|b| write_atomic(&self.file, &b)) {
             Ok(()) => {
-                self.dirty = false;
-                self.saved_at = now;
-                if changed && let Some(home) = self.file.parent() {
+                *newest = self.number;
+                if self.changed && let Some(home) = self.file.parent() {
                     // The images of entries that are gone go with them.
                     let named: HashSet<String> = all.sessions.values().flat_map(BTreeMap::values).flat_map(Entry::image_files).collect();
                     images::sweep(home, &named);
@@ -301,10 +323,45 @@ impl Book {
             }
         }
     }
+}
+
+impl Book {
+    /// Something that matters changed: written with the next [`Book::save`].
+    pub fn touch(&mut self) {
+        self.rev += 1;
+    }
+
+    /// Writes the book when it changed, or (`seen`: only last-seen times moved) at most every
+    /// `every` ms. False when a write was due and did not happen (the book stays dirty and is
+    /// written again).
+    pub fn save(&mut self, now: Millis, seen: bool, every: Millis) -> bool {
+        let Some(page) = self.page(now, seen, every) else { return true };
+        let rev = page.rev;
+        let ok = page.write();
+        if ok {
+            self.on_disk(rev, now);
+        }
+        ok
+    }
+
+    /// What [`Self::save`] writes, if anything is due.
+    fn page(&mut self, now: Millis, seen: bool, every: Millis) -> Option<Page> {
+        let changed = self.is_dirty();
+        if !changed && !(seen && now - self.saved_at >= every) {
+            return None;
+        }
+        self.pages += 1;
+        Some(Page { file: self.file.clone(), session: self.session.clone(), entries: self.entries.clone(), rev: self.rev, changed, number: self.pages })
+    }
+
+    fn on_disk(&mut self, rev: u64, now: Millis) {
+        self.saved = self.saved.max(rev);
+        self.saved_at = self.saved_at.max(now);
+    }
 
     /// Something that matters changed and is not written yet.
     pub fn is_dirty(&self) -> bool {
-        self.dirty
+        self.rev != self.saved
     }
 
     /// The entry that runs (or ran) omp session `file` / `id`.
@@ -317,6 +374,20 @@ impl Book {
     }
 }
 
+/// [`Book::save`] as the worker does it every tick (`seen`), its lock let go before anything is
+/// written: whoever needs an entry waits for nobody's disk. `first` writes what must be on disk before
+/// a change of the ledger; when it could not, the ledger waits too. Blocking.
+pub fn save_unlocked(b: &Arc<Mutex<Book>>, now: Millis, every: Millis, first: impl FnOnce() -> bool) {
+    let Some(page) = lock(b).page(now, true, every) else { return };
+    if page.changed && !first() {
+        return;
+    }
+    let rev = page.rev;
+    if page.write() {
+        lock(b).on_disk(rev, now);
+    }
+}
+
 /// Writes every loaded book that holds entries or unsaved changes now (shutdown: the workers'
 /// own last saves run detached from the daemon's exit).
 pub fn save_all(home: &Path, now: Millis) {
@@ -324,7 +395,7 @@ pub fn save_all(home: &Path, now: Millis) {
     let books: Vec<Arc<Mutex<Book>>> = lock(&BOOKS).iter().filter(|((f, _), _)| *f == file).map(|(_, b)| b.clone()).collect();
     for b in books {
         let mut g = lock(&b);
-        if g.dirty || !g.entries.is_empty() {
+        if g.is_dirty() || !g.entries.is_empty() {
             g.save(now, true, 0);
         }
     }
@@ -526,6 +597,58 @@ mod tests {
         g.save(30, false, 60_000);
         assert!(!g.is_dirty());
         assert_eq!(sessions(home), ["default"]);
+    }
+
+    /// The worker's save: nobody waits for the book meanwhile, what must be on disk first is, and a
+    /// change that comes while it writes is written next.
+    #[test]
+    fn a_save_with_the_book_unlocked_keeps_what_comes_meanwhile() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = book(dir.path(), "default");
+        let on_disk = |id: &str| read(&path(dir.path())).sessions.remove("default").and_then(|mut s| s.remove(id)).map(|e| e.record.name);
+        {
+            let mut g = open(&b);
+            g.entries.insert("t1".into(), entry("/s/a.jsonl", "fixer"));
+            g.touch();
+        }
+        save_unlocked(&b, 10, 60_000, || false);
+        assert_eq!((on_disk("t1"), open(&b).is_dirty()), (None, true), "its cards are not on disk: neither is it");
+        save_unlocked(&b, 20, 60_000, || {
+            let mut g = b.try_lock().expect("unlocked");
+            g.entries.insert("t2".into(), entry("/s/b.jsonl", "scout"));
+            g.touch();
+            true
+        });
+        assert_eq!((on_disk("t1").as_deref(), on_disk("t2")), (Some("fixer"), None), "as it was when the save began");
+        assert!(open(&b).is_dirty());
+        save_unlocked(&b, 30, 60_000, || true);
+        assert_eq!(on_disk("t2").as_deref(), Some("scout"));
+        assert!(!open(&b).is_dirty());
+        // Nothing changed, last-seen times were written a moment ago: nothing to do.
+        save_unlocked(&b, 40, 60_000, || panic!("not due"));
+    }
+
+    /// A copy taken before a later save, and written after it (a slow disk, another thread).
+    #[test]
+    fn an_older_copy_never_replaces_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = book(dir.path(), "default");
+        let name = || read(&path(dir.path())).sessions["default"]["t1"].record.name.clone();
+        let mut g = open(&b);
+        g.entries.insert("t1".into(), entry("/s/a.jsonl", "older"));
+        g.touch();
+        let older = g.page(10, false, 0).unwrap();
+        g.entries.get_mut("t1").unwrap().record.name = "newer".into();
+        g.touch();
+        assert!(g.save(20, false, 0));
+        assert!(older.write(), "all it says is on disk");
+        assert_eq!(name(), "newer");
+        // Last-seen times alone move no revision, and still count as newer.
+        let older = g.page(100_000, true, 0).unwrap();
+        g.entries.get_mut("t1").unwrap().seen_at = 99;
+        assert!(g.save(100_000, true, 0));
+        assert!(older.write());
+        assert_eq!(read(&path(dir.path())).sessions["default"]["t1"].seen_at, 99);
     }
 
     #[test]

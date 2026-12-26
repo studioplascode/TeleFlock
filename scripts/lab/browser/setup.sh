@@ -88,7 +88,6 @@ mock_port=18783
 dev_port=7463
 vite_port=1472
 relay=47783
-token="browser-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -110,6 +109,7 @@ lab_path="$("$run" "$lab" --print-env | sed -n 's/^PATH=//p')"
 for rc in .profile .bashrc; do printf 'export PATH="%s:%s"\n' "$root/bin" "$lab_path" >"$home/$rc"; done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 agent="$root/omp-agent"
 logs="$root/logs"
 data="$root/devserver"
@@ -165,11 +165,11 @@ if [ "$ui" = 1 ]; then
 fi
 [ "$vite" = 1 ] && serve=(--allow-origin "http://127.0.0.1:$vite_port")
 start devserver "$logs/devserver.log" env RUST_LOG="info,tf_client=debug" \
-  "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token "$token" ${serve[@]+"${serve[@]}"}
+  "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token-file "$root/devserver.token" ${serve[@]+"${serve[@]}"}
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 url=""
-[ "$ui" = 1 ] && url="http://127.0.0.1:$dev_port/"
+[ "$ui" = 1 ] && url="http://127.0.0.1:$dev_port/?token=$token"
 if [ "$vite" = 1 ]; then
   TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --host 127.0.0.1 --port "$vite_port" --strictPort
   wait_for "vite (127.0.0.1:$vite_port)" 60 port_busy "$vite_port"

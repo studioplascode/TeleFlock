@@ -1,5 +1,5 @@
 //! The user's tabs survive every restart of the browser, TeleFlock's own guard behind Chrome's
-//! session restore ([`super::launch::restore_last_session`]): while the browser runs, the addresses
+//! session restore ([`super::launch::prepare_profile`]): while the browser runs, the addresses
 //! of the user's tabs (every tab's page but the agents' own, web pages only, in their order) are
 //! saved to `<data_dir>/browser/tabs.json` (readable by this user only: addresses can carry
 //! tokens), at most every 2 s and right before a clean stop. After each start, once the proxy's

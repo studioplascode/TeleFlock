@@ -1,7 +1,7 @@
-import { AlertTriangle, Check, ChevronDown, CircleAlert, Copy, CornerDownRight, Info, Layers, Repeat2, Sparkles } from "lucide-react";
+import { AlertTriangle, Check, ChevronDown, CircleAlert, Copy, CornerDownRight, Info, Repeat2, Sparkles } from "lucide-react";
 import { memo, useContext, useMemo, useState } from "react";
 import { getSessionItem, getTranscript, ircOf, useAgent, useCore, useSessionItem, useSettings } from "@/core";
-import type { CompactionItem, ImageRef, ModeItem, NoticeItem, ThinkingItem, ToolItem, TranscriptItem, UserItem, UserRun } from "@/core/gen";
+import type { ImageRef, ModeItem, NoticeItem, ThinkingItem, ToolItem, TranscriptItem, UserItem, UserRun } from "@/core/gen";
 import { cn, formatCompact, formatUsd, Lightbox, LightboxTrigger, LogoMark, Tooltip, useNow } from "@/design";
 import { useHerdrFreeze } from "@/features/hosts/HerdrControls";
 import { SessionCtx } from "../context";
@@ -13,6 +13,7 @@ import { type AgentText, type MessageSource, carriesCopy, messageMarkdown } from
 import { useOpenOnFind } from "../find/reveal";
 import { ImagePlaceholder, useImageSources, useOriginal } from "../lib/images";
 import { ToolCard } from "../tools/ToolCard";
+import { CompactionRow } from "./CompactionRow";
 import { ErrorCard } from "./ErrorCard";
 import { retryNoticeText } from "./limitRuns";
 import { ThinkingNow, thoughtChip, thoughtFor, thoughtSince } from "./thinking";
@@ -20,6 +21,7 @@ import { RefsText } from "@/features/refs/ForgeChip";
 import { MakeRuleButton } from "@/features/rules/MakeRule";
 import { FormAnswerCard } from "../artifacts/FormAnswerCard";
 import { answerOf } from "../artifacts/formSend";
+import { fromBtw } from "../btw/btw";
 
 /** `in:<peer>` / `out:<peer>` for IRC rows (consecutive rows with the same key group), else null. */
 export function ircThreadKey(item: TranscriptItem | undefined): string | null {
@@ -167,7 +169,8 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
   // markup. A subagent's user rows are its parent's prompts, never the user's form answers.
   const inSubagent = useContext(IrcSelfCtx) !== null;
   const answer = inSubagent ? undefined : answerOf(item);
-  if (item.synthetic) {
+  const btw = fromBtw(item);
+  if (item.synthetic && !btw) {
     return (
       <div className="group/msg flex items-center justify-end gap-2">
         {/* a skill the user ran is their message too */}
@@ -187,7 +190,12 @@ function UserRow({ item, own }: { item: UserItem; own: boolean }) {
             steer
           </span>
         )}
-        {author ? <span className="rounded-full bg-ink/6 px-2 py-0.5 text-[10.5px] text-ink-2 shadow-hairline">{author}</span> : <span>You</span>}
+        {btw && (
+          <span className="rounded-full bg-ink/6 px-2 py-0.5 text-[10.5px] text-ink-2 shadow-hairline" title="A side answer drafted it, and it was sent on to the agent">
+            From /btw
+          </span>
+        )}
+        {author && !btw ? <span className="rounded-full bg-ink/6 px-2 py-0.5 text-[10.5px] text-ink-2 shadow-hairline">{author}</span> : <span>You</span>}
         <span className="font-semibold tabular">{clock(item.at)}</span>
       </div>
       {answer ? (
@@ -355,11 +363,12 @@ function ThinkingRow({ item }: { item: ThinkingItem }) {
           <ThinkingNow since={thoughtSince(item)} />
         ) : (
           <>
-            <Sparkles className="size-3" />
-            {item.redacted ? `${thoughtFor(item)} · redacted` : thoughtFor(item)}
+            <Sparkles className="size-3 shrink-0" />
+            <span className="shrink-0">{item.redacted ? `${thoughtFor(item)} · redacted` : thoughtFor(item)}</span>
           </>
         )}
-        {!item.redacted && <ChevronDown className={cn("size-3 transition-transform duration-300", !open && "-rotate-90")} />}
+        {item.title && !item.redacted && <span className="min-w-0 truncate font-medium text-ink-2">{item.title}</span>}
+        {!item.redacted && <ChevronDown className={cn("size-3 shrink-0 transition-transform duration-300", !open && "-rotate-90")} />}
       </button>
       {live && !open && tail && (
         // Three lines: text zoom grows lh (Blink, Android's WebView) or em (WebKitGTK's text-only zoom), the larger is the line.
@@ -370,7 +379,8 @@ function ThinkingRow({ item }: { item: ThinkingItem }) {
       )}
       {open && !item.redacted && (
         <div className="mt-1.5 border-l border-accent/30 pl-3 text-[12.5px] text-mute italic">
-          <Markdown text={item.text} streaming={live} className="text-[12.5px] text-mute" />
+          {/* A titled thought is its titles, one per line. */}
+          {item.title ? <div className="leading-relaxed whitespace-pre-wrap">{item.text}</div> : <Markdown text={item.text} streaming={live} className="text-[12.5px] text-mute" />}
         </div>
       )}
     </div>
@@ -400,25 +410,6 @@ function NoticeRow({ item, text = item.text }: { item: NoticeItem; text?: string
         <span className="min-w-0 flex-1 whitespace-pre-wrap">{text}</span>
         {item.source && <span className="shrink-0 font-mono text-[10.5px] opacity-70">{item.source}</span>}
       </div>
-    </div>
-  );
-}
-
-function CompactionRow({ item }: { item: CompactionItem }) {
-  const [open, setOpen] = useState(false);
-  useOpenOnFind(item.id, () => setOpen(true));
-  return (
-    <div className="py-1">
-      <button type="button" data-find-skip onClick={() => setOpen((o) => !o)} aria-expanded={open} className="focus-ring group/cmp relative flex w-full touch-hit-tight items-center gap-3 rounded-md text-left">
-        <span className="h-px flex-1 bg-gradient-to-r from-transparent to-review/40" />
-        <span className="flex items-center gap-1.5 rounded-full bg-review/10 px-3 py-1 text-[11px] font-bold text-review shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-review)_30%,transparent)]">
-          <Layers className="size-3" />
-          Compacted{item.tokensBefore != null && ` · ${formatCompact(item.tokensBefore)} tokens`}
-          <ChevronDown className={cn("size-3 transition-transform", !open && "-rotate-90")} />
-        </span>
-        <span className="h-px flex-1 bg-gradient-to-l from-transparent to-review/40" />
-      </button>
-      {open && <Markdown text={item.summary} className="mx-auto mt-2 max-w-[760px] rounded-lg bg-ink/[0.025] px-4 py-3 text-[12.5px] shadow-hairline" />}
     </div>
   );
 }

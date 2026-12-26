@@ -1,10 +1,11 @@
 import { useAgent } from "@/core";
 import { isChat } from "@/core/chats";
+import { clipContext } from "@/core/clipContext";
 import { AgentGlyph, Elapsed, Shimmer, cn } from "@/design";
 import { HostTag } from "@/features/board/AgentCard";
 import { RepoTag } from "@/features/board/RepoTag";
 import { AgentSaid } from "@/features/session/ask/AgentSaid";
-import { clipContext, withoutQuestion } from "@/features/session/ask/askContext";
+import { withoutQuestion } from "@/features/session/ask/askContext";
 import { NEEDS_WORD } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import { askText } from "./askText";

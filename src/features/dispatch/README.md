@@ -90,7 +90,6 @@ export function commandTask(command): { text; task: boolean };     // what a com
 export function commandSlug(command): string;                      // its name without AI: the task's slug, else the command's words ("fast-on", "review", "switch-openai-gpt-5")
 export function prefetchKey(draft: string): string | null;         // trimmed draft once it has 3+ words
 export function threadBase(list, stored, legacy): { shown; param?; untouched }; // see Behaviour → Base
-export function rambleAbout(repo, folder?): string | undefined;    // Rambler's context for a dictated task: "Repository: <name>" ("Folder: <name>" for a folder that is no repository); none for a chat (CHAT_REPO) or no repo
 export function recentRepos(state, dispatched): RecentRepo[];       // workspace repo roots (+ remoteUrl) + dispatched repos, most recent first
 export function slimThreads(threads, maxEntries, maxPrompt): Record<string, DispatchEntry[]>; // persisted copy
 export function resolveAgent(entry, agents, scope: { repo; workspaces }): Agent | undefined; // agentId → pane (same name) → name; always inside the entry's worktree (its recorded branch, or path); in place: an agent whose own folder or workspace's is the entry's, as picked or as the host spelled it once linked (`path`), or the workspace its start opened, labelled with its name; never one in a worktree; a chat entry: chat agents only (Agent.chat), and a worktree entry never takes one

@@ -1,6 +1,7 @@
 import { Slot } from "@radix-ui/react-slot";
-import { type ButtonHTMLAttributes, type ReactNode, type Ref } from "react";
+import { type ButtonHTMLAttributes, type KeyboardEvent, type ReactNode, type Ref } from "react";
 import { cn } from "../lib/cn";
+import { isWriting } from "../lib/focus";
 import { Spinner } from "./Spinner";
 
 export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "sunset";
@@ -41,6 +42,16 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   ref?: Ref<HTMLButtonElement>;
 }
 
+/**
+ * The keys of a question's main button, which has the focus as it opens. The Enter that opened it, still held down, is no
+ * answer. Nor is what somebody writes on who hasn't seen the question: at their first letter the focus goes to the dialog,
+ * so the next Space or Enter presses nothing.
+ */
+function answerKeys(e: KeyboardEvent<HTMLButtonElement>): void {
+  if (e.repeat && e.key === "Enter") e.preventDefault();
+  else if (e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) e.currentTarget.closest<HTMLElement>("[role='dialog'], [role='alertdialog']")?.focus();
+}
+
 /** Buttons. primary = omp gradient, sunset = needs-you actions, danger = destructive. */
 export function Button({
   variant = "secondary",
@@ -64,7 +75,17 @@ export function Button({
     );
   }
   return (
-    <button type={type ?? "button"} className={cls} disabled={disabled || loading} aria-busy={loading || undefined} {...rest}>
+    <button
+      type={type ?? "button"}
+      className={cls}
+      disabled={disabled || loading}
+      aria-busy={loading || undefined}
+      data-autofocus={rest.autoFocus || undefined}
+      onKeyDown={rest.autoFocus ? answerKeys : undefined}
+      {...rest}
+      // React's own, at the mount: before the dialog gives the focus to anybody (`focusInto`).
+      autoFocus={rest.autoFocus && !isWriting()}
+    >
       {/* In the text's colour: omp's gradient is lost on the primary and sunset buttons, which wear it themselves. */}
       {loading ? <Spinner size={size === "lg" ? 18 : 14} className="[&_path]:stroke-current" /> : icon}
       {children}

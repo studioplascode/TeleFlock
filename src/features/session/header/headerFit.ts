@@ -24,15 +24,15 @@ export function readableWidth(text: string, width: number): number {
 }
 
 /** What shares the name's room, on its line and in the header's row beside it. */
-export type NamePart = "esc" | "server" | "words" | "turn" | "heartbeat" | "costWord" | "cost" | "pill";
+export type NamePart = "esc" | "server" | "words" | "turn" | "heartbeat" | "costWord" | "finishWords" | "cost" | "pill";
 
 /**
  * The order they give way in: the Stop button's Esc hint (its tooltip names the key), the dev server's name (its port
  * stays), the Focus, Terminal and Browser words (their icons stay), the heartbeat, the turn's clock, "session" after
- * the cost, then the cost and the state pill. The pill outlasts the cost (a question waiting, a turn to review)
- * unless a turn runs: its Stop button says as much then.
+ * the cost, a finished agent's Review and Mark done words (their icons stay too), then the cost and the state pill. The
+ * pill outlasts the cost (a question waiting, a turn to review) unless a turn runs: its Stop button says as much then.
  */
-const NAME_ORDER: readonly NamePart[] = ["esc", "server", "words", "heartbeat", "turn", "costWord", "cost", "pill"];
+const NAME_ORDER: readonly NamePart[] = ["esc", "server", "words", "heartbeat", "turn", "costWord", "finishWords", "cost", "pill"];
 const NAME_ORDER_RUNNING: readonly NamePart[] = ["esc", "server", "words", "heartbeat", "turn", "costWord", "pill", "cost"];
 
 /**

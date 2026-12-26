@@ -1,11 +1,13 @@
-import { Bot } from "lucide-react";
+import { ChevronUp } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, useEffect, useState } from "react";
-import { navigate, openSession, parseAgentKey, useAgent, useCore, useHosts, useHostSilence, useSession, useUi } from "@/core";
-import { Button, cn, Elapsed, EmptyState, spring, StatusOrb, toastAnchorsChanged } from "@/design";
-import { ConnStatusCard } from "@/features/hosts/ConnStatusCard";
+import { openSession, parseAgentKey, useAgent, useCore, useHostSilence, useSession, useUi } from "@/core";
+import { cn, Elapsed, spring, StatusOrb, toastAnchorsChanged } from "@/design";
 import { useHostName } from "@/features/hosts/HerdrControls";
-import { PHASE_LABEL, PHASE_STATUS, phaseBusy } from "@/features/shell/status";
+import { askText } from "@/features/inbox/askText";
+import { useNoteEditing } from "@/features/notes/editor";
+import { NEEDS_WORD } from "@/features/shell/vocab";
+import { useLastAgent } from "./api";
 import { AskCard } from "./ask/AskCard";
 import { SecretAskCard } from "./secrets/SecretAnswer";
 import { terminalWait, TerminalWaitCard } from "./ask/TerminalWait";
@@ -16,6 +18,7 @@ import { SessionDialogs } from "./header/Dialogs";
 import { FocusHeader } from "./header/FocusHeader";
 import { SessionHeader } from "./header/SessionHeader";
 import { LinkGate } from "./LinkGate";
+import { MissingAgent } from "./MissingAgent";
 import { NonOmpView } from "./NonOmpView";
 import { stopTurn } from "./stop";
 import { SubagentViewer } from "./subagents/SubagentViewer";
@@ -50,7 +53,7 @@ export interface SessionPaneProps {
   ready?: boolean;
   /** The inspector rail is on screen beside this pane (the header then leaves the cost to it). */
   inspector?: boolean;
-  /** Docked just above the composer (the phone's "Next waiting" chip). */
+  /** Docked just above the composer (the phone's Mark done, Review and "Next:"). */
   dock?: ReactNode;
   /** False leaves the composer out (a wall tile shows it only while it is the active tile). Default true. */
   composer?: boolean;
@@ -63,47 +66,13 @@ export interface SessionPaneProps {
 }
 
 /**
- * Deep link to an agent the app doesn't know (yet). While its host isn't online that is expected,
- * so say what the connection is doing; "not found" only once the host is online without it.
- */
-function MissingAgent({ hostId }: { hostId: string }) {
-  const status = useHosts((h) => h.status[hostId]);
-  const name = useHosts((h) => h.profiles.find((p) => p.id === hostId)?.name);
-  if (name && status?.phase !== "online") {
-    const phase = status?.phase ?? "idle";
-    return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
-        <div>
-          <div className="flex items-center justify-center gap-2 font-display text-xl font-bold text-ink">
-            <StatusOrb status={PHASE_STATUS[phase]} size={9} label={null} />
-            Waiting for {name} · {PHASE_LABEL[phase]}
-            {phaseBusy(phase) && "…"}
-          </div>
-          <div className="mt-1 text-sm text-mute">The agent shows up here as soon as {name} is online.</div>
-        </div>
-        <ConnStatusCard hostId={hostId} status={status} className="w-full max-w-[460px] text-left" />
-      </div>
-    );
-  }
-  return (
-    <EmptyState
-      className="flex-1"
-      icon={<Bot />}
-      title="Agent not found"
-      description={name ? `It may have exited; ${name} is online but doesn't list it.` : "Its host isn't in your host list."}
-      action={<Button onClick={() => navigate({ name: "board" })}>Back to board</Button>}
-    />
-  );
-}
-
-
-/**
  * One session: header, virtualised transcript, sticky ask card and composer. Used by the
  * desktop SessionView, the mobile pager and the split view.
  */
 export function SessionPane({ agentKey, compact = false, header = true, mobile = false, focus = false, ready = true, inspector = false, dock, composer = true, bloom = true, className }: SessionPaneProps) {
   const { hostId, agentId } = parseAgentKey(agentKey);
   const agent = useAgent(agentKey);
+  const last = useLastAgent(agentKey);
   const retry = useOpenSession(agentKey);
   const hotkeys = !compact;
   const hostOnline = useCore((s) => s.status[hostId]?.phase === "online");
@@ -128,13 +97,13 @@ export function SessionPane({ agentKey, compact = false, header = true, mobile =
   // Ctrl+F / Cmd+F: Find in this transcript.
   useFindHotkey(agentKey, hotkeys);
 
-  if (!agent) return <MissingAgent hostId={hostId} />;
+  if (!agent) return <MissingAgent hostId={hostId} last={last} />;
 
   return (
     <SessionCtx.Provider value={{ hostId, agentId, key: agentKey }}>
       <div data-session-root={agentKey} className={cn("flex min-h-0 min-w-0 flex-1 flex-col", mobile || compact ? "gap-2" : "gap-3", compact && "p-2", className)}>
         {agent.omp == null ? (
-          <NonOmpView agentKey={agentKey} />
+          <NonOmpView agentKey={agentKey} dock={dock} />
         ) : (
           <>
             {header && (focus ? <FocusHeader agentKey={agentKey} /> : <SessionHeader agentKey={agentKey} compact={compact} inspector={inspector} />)}
@@ -177,8 +146,42 @@ function SilenceNote({ hostId }: { hostId: string }) {
   );
 }
 
+/**
+ * The open question in one line while a phone's keyboard types into the composer: its card leaves no room for that, so
+ * it steps aside (`composing:`, mounted still: what is picked in it stays). A tap puts the keyboard away.
+ */
+function AskBar({ agentKey }: { agentKey: string }) {
+  const needs = useCore((s) => s.agents[agentKey]?.needs);
+  if (!needs) return null;
+  return (
+    <button
+      type="button"
+      data-status="needs-you"
+      onClick={() => (document.activeElement as HTMLElement).blur()}
+      className="hidden min-h-10 w-full shrink-0 items-center gap-2 rounded-full px-4 text-left text-[13px] font-bold pressable st-soft st-ring focus-ring composing:flex"
+    >
+      <span className="shrink-0">{NEEDS_WORD[needs.kind]}</span>
+      <span className="min-w-0 flex-1 truncate font-semibold">{askText({ title: needs.title, message: needs.question, command: needs.command, approval: needs.kind === "approval" }).headline}</span>
+      <ChevronUp className="size-4 shrink-0" aria-hidden />
+    </button>
+  );
+}
+
+/**
+ * The room of a card above the composer (the question, a wait for the terminal): the transcript keeps some beside it. On
+ * a phone it gets all there is when that is turned sideways, and while the keyboard types into the card itself.
+ */
+const CARD_ROOM = {
+  desktop: "relative z-raised mx-auto flex max-h-[62%] min-h-0 w-full shrink flex-col",
+  phone:
+    "relative z-raised mx-auto flex max-h-[62%] w-full shrink-0 flex-col composing:hidden sideways:max-h-full sideways:min-h-0 sideways:shrink kb:max-h-full kb:min-h-0 kb:shrink",
+};
+
 function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, composer, bloom }: { agentKey: string; hotkeys: boolean; mobile: boolean; compact: boolean; focus: boolean; ready: boolean; dock?: ReactNode; composer: boolean; bloom: boolean }) {
   const { ui } = useSession(agentKey);
+  // Drawn anew (its agent resumed under a new key, the window came out of a phone's width), the session leaves the
+  // keyboard to a note being written in its sidebar.
+  const noting = useNoteEditing(agentKey, "panel") !== null;
   return (
     <>
       {/* desktop: a short window keeps a strip of transcript beside an ask card (the card scrolls instead) */}
@@ -203,7 +206,7 @@ function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, c
             initial={{ opacity: 0, y: 40, scale: 0.96 }}
             animate={{ opacity: 1, y: 0, scale: 1, transition: spring.bouncy }}
             exit={{ opacity: 0, y: 24, scale: 0.97, transition: { duration: 0.2 } }}
-            className={cn("relative z-raised mx-auto flex max-h-[62%] w-full flex-col", mobile ? "shrink-0" : "min-h-0 shrink")}
+            className={mobile ? CARD_ROOM.phone : CARD_ROOM.desktop}
             style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}
           >
             {/* Sunset bloom: flares as the card lands, then settles into a glow spilling over the transcript. */}
@@ -227,8 +230,9 @@ function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, c
         )}
       </AnimatePresence>
       <TerminalWaitDock agentKey={agentKey} mobile={mobile} dialogOpen={ui != null} />
+      {mobile && <AskBar agentKey={agentKey} />}
       {/* An agent's request for the user's browser: hostd raises no dialog for it, so it has its own card. */}
-      <SessionBrowserAsk agentKey={agentKey} className="relative z-raised mx-auto w-full shrink-0" />
+      <SessionBrowserAsk agentKey={agentKey} className="relative z-raised mx-auto w-full shrink-0 composing:hidden" />
       {dock}
       {/* toasts keep clear of the composer (phone: the dock; desktop: when it runs under the toast stack) */}
       {composer && (
@@ -237,7 +241,7 @@ function SessionBody({ agentKey, hotkeys, mobile, compact, focus, ready, dock, c
           className={cn("mx-auto w-full", focus && "rounded-[24px] shadow-[0_24px_60px_-16px_rgb(0_0_0/0.75),0_0_40px_-12px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]")}
           style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}
         >
-          <Composer agentKey={agentKey} mobile={mobile} autoFocus={!mobile && !compact} />
+          <Composer agentKey={agentKey} mobile={mobile} autoFocus={!mobile && !compact && !noting} />
         </div>
       )}
       <SessionDialogs agentKey={agentKey} />
@@ -263,7 +267,7 @@ function TerminalWaitDock({ agentKey, mobile, dialogOpen }: { agentKey: string; 
           initial={{ opacity: 0, y: 24 }}
           animate={{ opacity: 1, y: 0, transition: spring.snappy }}
           exit={{ opacity: 0, y: 16, transition: { duration: 0.15 } }}
-          className={cn("relative z-raised mx-auto flex max-h-[62%] w-full flex-col", mobile ? "shrink-0" : "min-h-0 shrink")}
+          className={mobile ? CARD_ROOM.phone : CARD_ROOM.desktop}
           style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}
         >
           <div className={cn("min-h-0 overflow-y-auto", mobile ? "rounded-[22px]" : "rounded-tile")}>

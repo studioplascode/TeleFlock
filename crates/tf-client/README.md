@@ -23,12 +23,16 @@ impl Engine {                                 // Clone (Arc inside)
     pub fn emit(&self, ev: AppEvent);                                         // inject (OpenAgent, AnswerNext)
     pub async fn notification_action(&self, host_id: &str, notification_id: &str,
                                      action_id: Option<&str>, reply: Option<String>) -> Result<(), ApiError>;
+    pub async fn toast_action(&self, /* the same */) -> Result<(), ApiError>; // desktops: a failure posts "Not sent to …"
+    pub fn open_notification(&self, host_id: &str, notification_id: &str, agent_id: Option<&str>) -> Result<(), ApiError>;
     pub fn resume(&self, why: Resume);        // Focus (desktop) | Foreground | Network (Android); nothing while parked
     pub fn app_foreground(&self, on: bool);   // Android: the whole app on/off screen (background grace, lifecycle.rs)
     pub fn app_closed(&self);                 // Android: the last activity finished: park now unless Keep me posted
     pub async fn set_keep_posted(&self, on: bool) -> Result<(), ApiError>; // the shell's tile / notification Stop
     pub fn page_closed(&self);                // Tauri: webview reload/navigation → close the page's terminals + sessions
     pub fn allow_browser_origins(&self, origins: impl IntoIterator<Item = String>); // devserver / dev webview pages
+    pub async fn system_presence(&self) -> SystemPresence; // idle time + lock as the OS tells them now, 3 s at most
+    pub fn in_use(&self) -> Option<&'static str>; // what a restart would cut off (browser, forward, recording, dictation, downloads)
     pub async fn shutdown(&self);             // hosts, then the TeleFlock Browser
 }
 
@@ -101,8 +105,10 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
   `localhost`; anything else is `invalid_params`. A sign-in tunnel (`localPort`) closes once the host
   lists no running sign-in on that callback port (`auth.list`, every 5 s), else 10 min after it was
   last opened (architecture §3.14).
-* `timeout_for`: 30 s by default; 15 s `term.open`; 180 s for methods that may launch an omp agent
-  and for `accounts.unlink` / `accounts.prefer` (omp's logout and a fresh quota report on the host).
+* `timeout_for`: 30 s by default, longer for every method whose own limits on the host are longer, so
+  the app is never the first to give up on what the host still does (architecture §5.2 lists them;
+  the constants in `link.rs` say why). A new host method that may take longer than 30 s belongs in
+  there and in `src/core/transport/ws.ts` `CORE_LIMITS`.
 * On reconnect, sessions that were open get a `Session{ev: reset}` (or `ended` if gone; one hostd
   has no answer or no session for yet is tried again after 1 s, doubling up to 30 s, while it stays
   open); open terminals get `Term{ev: closed}` when the link drops.
@@ -114,7 +120,11 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
 * `notification_action`: `action_id` with an `answer` → `agent.answer`; `reply` text → free-text
   answer if the pending request accepts it, else `agent.prompt`; otherwise emits `OpenPage` (an
   `open:<page>` action), `OpenPresented` (an `open:presented/…` action: the agent's session with
-  that document) or `OpenAgent`. Reconnects (≤ 30 s) when the host is offline.
+  that document) or `OpenAgent`. Reconnects (≤ 30 s) when the host is offline. `toast_action` adds
+  what a desktop needs when it fails: a notification "Not sent to ana: …" and `KeepReply` with the
+  typed text. What takes a secret (`request_secret`, a form's password) has no reply field, and
+  nothing typed for it is sent, kept or shown. `open_notification` (a tap, a link) opens the
+  link's agent for an id this process doesn't know.
 * Notifications: every hostd `notify` is emitted as `AppEvent::Notify` (the `quiet` kind of hosts before
   0.10.2 is dropped); the OS gets it when this device alerts for it (`settings::alert_kinds`:
   `needs`→notifyNeeds, `finished`→notifyFinished, `error`→notifyErrors, `presented`→notifyPresented,
@@ -122,8 +132,11 @@ pub struct NotifyStyle { pub sound: bool, pub silent: bool /* quiet hours */, pu
   its kind is switched on, `Notification::wanted`). A phone's finished turns and documents are switched
   off once, at the first start of 0.10.2 (`settings::quiet_phone`). During quiet hours
   `style.silent = true`, `style.sound = false`. A `notify` with an id already held (hostd merged a newer version of a
-  presented document into it) changes it in place: emitted with `alert: false`, not posted again.
-  The hello asks for `notifyKinds`: a kind this core does not know reads as `info`.
+  presented document into it) changes it in place: emitted with `alert: false`, not posted again; without a change
+  (sent again after a reconnect) nothing is emitted. One with `missed` is only listed, and this device alerts for a
+  notification once. Of several questions that come together one rings (`style.sound`, `alert: true`): the first within
+  10 s (`Inner::rings`; live ones keep to it on phones only). The hello asks for `notifyKinds` (a kind this core does not know reads as `info`) and
+  `notifyMissed`. Every new link first hears what was read here in the last 24 h (`notifyRead`).
 * Deploy: `uname -sm` → triple; upload `<home>/bin/tf-hostd`, `<home>/ext/teleflock-bridge.ts`,
   `<home>/omp-overlay.yml` (+ `.sha256` stamps) when the version line or content differ. Remote uploads
   land in a temp file whose sha256 (`sha256sum`/`shasum -a 256`) must match before the `mv`, and an
@@ -175,7 +188,9 @@ profile: `profile.lock`), headless or in its own window, DevTools on `127.0.0.1`
 those of `allow_browser_origins`; restarted after crashes (1, 2, 4, 8, 16 s), stopped by `browser.stop` and
 `shutdown`. Agents attach (`browser.attach`, an allowed `use_user_browser` request; at most `cap`, default 4,
 others wait) through their host's `agent.browserAttach`; their connections arrive as `fwd` streams of kind
-`browser` and are served by the DevTools proxy (`src/browser/proxy/`). Config in `data_dir/browser/config.json`.
+`browser` and are served by the DevTools proxy (`src/browser/proxy/`), which answers only what carries the
+attachment's secret and keeps the whole browser off the embedder's own pages and the DevTools port once an agent was
+attached (`off_limits.rs`). Config in `data_dir/browser/config.json`.
 `cargo test -p tf-client browser` (with a real Chromium when one is found, `TF_TEST_CHROME` to pick one); lab
 `scripts/lab/browser/`.
 
@@ -210,7 +225,7 @@ watched paths is missing. Android builds skip the Windows triples. It also embed
 triple / file.
 
 # tf-devserver
-`tf-devserver --bind 127.0.0.1:7420 --data-dir <dir> [--static dist] [--hostd-bin <path>] [--token <t>]
+`tf-devserver --bind 127.0.0.1:7420 --data-dir <dir> [--static dist] [--hostd-bin <path>] [--token-file <file>]
 [--allow-host <name[:port]>]… [--allow-origin <origin>]… [--allow-remote]`
 * `GET /ws?token=<t>` (or subprotocol `teleflock.<t>`, echoed): client → `{id, hostId?, method, params}`
   and `{termIn: {hostId, termId, data}}`; server → `{id, result}` | `{id, error}` | `{event: AppEvent}`.
@@ -218,7 +233,7 @@ triple / file.
 * A tab that goes away (close frame, dropped TCP, or silent for 45 s: the server pings every 15 s)
   gets `term.close` for every terminal it opened and `session.close` for sessions no other tab has open.
 * Every route: `Host` must be allow-listed (bind IP, `localhost`/loopback on the bound port, `--allow-host`) → else 421.
-* Everything else: static files from `--static` with `index.html` fallback; the index gets
-  `<meta name="tf-token">` for loopback clients or a page URL with the right `?token=`.
-* Non-loopback `--bind` needs `--allow-remote`. Startup prints `http://<bind>/?token=<t>`.
-  Details: architecture §5.3.
+* Everything else: static files from `--static` with `index.html` fallback; none of them tells the token.
+* The token: `--token-file` (only this user may read it), else the variable `TF_DEVSERVER_TOKEN`, else a random one
+  per launch. Startup prints the address to open, `http://<bind>/?token=<t>`: the page needs it once per tab.
+* Non-loopback `--bind` needs `--allow-remote`. Details: architecture §5.3.

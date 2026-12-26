@@ -78,7 +78,7 @@ function RunTextDialog({ name, text, onText, onClose, onRun }: { name: string; t
       }
     >
       <Textarea
-        autoFocus
+        autoFocus={!mobile}
         aria-label="Text for this run"
         value={text}
         onChange={(e) => onText(e.target.value)}

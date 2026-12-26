@@ -70,6 +70,14 @@ describe("requestLine", () => {
     expect(shows(sent(300 * S, { retries: [refused] }))).toBe(true);
     expect(shows(sent(300 * S))).toBe(true);
   });
+
+  test("a stream omp can't see (Amazon Bedrock) is never told as waiting: only its retries and a restart are known", () => {
+    const unseen = (over: Partial<RequestTrace> = {}) => requestLine(sent(160 * S, { provider: "amazon-bedrock", untraced: true, ...over }), NOW, false);
+    expect(unseen()).toBeNull();
+    expect(unseen({ firstFrameAt: NOW - 130 * S, lastFrameAt: NOW - 90 * S })).toBeNull();
+    expect(unseen({ retries: [refused] })?.text).toBe("Rate limit (429) · retry 2 of 10 in 12s");
+    expect(unseen({ restarting: true })?.text).toBe("Restarting the request…");
+  });
 });
 
 describe("requestDetails", () => {

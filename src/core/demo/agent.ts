@@ -1,4 +1,4 @@
-import type { ImageRef, QueueInfo, SecretAsk, SecretInfo } from "@/core/gen";
+import type { CompactionItem, ImageRef, QueueInfo, SecretAsk, SecretInfo } from "@/core/gen";
 import type {
   AgentChatInfo,
   Agent,
@@ -79,8 +79,8 @@ interface PendingUi {
   /** What the agent wrote before asking (asks), the same for every question of the ask. */
   context?: string;
   /** A multi-question ask (`spec.questions`): the open question and the answers given before it. */
-  /** `answers[i]`: undefined while question i has none (not reached, skipped). */
-  ask?: { index: number; answers: Array<Answer | undefined> };
+  /** `answers[i]`: undefined while question i has none (not reached, skipped); `notes[i]`: the note on a deck's card, skipped or not. */
+  ask?: { index: number; answers: Array<Answer | undefined>; notes: Array<string | undefined> };
 }
 
 const CHARS_PER_SEC = 160; // ≈ 40 tok/s
@@ -136,6 +136,8 @@ export class AgentSim {
   queueSteer: string[] = [];
   /** The images sent with each queued steer and follow-up (Send what you see), by its text. */
   private queuedImages = new Map<string, ImageRef[]>();
+  /** Messages a side answer drafted (`./btw`), by their text, until their row lands. */
+  readonly fromBtw = new Set<string>();
   /** Who sent each `queueSteer` entry (other devices' steers carry their name). */
   private steerAuthors: (string | undefined)[] = [];
   /** When the oldest queued steer was sent. */
@@ -530,7 +532,7 @@ export class AgentSim {
         this.put({ kind: "user", id: this.id(), at, text: step.text, images: step.images ?? [], author: step.author, steering: step.steering ?? false, synthetic: step.synthetic ?? false }, false);
         break;
       case "think":
-        this.put({ kind: "thinking", id: this.id(), at, text: step.text, streaming: false, durationMs: step.ms, redacted: false }, false);
+        this.put({ kind: "thinking", id: this.id(), at, text: step.text, streaming: false, durationMs: step.ms, redacted: false, title: step.title }, false);
         break;
       case "say":
         this.put({ kind: "assistant", id: this.id(), at, text: step.text, streaming: false, model: this.model?.label, usage: usageFor(step.text.length) }, false);
@@ -563,6 +565,9 @@ export class AgentSim {
       case "mode":
         this.put({ kind: "mode", id: this.id(), at, text: step.text }, false);
         break;
+      case "compacted":
+        this.seedCompaction(at, step.item);
+        break;
       case "retry":
       case "wait":
         break;
@@ -570,8 +575,8 @@ export class AgentSim {
   }
 
   /** Adds a compaction row to history. */
-  seedCompaction(at: number, before: number): void {
-    this.put({ kind: "compaction", id: this.id(), at, summary: "Compacted earlier exploration: profiling notes, hot-path list, benchmark setup.", tokensBefore: before }, false);
+  seedCompaction(at: number, item: Omit<CompactionItem, "id" | "at">): void {
+    this.put({ ...item, kind: "compaction", id: this.id(), at }, false);
   }
 
   // ---------------------------------------------------------------- live run
@@ -607,7 +612,7 @@ export class AgentSim {
     this.queuedImages.delete(text);
     const id = this.id();
     this.before.set(id, this.whereabouts());
-    this.put({ kind: "user", id, at: now, text, images, author: opts.author, steering: false, synthetic: false });
+    this.put({ kind: "user", id, at: now, text, images, author: opts.author, steering: false, synthetic: false, ...(this.fromBtw.delete(text) && { fromBtw: true }) });
     this.termLine(`\r\n\x1b[1;35m❯\x1b[0m ${text}\r\n`);
     if (this.agent.archived) {
       this.agent.archived = false;
@@ -754,7 +759,7 @@ export class AgentSim {
       this.queuedImages.delete(s.text);
       const id = this.id();
       this.before.set(id, before);
-      this.put({ kind: "user", id, at: now, text: s.text, images, author: s.author, steering: true, synthetic: false });
+      this.put({ kind: "user", id, at: now, text: s.text, images, author: s.author, steering: true, synthetic: false, ...(this.fromBtw.delete(s.text) && { fromBtw: true }) });
     }
     const text = steers.map((s) => s.text).join(" / ");
     this.queue.unshift(
@@ -804,6 +809,7 @@ export class AgentSim {
     const text = held ?? (afterReload ? undefined : this.queueSteer.length ? this.queueSteer.pop() : this.queueFollow.pop());
     if (held === undefined && this.steerAuthors.length > this.queueSteer.length) this.steerAuthors.pop();
     if (text === undefined) return undefined;
+    this.fromBtw.delete(text);
     this.refreshDerived();
     this.host.agentChanged(this.agent.id);
     this.host.metaChanged(this.agent.id);
@@ -865,7 +871,7 @@ export class AgentSim {
     // As tf-hostd fills an ask's `context`: the agent's latest text this turn (its own message here).
     const asks = spec.needs === "ask" || (!spec.needs && (spec.kind === "select" || spec.kind === "multiSelect"));
     const context = spec.context ?? (asks ? this.latestText() : undefined);
-    this.raise({ spec, then, toolItemId, context, ask: spec.questions ? { index: 0, answers: [] } : undefined }, at, live, true);
+    this.raise({ spec, then, toolItemId, context, ask: spec.questions ? { index: 0, answers: [], notes: [] } : undefined }, at, live, true);
   }
 
   /** The agent's latest assistant text since the last prompt; never thinking. */
@@ -891,13 +897,22 @@ export class AgentSim {
     const options = q?.options ?? spec.options;
     const allowOther = (q ? q.allowOther : spec.allowOther) ?? false;
     const had = ask?.answers[ask.index];
+    const noted = ask?.notes[ask.index];
     const total = spec.questions?.length ?? 0;
-    // An ask form (bridge ≥ 2.9.0): Skip, Send answers so far once one has an answer, a `<booldeck>` card.
-    const answered = ask ? ask.answers.filter((x) => x !== undefined).length : 0;
-    const form = spec.form ? { canSkip: total > 1 || !!q?.card, canFinish: total > 1 && answered > 0, answered, ...(q?.card ? { card: q.card } : {}) } : {};
+    // An ask form (bridge ≥ 2.9.0): Skip, Send answers so far once one has an answer (or a note), a `<booldeck>` card and its note, what a text field takes.
+    const answered = ask && spec.questions ? spec.questions.filter((_, i) => ask.answers[i] || ask.notes[i]).length : 0;
+    const form = spec.form
+      ? {
+          canSkip: total > 1 || !!q?.card,
+          canFinish: total > 1 && answered > 0,
+          answered,
+          ...(q?.card ? { card: q.card, canNote: true, ...(noted ? { note: noted } : {}) } : {}),
+          ...(q?.input ? { input: q.input } : {}),
+        }
+      : {};
     const step: AskStep | undefined =
       ask && spec.questions
-        ? { index: ask.index, total, canBack: ask.index > 0, ...(had?.choices.length ? { choices: had.choices } : {}), ...(had?.text ? { text: had.text } : {}), ...form }
+        ? { index: ask.index, total, canBack: ask.index > 0, ...(had?.choices.length ? { choices: had.choices } : {}), ...(had?.text && kind !== "editor" ? { text: had.text } : {}), ...form }
         : undefined;
     // A form's own text before the question goes with what the agent wrote.
     const context = q?.about ? [p.context, q.about].filter(Boolean).join("\n\n") : p.context;
@@ -905,12 +920,12 @@ export class AgentSim {
     const request: UiRequest = {
       id: reqId,
       kind,
-      title: spec.title,
-      message,
+      // One of omp's own dialogs: its question, then the rest of what it says.
+      ...(spec.detail ? { title: message ?? spec.title, message: spec.detail } : { title: spec.title, message }),
       options,
       allowOther,
       allowChat: spec.allowChat ?? false,
-      initial: spec.initial,
+      initial: (kind === "editor" ? had?.text : undefined) ?? spec.initial,
       plan: spec.plan,
       callId: p.toolItemId ? `call_${p.toolItemId}` : undefined,
       context,
@@ -938,7 +953,7 @@ export class AgentSim {
           context: "",
         }
       : {
-          kind: spec.needs ?? (kind === "planReview" ? "planReview" : kind === "confirm" ? "confirm" : kind === "editor" || kind === "input" ? "input" : "ask"),
+          kind: (q?.kind === "editor" ? "input" : spec.needs) ?? (kind === "planReview" ? "planReview" : kind === "confirm" ? "confirm" : kind === "editor" || kind === "input" ? "input" : "ask"),
           requestId: reqId,
           since: first ? at : (this.agent.needs?.since ?? at),
           title: spec.secret ? "Secret" : spec.title,
@@ -983,10 +998,16 @@ export class AgentSim {
     if (!p || p.request.id !== requestId) return false;
     const now = this.host.now();
     const questions = p.spec.questions;
+    // The note on a deck's card (bridge ≥ 2.13.0) comes with whatever answers the card; empty takes it back.
+    const notes = [...(p.ask?.notes ?? [])];
+    if (answer.note !== undefined) {
+      if (!p.ask || !p.request.step?.canNote) throw apiError("invalid_params", "This question takes no note");
+      notes[p.ask.index] = answer.note.trim() || undefined;
+    }
     if (answer.back) {
       if (!p.ask || !p.request.step?.canBack) throw apiError("invalid_params", "This question has no previous question to go back to");
       this.host.session(this.agent.id, { k: "ui", request: null });
-      this.raise({ ...p, ask: { index: p.ask.index - 1, answers: p.ask.answers } }, now, true, false);
+      this.raise({ ...p, ask: { index: p.ask.index - 1, answers: p.ask.answers, notes } }, now, true, false);
       return true;
     }
     // An ask form (bridge ≥ 2.9.0): Skip leaves the question unanswered, Send answers so far ends the form.
@@ -1000,17 +1021,18 @@ export class AgentSim {
       if (!answer.skip) given[p.ask.index] = answer;
       this.host.session(this.agent.id, { k: "ui", request: null });
       if (logged) this.host.activity(this.agent.id, "answered", `${author ?? "You"} answered ${this.agent.name}`, answer.skip ? "Skipped this question" : answerText(p.request.options, answer));
-      this.raise({ ...p, ask: { index: p.ask.index + 1, answers: given } }, now, true, false);
+      this.raise({ ...p, ask: { index: p.ask.index + 1, answers: given, notes } }, now, true, false);
       return true;
     }
     this.pending = null;
-    // Each question's answer; a skipped one (or one Send answers so far never reached) reads as a skip.
+    // Each question's answer; a skipped one (or one Send answers so far never reached) reads as a skip. Each with its note.
     const unanswered: Answer = { choices: [], cancel: false, chat: false, skip: true };
-    const all: Answer[] = formEnd
+    const all: Answer[] = (formEnd
       ? (questions ?? []).map((_, i) => given[i] ?? unanswered)
       : p.ask
         ? [...given.slice(0, p.ask.index).map((x) => x ?? unanswered), answer]
-        : [answer];
+        : [answer]
+    ).map((a, i) => ({ ...a, note: notes[i] }));
     const approval = p.spec.needs === "approval";
     const allowed = approval && !answer.cancel && answer.choices.some((c) => c.startsWith("Allow") || c.startsWith("Always"));
     if (p.toolItemId) {
@@ -1036,7 +1058,14 @@ export class AgentSim {
             ...item,
             status: answer.cancel ? "aborted" : "ok",
             durationMs: now - item.at,
-            view: { type: "ask", questions: asked.map((q, i) => ({ question: q.message, options: q.options.map((o) => o.label), answer: all[i] && !all[i]!.skip ? answerText(q.options, all[i]!) : undefined })) },
+            view: {
+              type: "ask",
+              questions: asked.map((q, i) => {
+                const a = all[i];
+                const given = a && !a.skip ? answerText(q.options, a) : undefined;
+                return { question: q.message, options: q.options.map((o) => o.label), answer: given, ...(a?.note ? { notes: [{ option: given ?? "Skip", text: a.note }] } : {}) };
+              }),
+            },
           });
         }
       }
@@ -1170,6 +1199,7 @@ export class AgentSim {
     this.queue = [];
     this.queueSteer = [];
     this.steerAuthors = [];
+    this.fromBtw.clear();
     // tf-hostd drops what it holds for the reload: a retry would start a turn right after the one stopped.
     this.queueHeld = [];
     this.put({ kind: "notice", id: this.id(), at: now, level: "warn", text: reason, source: "omp" });
@@ -1374,6 +1404,8 @@ export class AgentSim {
           args: spec.args,
           status: "running",
           truncated: false,
+          label: spec.label,
+          setting: spec.setting && { ...spec.setting, outcome: undefined },
           view: spec.view?.type === "bash" ? { ...spec.view, output: "", script: spec.frames?.[0]?.script ?? spec.view.script } : spec.subagents ? { type: "task", agents: [] } : undefined,
         });
         const subs = spec.subagents ? taskSubs(spec.subagents, () => `${this.agent.id}-sub-${(++this.seq).toString(36)}`) : [];
@@ -1418,7 +1450,7 @@ export class AgentSim {
     return { kind: "assistant", id: this.id(), at, text: "", streaming: false, model: this.model?.label, stopReason: "error", error: step.error, errorStatus: step.status, refusal: step.refusal };
   }
 
-  private instantLive(step: Extract<Step, { t: "user" | "todo" | "notice" | "mode" | "fail" }>, now: number): void {
+  private instantLive(step: Extract<Step, { t: "user" | "todo" | "notice" | "mode" | "fail" | "compacted" }>, now: number): void {
     switch (step.t) {
       case "user":
         this.put({ kind: "user", id: this.id(), at: now, text: step.text, images: step.images ?? [], author: step.author, steering: step.steering ?? false, synthetic: step.synthetic ?? false });
@@ -1445,6 +1477,10 @@ export class AgentSim {
         break;
       case "mode":
         this.put({ kind: "mode", id: this.id(), at: now, text: step.text });
+        break;
+      case "compacted":
+        this.ctxTokens = step.item.tokensAfter ?? this.ctxTokens;
+        this.put({ ...step.item, kind: "compaction", id: this.id(), at: now });
         break;
     }
   }
@@ -1675,6 +1711,9 @@ export class AgentSim {
       error: spec.error,
       artifact: spec.artifact,
       mcp: status === "error" ? spec.mcp : undefined,
+      label: spec.label,
+      jobs: spec.jobs,
+      setting: spec.setting,
     };
   }
 
@@ -1799,9 +1838,8 @@ export class AgentSim {
     if (done) {
       const before = this.ctxTokens;
       this.ctxTokens = Math.round(before * 0.28);
-      this.put({ kind: "compaction", id: this.id(), at: now, summary: c.summary, tokensBefore: before });
-      if (c.handoff) this.note("mode", "Handed off to a fresh session with the summary");
-      this.host.activity(this.agent.id, "compacted", `${this.agent.name} compacted`, `${Math.round(before / 1000)}k → ${Math.round(this.ctxTokens / 1000)}k tokens`);
+      this.put({ kind: "compaction", id: this.id(), at: now, summary: c.summary, tokensBefore: before, tokensAfter: this.ctxTokens, method: c.handoff ? "handoff" : "soft" });
+      this.host.activity(this.agent.id, "compacted", c.handoff ? "Handed off" : "Soft compacted", `${Math.round(before / 1000)}K → ${Math.round(this.ctxTokens / 1000)}K tokens`);
     } else this.put({ kind: "notice", id: this.id(), at: now, level: "info", text: c.handoff ? "Handoff cancelled" : "Compaction cancelled", source: "compaction" });
     this.placeColumn();
     this.refreshDerived();

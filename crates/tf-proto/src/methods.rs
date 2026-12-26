@@ -26,11 +26,11 @@ use crate::cleanup::{
     CleanupPruneStatusParams, CleanupRemoveParams, CleanupReport, CleanupScanParams, CleanupStorage, CleanupStorageParams, CleanupStorageRunParams,
     IdleShells, IdleShellsCloseParams, IdleShellsCloseResult, IdleShellsSetParams,
 };
-use crate::clientsettings::{ClientSettings, ClientSettingsForgetParams, ClientSettingsParams, ClientSettingsPutParams};
+use crate::clientsettings::{ClientSettings, ClientSettingsForgetParams, ClientSettingsLeaveParams, ClientSettingsParams, ClientSettingsPutParams};
 use crate::close::{CloseParams, CloseResult};
 use crate::dictation::{
-    DictationLanguageParams, DictationMicrophoneAccess, DictationMicrophoneParams, DictationMicrophones, DictationModelRef, DictationSelectParams,
-    DictationSessionRef, DictationStartParams, DictationState, Vocabulary, VocabularyParams,
+    DictationContext, DictationContextParams, DictationLanguageParams, DictationMicrophoneAccess, DictationMicrophoneParams, DictationMicrophones,
+    DictationModelRef, DictationSelectParams, DictationSessionRef, DictationStartParams, DictationState, Vocabulary, VocabularyParams,
 };
 use crate::find::{SearchPage, SearchPollParams, SearchQueryParams, SearchRef, SearchResults, SearchStartParams, SessionFindParams, SessionFindResult, SessionReadParams, SessionRows};
 use crate::forge::{Forge, GlabAuthStartParams, GlabAuthStatus};
@@ -316,6 +316,12 @@ wire_struct! {
         pub question: String,
         /// Follow up on this side conversation (omp `/btw` history topic) instead of starting one.
         pub btw_id: Option<String>,
+        /// "Ask aside" (hosts ≥ 0.10.3), without `btw_id`: while the agent works, the question goes to
+        /// the run's own side conversation where omp has one (`caps.btwAside`), else, and once the
+        /// agent rests, it is a new `/btw`. Older hosts always start one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub aside: bool,
     }
 }
 
@@ -326,20 +332,43 @@ wire_struct! {
         /// Turn index in the conversation: 0 is the first question, then one per follow-up.
         #[serde(default)]
         pub turn: u32,
+        /// An aside that waits its turn: `turn` of `btw_id` is still being answered.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub queued: bool,
+        /// An aside the agent's run ended before: omp sent it to the agent as an ordinary message
+        /// (`btw_id` is empty).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub to_agent: bool,
     }
 }
 
 wire_struct! { pub struct BtwRef { pub agent_id: String, pub btw_id: String } }
+
+wire_struct! {
+    /// The turn of a side conversation whose drafted message goes to the agent.
+    pub struct BtwInjectParams {
+        pub agent_id: String,
+        pub btw_id: String,
+        pub turn: u32,
+    }
+}
 
 wire_enum! { pub enum BtwStatus { Running, Complete, Cancelled, Error, Interrupted } }
 
 wire_struct! {
     pub struct BtwTurn {
         pub question: String,
+        /// A message the answer drafts for the agent is in it as omp writes it: `<inject>…</inject>`.
         pub answer: String,
         pub status: BtwStatus,
         pub error: Option<String>,
         pub at: Millis,
+        /// Whether the agent has what this turn holds for it (hosts ≥ 0.10.3): the message a complete
+        /// answer drafted, else the question itself (omp hands the agent an aside its run ended
+        /// before). Absent when the turn holds nothing for it, and from older hosts.
+        pub sent: Option<bool>,
     }
 }
 
@@ -573,6 +602,10 @@ wire_struct! {
         /// What the client caches of this agent's session (`sessionSync` feature): the snapshot
         /// then ships only missing or stale rows ([`crate::session::SessionSync`]).
         pub have: Option<crate::session::SessionHave>,
+        /// The session goes out as `session` events alone, in one order with its live ones, and the
+        /// answer says only so (`{"streamed": true}`): a row that came between the answer and its
+        /// arrival at the page would be lost. For the page of TeleFlock's app core, never sent on.
+        pub stream: Option<bool>,
     }
 }
 
@@ -1058,7 +1091,10 @@ wire_struct! {
         /// Absolute amounts when the provider meters in a real unit (tokens, requests, usd, …).
         pub amount: Option<f64>,
         pub limit: Option<f64>,
-        /// `percent` | `tokens` | `requests` | `credits` | `usd` | `minutes` | `bytes` | `unknown`.
+        /// What is left of a balance the provider reports without a limit, in `unit` (prepaid
+        /// credits; below 0: overdrawn). Hosts ≥ 0.10.3.
+        pub remaining: Option<f64>,
+        /// `percent` | `tokens` | `requests` | `credits` | `usd` | `kwh` | `minutes` | `bytes` | `unknown`.
         pub unit: String,
         pub notes: Vec<String>,
         /// Readings in the current window period (oldest first, ≤ 120: every reading of the last
@@ -1160,6 +1196,15 @@ wire_struct! {
 }
 
 wire_struct! {
+    pub struct ModelsParams {
+        /// As `forge.items` has it: the app takes the last catalog the host has while it reads a
+        /// newer one, and waits up to this long (ms, ≤ 20 000) for that one. Absent (apps before
+        /// 0.10.3): the answer waits for a catalog under 5 minutes old.
+        pub wait_ms: Option<u32>,
+    }
+}
+
+wire_struct! {
     pub struct ModelCatalog {
         pub models: Vec<ModelInfo>,
         /// The roles a new agent runs: omp's `modelRoles`, and on omp ≥ 19.6.1 under a default model
@@ -1168,6 +1213,10 @@ wire_struct! {
         /// The omp model preset new sessions start on (omp ≥ 19.6.1 `modelPreset`, set by
         /// `/modelpreset switch`), when it exists (hosts ≥ 0.10.0).
         pub preset: Option<String>,
+        /// This is the last catalog; the host reads a newer one now (only for an ask with `waitMs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub refreshing: bool,
     }
 }
 
@@ -2083,11 +2132,18 @@ methods!(HostMethod, "HostMethods", {
     "session.writeLocal" => SessionWriteLocal(LocalWriteParams) -> LocalWritten;
     "session.context" => SessionContextXray(AgentRef) -> ContextXray;
     "session.agentChat" => SessionAgentChat(AgentChatParams) -> AgentChatLog;
+    // The app shows the session tree (`SessionMeta::tree`) for the next 30 s: it is kept current
+    // meanwhile (`FEATURE_TREE_WATCH`). Hosts before 0.10.3 answer `unknown_method` and keep it
+    // current anyway.
+    "session.watchTree" => SessionWatchTree(AgentRef) -> Empty;
     "session.digest" => SessionDigestGet(AgentRef) -> SessionDigest;
     "session.subagentDigest" => SubagentDigestGet(SubagentRef) -> SubagentDigest;
     // The words a dictation to an agent (or into a folder) is likely to hold (ops/vocabulary.rs,
     // §3.47): hosts before 0.10.0 answer `unknown_method`.
     "session.vocabulary" => SessionVocabulary(VocabularyParams) -> Vocabulary;
+    // What a dictation is about: the newest exchange, or a repository in short
+    // (ops/dictation_context.rs, §3.47); hosts before 0.10.3 answer `unknown_method`.
+    "session.dictationContext" => SessionDictationContext(DictationContextParams) -> DictationContext;
 
     "agent.prompt" => AgentPrompt(PromptParams) -> Empty;
     "agent.abort" => AgentAbort(AgentRef) -> Empty;
@@ -2114,6 +2170,7 @@ methods!(HostMethod, "HostMethods", {
     "agent.btw" => AgentBtw(BtwParams) -> BtwStarted;
     "agent.btwCancel" => AgentBtwCancel(BtwRef) -> Empty;
     "agent.btwHistory" => AgentBtwHistory(AgentRef) -> BtwHistory;
+    "agent.btwInject" => AgentBtwInject(BtwInjectParams) -> Empty;
     "agent.slash" => AgentSlash(SlashParams) -> Empty;
     "agent.shell" => AgentShell(ShellParams) -> ShellResult;
     "agent.commands" => AgentCommands(AgentRef) -> CommandList;
@@ -2204,7 +2261,7 @@ methods!(HostMethod, "HostMethods", {
     "host.health" => HostHealthReq(Empty) -> HostHealth;
     "host.usage" => HostUsage(UsageParams) -> UsageReport;
     "host.limits" => HostLimits(LimitsParams) -> AccountLimits;
-    "host.models" => HostModels(Empty) -> ModelCatalog;
+    "host.models" => HostModels(ModelsParams) -> ModelCatalog;
     "host.sessions" => HostSessions(SessionsParams) -> PastSessions;
     "host.resume" => HostResume(ResumeParams) -> Started;
     // Full-text search over the host's omp session files (ops/search.rs): started, polled, cancelled.
@@ -2248,11 +2305,12 @@ methods!(HostMethod, "HostMethods", {
     // off; hosts before 0.10.0 answer `unknown_method`.
     "host.repliesSet" => HostRepliesSet(RepliesSetParams) -> RepliesInfo;
     // Saved app settings (client_settings.rs, §3.50, `HostInfo.clientSettings`): the user's own app
-    // settings, one set for computers and one for phones, merged setting by setting; hosts before
-    // 0.10.2 answer `unknown_method`.
+    // settings, one set for computers, one for phones and one for all of them, merged setting by
+    // setting; hosts before 0.10.2 answer `unknown_method`, `clientSettingsLeave` ones before 0.10.3.
     "host.clientSettings" => HostClientSettings(ClientSettingsParams) -> ClientSettings;
     "host.clientSettingsPut" => HostClientSettingsPut(ClientSettingsPutParams) -> ClientSettings;
     "host.clientSettingsForget" => HostClientSettingsForget(ClientSettingsForgetParams) -> Empty;
+    "host.clientSettingsLeave" => HostClientSettingsLeave(ClientSettingsLeaveParams) -> Empty;
 
     "omp.settings" => OmpSettingsGet(OmpSettingsParams) -> OmpSettings;
     "omp.settingsSet" => OmpSettingsSet(OmpSettingsSetParams) -> OmpSettings;

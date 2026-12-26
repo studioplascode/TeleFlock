@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { apiError } from "@/core";
-import { ramblePrompt } from "@/core/ai";
 import type { Vocabulary as HostVocabulary } from "@/core/gen";
-import { keepAsSaid, learnCorrections, saveWord, setWordsIo, WORDS_IN_VOCABULARY } from "./dictionary";
+import { WORDS_IN_VOCABULARY } from "./dictionary";
 import {
   biasingOf,
   buildVocabulary,
@@ -10,14 +9,12 @@ import {
   hotwordsOf,
   identifiers,
   primeVocabulary,
-  rambleContext,
   rememberTerms,
   recentTerms,
   setVocabIo,
   spokenWords,
   VOCABULARY_MAX,
   type VocabSources,
-  wordsContext,
 } from "./vocabulary";
 
 const host: HostVocabulary = {
@@ -174,43 +171,12 @@ describe("identifiers in what someone wrote", () => {
       rememberTerms("plain words only");
       rememberTerms("then loadUser and fetchUserById again");
       expect(recentTerms()).toEqual(["fetchUserById", "loadUser"]);
+      // omp's placeholder of a secret holds its key: no term.
+      rememberTerms("use $$GITHUBTOKEN_9F3KX2Q7$$ with retryUpload");
+      expect(recentTerms()).toEqual(["retryUpload", "fetchUserById", "loadUser"]);
     } finally {
       delete g.localStorage;
     }
-  });
-});
-
-describe("Rambler and the person's own words", () => {
-  const stored = new Map<string, string>();
-  beforeEach(() => {
-    stored.clear();
-    let now = 1_000;
-    setWordsIo({ read: (k) => stored.get(k) ?? null, write: (k, v) => void stored.set(k, v), now: () => now++, demo: () => false });
-    setVocabIo({ words: async () => host, commands: async () => [], now: () => 1_000 });
-  });
-  afterEach(() => {
-    setWordsIo(null);
-    setVocabIo(null);
-  });
-
-  test("its context leads the names with them and tells their corrections and keeps, in a box with a target or without", async () => {
-    saveWord("Rambler", "Rambla");
-    saveWord("TeleFlock", "");
-    learnCorrections([{ heard: "tea of host", written: "tf-hostd" }]);
-    keepAsSaid("draft slots dot ts", "@src/core/draftSlots.ts");
-    const c = await rambleContext({ hostId: "h", cwd: "/w/TeleFlock" });
-    // The surest first (added by hand), the newest first among equals; the repository named the same is no second term.
-    expect(c.vocabulary?.terms?.slice(0, 4)).toEqual(["TeleFlock", "Rambler", "tf-hostd", "fetchUserById"]);
-    expect(c.words).toEqual({
-      corrections: [
-        { heard: "Rambla", written: "Rambler" },
-        { heard: "tea of host", written: "tf-hostd" },
-      ],
-      keeps: [{ said: "draft slots dot ts", not: "@src/core/draftSlots.ts" }],
-    });
-    expect(wordsContext()).toEqual({ vocabulary: { terms: ["TeleFlock", "Rambler", "tf-hostd"] }, words: c.words ?? {} });
-    const prompt = ramblePrompt({ ...c, transcript: "ask Rambla" });
-    expect(prompt).toContain("<corrections>\nRambla → Rambler\ntea of host → tf-hostd\ndraft slots dot ts: keep as said, not @src/core/draftSlots.ts\n</corrections>\n\n<transcript>");
   });
 });
 

@@ -1,10 +1,14 @@
 import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownLeft, Maximize2, Send } from "lucide-react";
 import { type ReactNode, useRef } from "react";
-import { draftKey, navigate, parseAgentKey, useAgent, useDraft } from "@/core";
-import { AgentGlyph, Chip, cn, Elapsed, Heartbeat, IconButton, Input, StatusPill, useActivity, useIsMobile } from "@/design";
+import { draftKey, navigate, parseAgentKey, useAgent, useDraft, useHostStale } from "@/core";
+import { AgentGlyph, Chip, cn, IconButton, Input, useIsMobile } from "@/design";
+import { StateTime } from "@/features/board/StateTime";
 import { HostBadge } from "@/features/hosts/HostBadge";
+import { agentStateId } from "@/features/shell/vocab";
 import { TerminalPane, type TerminalHandle } from "@/features/terminal";
-import { agentStatus, hostCall, useBeat } from "./api";
+import { hostCall, useShownStatus } from "./api";
+import { FinishButtons } from "./header/FinishButtons";
+import { LiveBeat, LivePill } from "./header/live";
 
 const HERDR_LABEL: Record<string, string> = { working: "Working", blocked: "Blocked", idle: "Idle", done: "Done", unknown: "Unknown" };
 
@@ -21,17 +25,16 @@ const KEYS: { keys: string[]; label: ReactNode; aria: string }[] = [
   { keys: ["n", "enter"], label: "n ⏎", aria: "No" },
 ];
 
-/** Claude Code, Codex, …: herdr state, the real terminal, and a quick send-keys bar. */
-export function NonOmpView({ agentKey }: { agentKey: string }) {
+/** Claude Code, Codex, …: herdr state, the real terminal, and a quick send-keys bar. `dock`: just above that bar (`SessionPane`). */
+export function NonOmpView({ agentKey, dock }: { agentKey: string; dock?: ReactNode }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
   const agent = useAgent(agentKey);
   const mobile = useIsMobile();
-  const beat = useBeat(agentKey);
-  const { tier } = useActivity(beat);
   const term = useRef<TerminalHandle>(null);
   const [line, setLine, clearLine] = useDraft(draftKey("terminal.line", agentKey));
+  const status = useShownStatus(agent);
+  const stale = useHostStale(hostId);
   if (!agent) return null;
-  const status = agentStatus(agent);
   const sendLine = () => {
     if (!line || !term.current) return;
     term.current.send(`${line}\r`);
@@ -47,21 +50,22 @@ export function NonOmpView({ agentKey }: { agentKey: string }) {
               <h2 className="truncate font-display text-[19px] font-bold tracking-[-0.02em]">{agent.name}</h2>
               <Chip>{agent.kind}</Chip>
               <HostBadge hostId={hostId} className="max-w-[10rem]" />
-              <StatusPill status={status} activity={tier} size="sm">
+              <LivePill agentKey={agentKey} status={status}>
                 {HERDR_LABEL[agent.state]}
-              </StatusPill>
-              <span className="text-[11px] font-bold text-mute tabular">
-                <Elapsed since={agent.stateSince} />
-              </span>
+              </LivePill>
+              <StateTime agent={agent} state={agentStateId(agent)} stale={stale} className="shrink-0 text-[11px] font-bold whitespace-nowrap text-mute tabular" />
             </div>
             <div className="truncate font-mono text-[11px] text-mute">
               {agent.title !== agent.name && <span className="mr-2 font-sans font-semibold text-ink-2">{agent.title}</span>}
               {[agent.repo, agent.branch].filter(Boolean).join(" · ")} {agent.paneId}
             </div>
           </div>
-          <div className="hidden w-[140px] lg:block">
-            <Heartbeat beat={beat} lastEventAt={agent.live.lastEventAt} status={status} height={26} />
-          </div>
+          {!stale && (
+            <div className="hidden w-[140px] lg:block">
+              <LiveBeat agentKey={agentKey} status={status} height={26} />
+            </div>
+          )}
+          {agentStateId(agent) === "review" && !stale && <FinishButtons agent={agent} words />}
           <IconButton label="Open full terminal" onClick={() => navigate({ name: "terminal", hostId, paneId: agent.paneId, agentId })}>
             <Maximize2 />
           </IconButton>
@@ -70,6 +74,7 @@ export function NonOmpView({ agentKey }: { agentKey: string }) {
       <div className="relative min-h-0 flex-1 overflow-hidden rounded-tile bg-bg-deep shadow-[var(--shadow-d2),inset_0_0_0_1px_var(--color-line)]">
         <TerminalPane hostId={hostId} target={{ kind: "agent", agentId }} handleRef={term} className="absolute inset-0" />
       </div>
+      {dock}
       <div className={cn("flex items-center gap-2", mobile && "flex-col items-stretch")}>
         <div className="flex shrink-0 gap-1 overflow-x-auto no-scrollbar" role="toolbar" aria-label="Send keys">
           {KEYS.map((k) => (

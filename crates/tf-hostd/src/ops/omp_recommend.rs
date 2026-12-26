@@ -1,9 +1,10 @@
 //! TeleFlock's recommended omp settings (architecture §3.10 "Recommendations"; wire types
 //! `tf_proto::recommend`).
 //!
-//! omp changes defaults TeleFlock depends on: 19.4.8 lowered `task.maxRecursionDepth` from 2 to 1,
-//! so a subagent can no longer start subagents of its own. [`REGISTRY`] holds the values TeleFlock
-//! recommends. One worker per daemon compares them with what omp uses on the host, from the omp
+//! Some of omp's defaults work against long, unattended runs that are followed from an app: 19.4.8
+//! lowered `task.maxRecursionDepth` from 2 to 1, so a subagent can no longer start subagents of its
+//! own. [`REGISTRY`] holds the values TeleFlock recommends instead, its standard for a host's omp.
+//! One worker per daemon compares them with what omp uses on the host, from the omp
 //! settings page's caches (omp's schema per omp build for defaults and labels, `omp config list`
 //! for the values), and every herdr session publishes the result as `HostInfo.ompRecommendations`.
 //! It looks again when omp's binary, the companion extension or omp's config.yml changed (a stat a
@@ -61,13 +62,43 @@ impl Recommended {
 
 /// TeleFlock's recommendations, in the order apps list them. How to add one:
 /// docs/research/omp-watch.md "When omp changes a default TeleFlock depends on".
-pub(crate) const REGISTRY: &[Recommended] = &[Recommended {
-    key: "task.maxRecursionDepth",
-    value: "-1",
-    title: "Subagents can start their own subagents",
-    why: "omp 19.4.8 lowered the default to 1, so a subagent can't start subagents of its own and an agent can't fan work out through its helpers. TeleFlock follows nested subagents at every depth.",
-    omp_from: None,
-}];
+pub(crate) const REGISTRY: &[Recommended] = &[
+    Recommended {
+        key: "task.maxRecursionDepth",
+        value: "-1",
+        title: "Subagents can start their own subagents",
+        why: "omp 19.4.8 lowered the default to 1, so a subagent can't start subagents of its own and an agent can't fan work out through its helpers. TeleFlock follows nested subagents at every depth.",
+        omp_from: None,
+    },
+    Recommended {
+        key: "startup.setupWizard",
+        value: "false",
+        title: "Setup steps don't hold up new agents",
+        why: "After some updates omp shows setup steps, or asks about a changed default, before it takes the first message, and waits for a key in its terminal. An agent started from TeleFlock stands still until then. `omp setup` still shows the steps.",
+        omp_from: None,
+    },
+    Recommended {
+        key: "task.softRequestBudget",
+        value: "0",
+        title: "Long subagents finish their work",
+        why: "omp asks a subagent to wrap up after 200 requests and stops it at 300, wherever its work stands. TeleFlock shows each subagent's progress and cost, and you can stop one at any time.",
+        omp_from: None,
+    },
+    Recommended {
+        key: "task.isolation.enabled",
+        value: "true",
+        title: "Subagents can work in a copy of their own",
+        why: "An agent may then give a subagent its own copy of the checkout and take the changes back when it is done, so subagents that edit the same files at once don't get in each other's way. Without being asked for one, a subagent still works in the shared checkout.",
+        omp_from: None,
+    },
+    Recommended {
+        key: "title.refreshAfterPrompts",
+        value: "10",
+        title: "Names follow what an agent works on",
+        why: "omp names a session after its first messages, and TeleFlock's cards show that name long after the work has moved on. Every 10 of your messages omp then checks whether the name still fits, and picks a new one if not. A name you gave stays.",
+        omp_from: None,
+    },
+];
 
 /// The recommendation for `key`; only TeleFlock's own keys are ever written or declined.
 fn entry(key: &str) -> Result<&'static Recommended, ApiError> {
@@ -478,6 +509,9 @@ mod tests {
         BTreeMap::from([(DEPTH.to_string(), Declined { recommended, omp_default: default, at: 7 })])
     }
 
+    /// Settings of the registry that are newer than the schema dump, with omp's type for each.
+    const NEWER: [(&str, &str); 1] = [("title.refreshAfterPrompts", "number")];
+
     #[test]
     fn the_registry_holds_values_omp_takes() {
         let schema: Value = serde_json::from_str(include_str!("testdata/omp-settings-schema-18.12.3.json")).unwrap();
@@ -486,9 +520,10 @@ mod tests {
         for r in REGISTRY {
             assert!(keys.insert(r.key), "{} twice", r.key);
             assert!(!r.title.is_empty() && !r.why.is_empty());
-            let def = defs.iter().find(|d| d["id"] == r.key).unwrap_or_else(|| panic!("omp has no {}", r.key));
+            let dumped = defs.iter().find(|d| d["id"] == r.key).and_then(|d| d["type"].as_str());
+            let kind = dumped.or_else(|| NEWER.iter().find(|(key, _)| *key == r.key).map(|(_, kind)| *kind)).unwrap_or_else(|| panic!("omp has no {}", r.key));
             // The text `omp config set` gets for it is omp's own notation for that type.
-            let text = crate::ops::omp_config::encode(def["type"].as_str().unwrap(), &r.value()).unwrap();
+            let text = crate::ops::omp_config::encode(kind, &r.value()).unwrap();
             assert_eq!(text, r.value, "{}", r.key);
         }
     }

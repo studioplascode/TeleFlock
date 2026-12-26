@@ -1,30 +1,59 @@
 //! What the proxy knows about the browser: its targets as the proxy's own DevTools connection
 //! (`monitor`) reports them, which tab shows which page, which pages agents own, which tabs the
 //! user locked, and how the browser runs (`headed`) and whether agents may use the user's tabs
-//! (`share`).
+//! (`share`); and who is attached, with what ([`Attachment`]).
 //!
 //! Ownership is per page (the DevTools target of a tab's top-level document, the id the UI and
 //! `BrowserTabOwner` use). A page is an agent's when the agent opened it (`Target.createTarget`,
 //! `/json/new`), when one of its pages opened it (`openerId`: popups and `window.open`), or when
 //! the user lent it. Every other page is the user's: with `share` on, every attached agent sees and
 //! drives the user's web pages ([`Vis::Shared`], listed after its own); with it off they do not
-//! exist for agents. Another agent's pages never exist for an agent. Chrome's tab targets (`type:
-//! "tab"`, the parents of pages since Chrome 112) belong to the owner of the page they show.
+//! exist for agents. Another agent's pages never exist for an agent, nor does a page that shows an
+//! address that is off limits (`off_limits.rs`) or did before, whoever's it is. Chrome's tab
+//! targets (`type: "tab"`, the parents of pages since Chrome 112) belong to the owner of the page
+//! they show.
 //!
 //! Locks are per page too: a tab no agent opened (the user's, or one they lent) that the user
 //! locked stays on its page for agents ([`Registry::locked_url`]) until it is unlocked or closed;
 //! a prerendered page activated in it takes the lock over, a new browser process forgets them.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tf_proto::{ApiError, BrowserTabOwner, Millis};
 
 use super::AttachKey;
 use super::filter::url_allowed;
+use super::off_limits::OffLimits;
+use crate::util::rand_id;
 
 /// An agent's activity (`active_at`) is recorded at most this often, per agent and per tab.
 pub(super) const ACTIVE_EVERY: Millis = 2_000;
+/// What an attachment may download in all: past it its downloads are cancelled.
+pub(super) const DOWNLOAD_MAX: u64 = 2 << 30;
+/// What a download counts at least: files cost more than their bytes.
+pub(super) const DOWNLOAD_MIN: u64 = 64 << 10;
+
+/// An agent's attachment.
+pub(super) struct Attachment {
+    /// What every request of the agent carries (`http.rs`).
+    pub secret: String,
+    /// The agent runs on this computer: it may know where the files it downloaded are.
+    pub local: bool,
+    /// Where they go: a folder of its own, gone with the attachment.
+    pub downloads: PathBuf,
+    /// Bytes each of its downloads (by `guid`) received so far.
+    received: HashMap<String, u64>,
+}
+
+impl Attachment {
+    /// A new one, with a secret and a folder in `downloads` of its own.
+    pub fn new(local: bool, downloads: &Path) -> Attachment {
+        let secret = format!("{:032x}", rand::random::<u128>());
+        Attachment { secret, local, downloads: downloads.join(rand_id("a")), received: HashMap::new() }
+    }
+}
 
 /// A target as the browser described it last (`TargetInfo`).
 #[derive(Clone, Debug)]
@@ -56,8 +85,8 @@ pub(super) enum Vis {
     /// The user's, while the user lets agents use their tabs (`Registry::share`): every attached
     /// agent sees and drives it, after its own.
     Shared,
-    /// Another agent's, or the user's (sharing off, or a page of the browser itself): it does not
-    /// exist for the agent.
+    /// Another agent's, the user's (sharing off, or a page of the browser itself), or a page that
+    /// showed what is off limits: it does not exist for the agent.
     Foreign,
     /// The agent's, but the user took it over until they hand it back.
     TakenOver,
@@ -91,6 +120,13 @@ pub(super) struct Registry {
     pub headed: bool,
     /// Agents see and drive the user's pages besides their own (`BrowserConfig::share_tabs`).
     pub share: bool,
+    /// Addresses agents get nowhere near.
+    pub off_limits: OffLimits,
+    /// The browser must fail every request for one of them: an agent was attached since it
+    /// started. That stays once they are gone, since the pages and workers they left run on.
+    pub needs_guard: bool,
+    /// It does (the monitor saw to it).
+    pub guarded: bool,
     /// Every target the monitor reported, by id.
     targets: HashMap<String, Target>,
     /// The target each tab shows (its page), and back.
@@ -103,12 +139,15 @@ pub(super) struct Registry {
     owned: HashMap<String, Owned>,
     /// Pages of tabs the user locked to their page for agents (`browser.lockTab`).
     locked: HashSet<String>,
+    /// Pages that showed an address that is off limits, until they close: a page reports the next
+    /// address as soon as the user asked for it, what it shows changes later.
+    kept_off: HashSet<String>,
     /// Browser contexts agents created (`Target.createBrowserContext`).
     contexts: HashMap<String, AttachKey>,
     /// Windows of agents' tabs (`Browser.getWindowForTarget`).
     windows: HashMap<i64, AttachKey>,
     /// Agents attached right now.
-    attached: HashSet<AttachKey>,
+    attached: HashMap<AttachKey, Attachment>,
     /// When each agent last sent the browser a command.
     active: HashMap<AttachKey, Millis>,
     /// `Target.createTarget` calls on their way, per connection (0: the proxy's own), each with
@@ -170,6 +209,9 @@ impl Registry {
                 (self.seq, url.map(String::from))
             }
         };
+        if kind == "page" && s(info, "url").is_some_and(|u| self.off_limits.covers(u)) {
+            self.kept_off.insert(id.to_string());
+        }
         self.targets.insert(id.to_string(), Target { kind: kind.to_string(), opener, info: info.clone(), seq, first });
         // A prerendered page activated: it is its tab's page now.
         if s(info, "subtype").is_none_or(str::is_empty)
@@ -184,6 +226,7 @@ impl Registry {
     pub fn target_gone(&mut self, id: &str) {
         self.targets.remove(id);
         self.standby.remove(id);
+        self.kept_off.remove(id);
         if let Some(child) = self.tab_child.remove(id) {
             self.child_tab.remove(&child);
         }
@@ -236,22 +279,25 @@ impl Registry {
     /// Attachments and agents' activity stay.
     pub fn reset(&mut self) {
         self.resync();
+        self.needs_guard = !self.attached.is_empty();
         self.owned.clear();
         self.locked.clear();
+        self.kept_off.clear();
         self.contexts.clear();
         self.windows.clear();
         self.creating.clear();
         self.shown();
     }
 
-    /// The monitor (re)connects to the same browser: it reports every target again; owners and
-    /// locks stay until `synced_now` drops those of targets that went meanwhile.
+    /// The monitor (re)connects to the same browser: it reports every target again and guards it
+    /// again; owners and locks stay until `synced_now` drops those of targets that went meanwhile.
     pub fn resync(&mut self) {
         self.targets.clear();
         self.tab_child.clear();
         self.child_tab.clear();
         self.standby.clear();
         self.synced = false;
+        self.guarded = false;
         self.changed = true;
     }
 
@@ -262,6 +308,7 @@ impl Registry {
         let targets = &self.targets;
         self.owned.retain(|id, _| targets.contains_key(id));
         self.locked.retain(|id| targets.contains_key(id));
+        self.kept_off.retain(|id| targets.contains_key(id));
         if (self.owned.len(), self.locked.len()) != before {
             self.shown();
         }
@@ -298,8 +345,9 @@ impl Registry {
 
     /// How `who` lost the tab or page `top` it holds a session on: `TakenOver` (the user has it
     /// until hand back) or `Foreign` (it is not the agent's any more: a lent tab the user took
-    /// back, a shared tab once sharing is off). Only a definite answer counts: nothing is decided
-    /// while the monitor (re)reports the targets or before it knows which page a tab shows.
+    /// back, a shared tab once sharing is off, a page that showed what is off limits). Only a definite
+    /// answer counts: nothing is decided while the monitor (re)reports the targets or before it
+    /// knows which page a tab shows.
     pub fn lost(&self, who: &AttachKey, top: &str) -> Option<Vis> {
         if !self.synced || !self.targets.contains_key(top) {
             return None;
@@ -329,6 +377,11 @@ impl Registry {
     /// `url`: the page's address as the caller's `TargetInfo` says it (else as the monitor last
     /// heard).
     fn page_vis(&self, who: &AttachKey, page: &str, opener: Option<&str>, url: Option<&str>) -> Vis {
+        let known = self.targets.get(page);
+        let url = url.or_else(|| known.and_then(|t| s(&t.info, "url")));
+        if self.kept_off.contains(page) || url.is_some_and(|u| self.off_limits.covers(u)) {
+            return Vis::Foreign;
+        }
         if let Some(o) = self.owned.get(page) {
             return o.vis_for(who);
         }
@@ -336,7 +389,6 @@ impl Registry {
         if let Some(tab) = self.standby.get(page) {
             return self.tab_vis(who, tab);
         }
-        let known = self.targets.get(page);
         let opener = opener.or_else(|| known.and_then(|t| t.opener.as_deref()));
         // A popup of an agent's page the monitor has not reported yet: it adopts it.
         let popup = known.is_none() && opener.and_then(|o| self.owned.get(o)).is_some_and(|o| !o.taken_over);
@@ -347,7 +399,7 @@ impl Registry {
         }
         // The user's: shared while sharing is on, as long as it shows a web page (never the
         // browser's own pages, DevTools, an extension's or a file of the device).
-        match url.or_else(|| known.and_then(|t| s(&t.info, "url"))) {
+        match url {
             Some(u) if self.share && url_allowed(u) => Vis::Shared,
             // Nobody described it yet: the monitor will.
             None if self.share => Vis::Unknown,
@@ -370,13 +422,16 @@ impl Registry {
         self.targets.get(id).map(|t| &t.info)
     }
 
-    /// `who` has a page it can drive and open pages in (its own or lent to it, not taken over,
-    /// not locked): an agent connecting without one gets a blank tab, as does one refused a
-    /// locked tab.
+    /// `who` drives `page` and opens pages in it: its own or lent to it, not taken over, not
+    /// locked, never at what is off limits.
+    fn opens_in(&self, who: &AttachKey, page: &str, o: &Owned) -> bool {
+        o.who == *who && !o.taken_over && !self.locked.contains(page) && !self.kept_off.contains(page)
+    }
+
+    /// `who` has a page it can drive and open pages in ([`Self::opens_in`]): an agent connecting
+    /// without one gets a blank tab, as does one refused a locked tab.
     pub fn has_live_tab(&self, who: &AttachKey) -> bool {
-        self.owned.iter().any(|(id, o)| {
-            o.who == *who && !o.taken_over && !self.locked.contains(id) && (!self.synced || self.targets.contains_key(id))
-        })
+        self.owned.iter().any(|(id, o)| self.opens_in(who, id, o) && (!self.synced || self.targets.contains_key(id)))
     }
 
     /// The address `id` (a tab or page) shows when it is one of the user's tabs `who` may use
@@ -405,7 +460,7 @@ impl Registry {
     pub fn newest_own(&self, who: &AttachKey) -> Option<&str> {
         self.owned
             .iter()
-            .filter(|(id, o)| o.who == *who && !o.taken_over && !self.locked.contains(*id))
+            .filter(|(id, o)| self.opens_in(who, id, o))
             .filter_map(|(id, _)| self.targets.get(id))
             .max_by_key(|t| t.seq)
             .and_then(|t| s(&t.info, "url"))
@@ -517,6 +572,11 @@ impl Registry {
         self.contexts.remove(id);
     }
 
+    /// The browser contexts `who` created.
+    pub fn contexts_of(&self, who: &AttachKey) -> Vec<String> {
+        self.contexts.iter().filter(|(_, w)| *w == who).map(|(id, _)| id.clone()).collect()
+    }
+
     pub fn window_of(&mut self, who: &AttachKey, id: i64) {
         self.windows.entry(id).or_insert_with(|| who.clone());
     }
@@ -545,25 +605,42 @@ impl Registry {
         self.active.get(who).copied()
     }
 
-    pub fn attach(&mut self, who: &AttachKey) {
-        if self.attached.insert(who.clone()) {
+    /// `who` is attached: as `fresh` says, or as it is already.
+    pub fn attach(&mut self, who: &AttachKey, fresh: Attachment) -> &Attachment {
+        if !self.attached.contains_key(who) {
             self.shown();
         }
+        self.needs_guard = true;
+        self.attached.entry(who.clone()).or_insert(fresh)
     }
 
     /// `who`'s attachment ended: the tabs it opened stay (detached), the ones lent to it go back
     /// to the user.
-    pub fn detach(&mut self, who: &AttachKey) {
+    pub fn detach(&mut self, who: &AttachKey) -> Option<Attachment> {
         let was = self.attached.remove(who);
         let before = self.owned.len();
         self.owned.retain(|_, o| !(o.lent && o.who == *who));
-        if was || self.owned.len() != before {
+        if was.is_some() || self.owned.len() != before {
             self.shown();
         }
+        was
     }
 
-    pub fn is_attached(&self, who: &AttachKey) -> bool {
-        self.attached.contains(who)
+    pub fn attachment(&self, who: &AttachKey) -> Option<&Attachment> {
+        self.attached.get(who)
+    }
+
+    /// The folders of what attached agents downloaded.
+    pub fn download_dirs(&self) -> Vec<PathBuf> {
+        self.attached.values().map(|a| a.downloads.clone()).collect()
+    }
+
+    /// `who`'s download `guid` received `bytes` so far: whether all it downloaded stays within
+    /// [`DOWNLOAD_MAX`].
+    pub fn received(&mut self, who: &AttachKey, guid: &str, bytes: u64) -> bool {
+        let Some(a) = self.attached.get_mut(who) else { return false };
+        a.received.insert(guid.to_string(), bytes.max(DOWNLOAD_MIN));
+        a.received.values().fold(0u64, |all, n| all.saturating_add(*n)) <= DOWNLOAD_MAX
     }
 
     /// `browser.takeOver`: an agent's tab is the user's until `hand_back`; a lent tab goes back to
@@ -597,7 +674,7 @@ impl Registry {
 
     /// `browser.lendTab`: one of the user's tabs becomes `who`'s to drive.
     pub fn lend(&mut self, page: &str, who: &AttachKey) -> Result<(), ApiError> {
-        if !self.attached.contains(who) {
+        if !self.attached.contains_key(who) {
             return Err(ApiError::new("not_found", "That agent is not attached to the browser."));
         }
         if let Some(o) = self.owned.get(page) {
@@ -655,7 +732,7 @@ impl Registry {
                 agent_name: String::new(),
                 lent: o.lent,
                 taken_over: o.taken_over,
-                detached: !self.attached.contains(&o.who),
+                detached: !self.attached.contains_key(&o.who),
                 active_at: o.active_at,
             })
             .collect();

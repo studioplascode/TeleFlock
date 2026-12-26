@@ -165,6 +165,9 @@ async fn start(inner: &Arc<Inner>, headed: bool, lock: &mut Option<File>) -> Res
     let engine: BrowserEngine = engine_to_run(inner).await.map_err(StartError::Failed)?;
     let staged = b.dir.join("staged");
     let _ = tokio::fs::remove_dir_all(&staged).await;
+    // What agents of an earlier run downloaded, when nothing cleaned up behind it (it was killed).
+    let (downloads, attached) = (b.agent_downloads(), super::proxy_of(inner).map(|px| px.download_dirs()).unwrap_or_default());
+    let _ = tokio::task::spawn_blocking(move || super::files::remove_all_but(&downloads, &attached)).await;
     // The UI points the browser's downloads here (`Browser.setDownloadBehavior`).
     let _ = tokio::fs::create_dir_all(super::files::download_dir(&b.dir)).await;
     match run_engine(inner, &engine, headed).await {
@@ -196,15 +199,15 @@ async fn start(inner: &Arc<Inner>, headed: bool, lock: &mut Option<File>) -> Res
 }
 
 /// One launch of `engine`: the profile freed from a browser an earlier run left behind, set to
-/// restore its last session and (Windows) to sign in to Microsoft's sites with the Windows account
-/// or not, as the user chose and the organization allows ([`super::signin`]), then the process. A
-/// block marked on it is lifted when it starts.
+/// restore its last session, to preload nothing and (Windows) to sign in to Microsoft's sites with
+/// the Windows account or not, as the user chose and the organization allows ([`super::signin`]),
+/// then the process. A block marked on it is lifted when it starts.
 async fn run_engine(inner: &Arc<Inner>, engine: &BrowserEngine, headed: bool) -> Result<Proc, SpawnError> {
     let b = &inner.browser;
     let profile = b.profile();
     launch::free_profile(&profile).await;
-    if let Err(e) = launch::restore_last_session(&profile) {
-        log::warn!("browser: can't set {} to restore its last session: {e}", profile.display());
+    if let Err(e) = launch::prepare_profile(&profile) {
+        log::warn!("browser: can't set {} to restore its last session and preload nothing: {e}", profile.display());
     }
     if b.os == "windows" {
         super::signin::before_start(inner, &profile, engine).await;

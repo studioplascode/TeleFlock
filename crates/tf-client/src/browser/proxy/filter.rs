@@ -34,12 +34,20 @@
 //!   target only browser-level commands an agent needs pass (targets, versions, cookies, windows
 //!   of its own tabs, probes). Its new tabs open in windows of their own while the browser runs
 //!   headless, else where it asks (near a tab it can see).
+//! * Addresses that are off limits (`off_limits.rs`): commands that name one are refused, and a
+//!   request for one that the agent's `Fetch` patterns catch fails here ([`Filter::intercepted`]):
+//!   the agent answers only what it was shown.
+//! * The user's device: no command says where a file goes or tells where one is. What the agent
+//!   downloads in a context it created goes to the attachment's own folder, whatever path it
+//!   names, up to a limit; it hears of its own downloads, and where they are only when it runs on
+//!   this computer ([`Filter::download`]).
 //! * Take over: the agent's sessions on that tab are detached from the browser, but the agent
 //!   keeps them: every command on them answers [`TAKEN_OVER`]. Hand back tells the agent they
 //!   ended and attaches the tab afresh.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -60,11 +68,15 @@ pub(super) const NOT_SHARED: &str = "the user stopped sharing this tab";
 
 const SHARED: &str = "this browser is shared with the user and other agents";
 const LOCAL_FILES: &str = "agents cannot read files on the user's device";
+const LOCAL_PATHS: &str = "it tells where things are on the user's device";
 const WHOLE_BROWSER: &str = "it would give a page the whole browser";
 const FLAT_ONLY: &str = "only flat sessions (flatten: true) are supported";
 const TAB_ONLY: &str = "agents send it to their own tabs, not to the whole browser";
+const FETCH_ONLY: &str = "intercept requests with Fetch.enable";
 const OWN_CONTEXT: &str = "it only works in a browser context the agent created (the user's profile is shared)";
-const WEB_ONLY: &str = "agents may only open web pages (http, https, data, blob, about:blank)";
+const OWN_DOWNLOADS: &str = "it only works in a browser context the agent created (the user's profile is shared); to get a file, fetch it from the page instead (tab.fetchFile)";
+pub(super) const WEB_ONLY: &str = "agents may only open web pages (http, https, data, blob, about:blank)";
+pub(super) const OFF_LIMITS: &str = "agents may not open TeleFlock's own page or the browser's own DevTools";
 
 /// What the filter sends.
 #[derive(Debug, PartialEq)]
@@ -147,6 +159,9 @@ enum Pending {
     AttachBrowser,
     /// `Target.attachToTarget` of a tab, page, frame or worker, asked on `session`.
     Attach { session: Option<String>, target: String },
+    /// Its answer to a request it intercepted (`Filter::paused`).
+    Intercepted((Option<String>, String)),
+    SystemInfo,
 }
 
 /// The filter's own commands (negative ids).
@@ -229,6 +244,14 @@ pub(super) struct Filter {
     explicit: HashMap<(Option<String>, String), u32>,
     /// A refusal on a locked tab found the agent without a tab of its own to open pages in.
     first_tab: bool,
+    /// Requests the agent intercepted (`Fetch`) and has not answered yet: session, request id.
+    paused: HashSet<(Option<String>, String)>,
+    /// Frames it heard of in the pages it has sessions on, with the page's top target.
+    frames: HashMap<String, String>,
+    /// Its downloads that run (`guid`).
+    downloads: HashSet<String>,
+    /// Sessions it asked for download events on.
+    hears_downloads: HashSet<Option<String>>,
 }
 
 fn st<'a>(v: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -305,8 +328,9 @@ fn policy(method: &str, browser_level: bool, params: &Value) -> Policy {
     let Some((domain, name)) = method.split_once('.') else { return Policy::Allow };
     let p = match domain {
         "Browser" => match name {
-            "getVersion" | "getBrowserCommandLine" | "getHistograms" | "getHistogram" | "getWindowForTarget"
-            | "getWindowBounds" | "setWindowBounds" | "setContentsSize" => Policy::Allow,
+            "getVersion" | "getHistograms" | "getHistogram" | "getWindowForTarget" | "getWindowBounds" | "setWindowBounds"
+            | "setContentsSize" => Policy::Allow,
+            "getBrowserCommandLine" => Policy::Refuse(LOCAL_PATHS),
             "setDownloadBehavior" | "grantPermissions" | "setPermission" | "resetPermissions" | "cancelDownload" => {
                 Policy::OwnContext
             }
@@ -331,10 +355,14 @@ fn policy(method: &str, browser_level: bool, params: &Value) -> Policy {
         "Network" => match name {
             "clearBrowserCookies" | "clearBrowserCache" | "setCookieControls" => Policy::Refuse(SHARED),
             "loadNetworkResource" => Policy::Refuse(LOCAL_FILES),
+            // The older way to intercept, whose answers would pass unread.
+            "setRequestInterception" => Policy::Refuse(FETCH_ONLY),
             _ => Policy::Allow,
         },
         "Page" if name == "setDownloadBehavior" => Policy::Refuse(SHARED),
         "DOM" if name == "setFileInputFiles" => Policy::Refuse(LOCAL_FILES),
+        // The path of a file the user picked in a page.
+        "DOM" if name == "getFileInfo" => Policy::Refuse(LOCAL_PATHS),
         "Input"
             if name == "dispatchDragEvent"
                 && params.pointer("/data/files").and_then(Value::as_array).is_some_and(|f| !f.is_empty()) =>
@@ -386,6 +414,10 @@ impl Filter {
             bursts: HashMap::new(),
             explicit: HashMap::new(),
             first_tab: false,
+            paused: HashSet::new(),
+            frames: HashMap::new(),
+            downloads: HashSet::new(),
+            hears_downloads: HashSet::new(),
         }
     }
 
@@ -522,7 +554,7 @@ impl Filter {
         match policy(method, browser_level, params) {
             Policy::Refuse(why) => return Err(refused(method, why)),
             Policy::OwnContext if !context.is_some_and(|c| reg.context_owner(c) == Some(&self.who)) => {
-                return Err(refused(method, OWN_CONTEXT));
+                return Err(refused(method, if method == "Browser.setDownloadBehavior" { OWN_DOWNLOADS } else { OWN_CONTEXT }));
             }
             _ => {}
         }
@@ -543,10 +575,13 @@ impl Filter {
         {
             return Err((-32000, "Browser window not found".into()));
         }
-        if matches!(method, "Target.createTarget" | "Page.navigate")
-            && !params.get("url").and_then(Value::as_str).is_none_or(url_allowed)
-        {
-            return Err(refused(method, WEB_ONLY));
+        if let Some(url) = params.get("url").and_then(Value::as_str) {
+            if matches!(method, "Target.createTarget" | "Page.navigate") && !url_allowed(url) {
+                return Err(refused(method, WEB_ONLY));
+            }
+            if matches!(method, "Target.createTarget" | "Page.navigate" | "Fetch.continueRequest") && reg.off_limits.covers(url) {
+                return Err(refused(method, OFF_LIMITS));
+            }
         }
         // A tab the user locked (theirs, or one they lent) stays on its page; the user's own tabs
         // (shared, not lent) are the user's to close. The agent reads, clicks and types in both.
@@ -637,6 +672,22 @@ impl Filter {
                 Some(s) if !self.sessions.contains_key(s) => return Err((-32602, "No session with given id".into())),
                 _ => None,
             },
+            // Ids can be guessed: only what it was shown is its to answer.
+            "Fetch.continueRequest" | "Fetch.fulfillRequest" | "Fetch.failRequest" | "Fetch.continueResponse" | "Fetch.continueWithAuth" => {
+                let request = (session, params.get("requestId").and_then(Value::as_str).unwrap_or_default().to_string());
+                if !self.paused.contains(&request) {
+                    return Err((-32602, "Invalid InterceptionId.".into()));
+                }
+                Some(Pending::Intercepted(request))
+            }
+            "Fetch.disable" => {
+                self.paused.retain(|(s, _)| *s != session);
+                None
+            }
+            "Browser.setDownloadBehavior" => {
+                return Ok(Plan::Pass { pending: None, params: Some(self.download_behavior(reg, params, session)) });
+            }
+            "SystemInfo.getInfo" => Some(Pending::SystemInfo),
             // Headless, the windows of its own tabs are its (they open in windows of their own);
             // in its own window the browser opens agents' tabs in the user's windows, which are
             // nobody's to move.
@@ -675,44 +726,181 @@ impl Filter {
                 out.push(Out::Agent(text.to_string()));
             }
         } else if let Some(method) = env.method {
-            match session.as_deref() {
-                Some(s) => {
-                    if self.suspended.contains(s) {
-                        // A tab the user has: the page handed back is the agent's again; any
-                        // other target attached under the tab meanwhile is let go.
-                        if method == "Target.attachedToTarget" {
-                            self.suspended_attach(s, text, &mut out);
-                        }
-                    } else if self.releasing.contains(s) || self.dead.contains_key(s) {
-                        // Not the agent's view.
-                    } else if let Some(h) = self.held.iter_mut().find(|h| h.attach.as_ref().is_some_and(|a| a.session == s)) {
-                        h.msgs.push(text.to_string());
-                    } else if let Some(b) = self.bursts.values_mut().find(|b| b.sessions.contains(s)) {
-                        // A user's tab waiting for its auto-attach to answer: its traffic waits too.
-                        b.msgs.push(text.to_string());
-                    } else if let Some(x) = self.sessions.get(s) {
-                        if method.starts_with("Target.") {
-                            let browser_level = x.kind == "browser";
-                            self.target_event(reg, Some(s), browser_level, &method, text, now, &mut out);
-                        } else {
-                            out.push(Out::Agent(text.to_string()));
-                        }
-                    }
+            let s = session.as_deref();
+            let text = match &*method {
+                "Fetch.requestPaused" | "Fetch.authRequired" => self.intercepted(reg, s, text, &mut out).then_some(Cow::Borrowed(text)),
+                "Browser.downloadWillBegin" | "Browser.downloadProgress" => self.download(reg, s, text, &mut out).map(Cow::Owned),
+                "Page.frameAttached" | "Page.frameStartedLoading" | "Page.frameDetached" => {
+                    self.frame(s, &method, text);
+                    Some(Cow::Borrowed(text))
                 }
-                None if self.root_dead.is_some() => {}
-                None => {
-                    if method.starts_with("Target.") {
-                        let browser_level = self.root == Root::Browser;
-                        self.target_event(reg, None, browser_level, &method, text, now, &mut out);
-                    } else {
-                        out.push(Out::Agent(text.to_string()));
-                    }
-                }
+                _ => Some(Cow::Borrowed(text)),
+            };
+            if let Some(text) = text {
+                self.event(reg, s, &method, &text, now, &mut out);
             }
         }
         self.settle(reg, now, &mut out);
         out
     }
+
+    /// An event of the browser on `session`: to the agent, unless it is not its to hear (yet).
+    fn event(&mut self, reg: &mut Registry, session: Option<&str>, method: &str, text: &str, now: Instant, out: &mut Vec<Out>) {
+        match session {
+            Some(s) => {
+                if self.suspended.contains(s) {
+                    // A tab the user has: the page handed back is the agent's again; any other
+                    // target attached under the tab meanwhile is let go.
+                    if method == "Target.attachedToTarget" {
+                        self.suspended_attach(s, text, out);
+                    }
+                } else if self.releasing.contains(s) || self.dead.contains_key(s) {
+                    // Not the agent's view.
+                } else if let Some(h) = self.held.iter_mut().find(|h| h.attach.as_ref().is_some_and(|a| a.session == s)) {
+                    h.msgs.push(text.to_string());
+                } else if let Some(b) = self.bursts.values_mut().find(|b| b.sessions.contains(s)) {
+                    // A user's tab waiting for its auto-attach to answer: its traffic waits too.
+                    b.msgs.push(text.to_string());
+                } else if let Some(x) = self.sessions.get(s) {
+                    if method.starts_with("Target.") {
+                        let browser_level = x.kind == "browser";
+                        self.target_event(reg, Some(s), browser_level, method, text, now, out);
+                    } else {
+                        out.push(Out::Agent(text.to_string()));
+                    }
+                }
+            }
+            None if self.root_dead.is_some() => {}
+            None => {
+                if method.starts_with("Target.") {
+                    let browser_level = self.root == Root::Browser;
+                    self.target_event(reg, None, browser_level, method, text, now, out);
+                } else {
+                    out.push(Out::Agent(text.to_string()));
+                }
+            }
+        }
+    }
+
+    /// A request the agent's `Fetch` patterns on `session` caught: the agent's to answer from now
+    /// on (`true`), unless it is for an address that is off limits. That one fails here, unseen:
+    /// answered by the agent it would be a page of its making at that address.
+    fn intercepted(&mut self, reg: &Registry, session: Option<&str>, text: &str, out: &mut Vec<Out>) -> bool {
+        let Ok(m) = serde_json::from_str::<Value>(text) else { return false };
+        let Some(id) = st(&m, "/params/requestId") else { return false };
+        if st(&m, "/params/request/url").is_none_or(|u| reg.off_limits.covers(u)) {
+            let fail = json!({ "requestId": id, "errorReason": "Aborted" });
+            out.push(self.internal_cmd(Internal::Ignore, "Fetch.failRequest", fail, session));
+            return false;
+        }
+        self.paused.insert((session.map(String::from), id.to_string()));
+        true
+    }
+
+    // ───────────────────────────── downloads ─────────────────────────────
+
+    /// `Browser.setDownloadBehavior` as it goes out: files go to the attachment's folder, never to
+    /// the path the agent names, and the browser reports them ([`Self::download`]).
+    fn download_behavior(&mut self, reg: &Registry, params: &Value, session: Option<String>) -> Value {
+        let mut p = params.clone();
+        let hears = p.get("eventsEnabled").and_then(Value::as_bool).unwrap_or(false);
+        if hears {
+            self.hears_downloads.insert(session);
+        } else {
+            self.hears_downloads.remove(&session);
+        }
+        if let Some(o) = p.as_object_mut() {
+            o.insert("eventsEnabled".into(), json!(true));
+            o.remove("downloadPath");
+            if matches!(o.get("behavior").and_then(Value::as_str), Some("allow" | "allowAndName"))
+                && let Some(a) = reg.attachment(&self.who)
+            {
+                o.insert("downloadPath".into(), json!(a.downloads.to_string_lossy()));
+            }
+        }
+        p
+    }
+
+    /// A frame of a page came or went: downloads name the frame that started them.
+    fn frame(&mut self, session: Option<&str>, method: &str, text: &str) {
+        let top = match (session, &self.root) {
+            (Some(s), _) => self.sessions.get(s).map(|s| s.top.clone()),
+            (None, Root::Page(p)) => Some(p.clone()),
+            (None, Root::Browser) => None,
+        };
+        let (Some(top), Ok(m)) = (top, serde_json::from_str::<Value>(text)) else { return };
+        let Some(id) = st(&m, "/params/frameId") else { return };
+        if method == "Page.frameDetached" {
+            self.frames.remove(id);
+        } else {
+            self.frames.insert(id.to_string(), top);
+        }
+    }
+
+    /// `frame` (a page's main frame has the page's id) is in a page of the agent's.
+    fn own_frame(&self, reg: &Registry, frame: &str) -> bool {
+        let under = self.sessions.values().find(|s| s.target == frame).map(|s| &s.top);
+        let top = self.frames.get(frame).or(under).map_or(frame, String::as_str);
+        reg.id_vis(&self.who, top) == Vis::Mine
+    }
+
+    /// A download began or went on somewhere in the browser: what the agent hears of it (`None`:
+    /// nothing). Only of what its own pages download, where the file is only when it runs on this
+    /// computer and the file is in its folder. Past what an attachment may download
+    /// ([`Registry::received`]) the download is cancelled.
+    fn download(&mut self, reg: &mut Registry, session: Option<&str>, text: &str, out: &mut Vec<Out>) -> Option<String> {
+        let mut m = serde_json::from_str::<Value>(text).ok()?;
+        let guid = st(&m, "/params/guid")?.to_string();
+        match st(&m, "/params/state") {
+            None => {
+                if !self.own_frame(reg, st(&m, "/params/frameId")?) {
+                    return None;
+                }
+                self.downloads.insert(guid);
+            }
+            Some(state) => {
+                if !self.downloads.contains(&guid) {
+                    return None;
+                }
+                let bytes = |k: &str| m.pointer(k).and_then(Value::as_f64).unwrap_or(0.0) as u64;
+                // A cancelled one leaves no file.
+                let size = if state == "canceled" { 0 } else { bytes("/params/receivedBytes").max(bytes("/params/totalBytes")) };
+                let runs = state == "inProgress";
+                if !reg.received(&self.who, &guid, size) && runs {
+                    log::warn!("browser proxy: {}/{} downloaded all it may", self.who.host_id, self.who.agent_id);
+                    self.cancel_download(reg, &guid, session, out);
+                }
+                if !runs {
+                    self.downloads.remove(&guid);
+                }
+                let tells = st(&m, "/params/filePath")
+                    .is_some_and(|f| reg.attachment(&self.who).is_some_and(|a| a.local && Path::new(f).starts_with(&a.downloads)));
+                if !tells && let Some(p) = m.get_mut("params").and_then(Value::as_object_mut) {
+                    p.remove("filePath");
+                }
+            }
+        }
+        self.hears_downloads.contains(&session.map(String::from)).then(|| m.to_string())
+    }
+
+    /// Cancels download `guid` of the agent, in whichever of its contexts it runs.
+    fn cancel_download(&mut self, reg: &Registry, guid: &str, session: Option<&str>, out: &mut Vec<Out>) {
+        for c in reg.contexts_of(&self.who) {
+            let cancel = json!({ "guid": guid, "browserContextId": c });
+            out.push(self.internal_cmd(Internal::Ignore, "Browser.cancelDownload", cancel, session));
+        }
+    }
+
+    /// The connection ends: nobody counts what its downloads would still receive.
+    pub fn close(&mut self, reg: &Registry) -> Vec<Out> {
+        let mut out = Vec::new();
+        for guid in std::mem::take(&mut self.downloads) {
+            self.cancel_download(reg, &guid, None, &mut out);
+        }
+        out
+    }
+
+    // ───────────────────────────── answers and targets ─────────────────────────────
 
     fn internal_answer(&mut self, text: &str, id: i64, out: &mut Vec<Out>) {
         match self.internal.remove(&id) {
@@ -828,6 +1016,19 @@ impl Filter {
                 if !ok {
                     self.unexpect(&session, &target);
                 }
+            }
+            Pending::Intercepted(request) => {
+                if ok {
+                    self.paused.remove(&request);
+                }
+            }
+            Pending::SystemInfo => {
+                // The browser's command line names the profile's folder.
+                if let Some(c) = v.pointer_mut("/result/commandLine") {
+                    *c = json!("");
+                }
+                out.push(Out::Agent(v.to_string()));
+                return;
             }
         }
         out.push(Out::Agent(text.to_string()));

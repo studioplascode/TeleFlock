@@ -1,38 +1,45 @@
 import { BellOff, Focus, GitBranch, Globe, Square, SquareTerminal } from "lucide-react";
 import { type ReactNode, useRef } from "react";
-import type { Agent } from "@/core/gen";
-import { parseAgentKey, useAgent, useCore, useSession, useUi } from "@/core";
+import { type AgentView, parseAgentKey, useAgent, useCore, useHostStale, useSession, useUi } from "@/core";
 import { isChat } from "@/core/chats";
-import { AgentGlyph, Button, cn, Elapsed, type FitMeasure, formatUsd, Heartbeat, isAndroid, Kbd, NumberTicker, StatusPill, Swarm, Tooltip, useActivity, useNow, useStepFit } from "@/design";
+import { AgentGlyph, Button, cn, type FitMeasure, formatUsd, isAndroid, Kbd, NumberTicker, Swarm, Tooltip, useStepFit } from "@/design";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { HostBadge, useMultiHost } from "@/features/hosts/HostBadge";
-import { herdrAgentWord, herdrOrbStatus } from "@/features/hosts/herdrHealth";
+import { herdrAgentWord } from "@/features/hosts/herdrHealth";
 import { ChatTag } from "@/features/chats/ChatTag";
 import { Term } from "@/features/shell/Term";
 import { openTerminal } from "@/features/board/agentActions";
 import { RecapLine } from "@/features/board/RecapLine";
-import { ACTIONS, agentStateWord, stateTime, VIEWS } from "@/features/shell/vocab";
-import { agentStatus, useBeat, useMute } from "../api";
+import { StateTime } from "@/features/board/StateTime";
+import { ACTIONS, agentStateId, agentStateWord, VIEWS } from "@/features/shell/vocab";
+import { useMute, useShownStatus } from "../api";
 import { stopTurn, useStopping } from "../stop";
 import { AutoResumeStrip } from "../resume/AutoResumeStrip";
 import { RetryStrip } from "../resume/RetryStrip";
 import { ResumeButton } from "../resume/ResumeButton";
 import { CostTooltip } from "../spend";
+import { BtwChip } from "../btw/BtwPanel";
 import { ActionsMenu, type ChipCompact, FastToggle, GoalChip, ModelPicker, PlanToggle, ThinkingPicker } from "./Controls";
 import { RadarChip, useHasRadar } from "@/features/radar/RadarChip";
 import { DevServerChip } from "@/features/preview/DevServerChip";
+import { FinishButtons } from "./FinishButtons";
 import { type NamePart, nameFit, readableWidth, type TitlePart, titleFit } from "./headerFit";
 import { LimitsChip } from "./LimitsChip";
+import { LiveBeat, LivePill } from "./live";
 import { ProgressLine } from "./ProgressLine";
 
-/** The header pill's words: the state ("Question", "Running", "To review"), plus the wait while it needs you. */
-export function StateWord({ agent }: { agent: Agent }) {
-  const now = useNow(agent.needs ? 1000 : 60_000);
-  const wait = agent.needs ? stateTime("needs", agent.needs.since, now) : null;
+/** The header pill's words: the state ("Question", "Running", "To review"), plus the wait while it needs you (when it was last seen, while its host is away). */
+export function StateWord({ agent }: { agent: AgentView }) {
+  const stale = useHostStale(agent.hostId);
   return (
     <>
       {agentStateWord(agent)}
-      {wait && <span className="font-semibold opacity-85"> · {wait}</span>}
+      {agent.needs && (
+        <span className="font-semibold">
+          {" · "}
+          <StateTime agent={agent} state="needs" stale={stale} />
+        </span>
+      )}
     </>
   );
 }
@@ -112,11 +119,10 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
   const { hostId, agentId } = parseAgentKey(agentKey);
   const agent = useAgent(agentKey);
   const { meta } = useSession(agentKey);
-  const beat = useBeat(agentKey);
-  const { tier } = useActivity(beat);
   // herdr is down: the agent isn't running whatever its cached column says; the pill says what herdr does
   const herdr = useHerdrDown(hostId);
-  const status = herdr ? herdrOrbStatus(herdr) : agentStatus(agent);
+  const stale = useHostStale(hostId);
+  const status = useShownStatus(agent);
   const { muted } = useMute(agentKey);
   const online = useCore((s) => s.status[hostId]?.phase === "online");
   const multiHost = useMultiHost();
@@ -128,12 +134,15 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
   const stopping = useStopping(agentKey);
   const cost = meta?.cost ?? agent?.omp?.cost;
   const chat = isChat(agent);
+  const finished = agent !== undefined && online && agentStateId(agent) === "review";
   // What gives way beside the name and beside the title: only what this header has.
   const nameParts = new Set<NamePart>(["pill"]);
   if (stoppable) nameParts.add("esc");
   if (agent?.omp?.devServers?.length) nameParts.add("server");
   if (working) nameParts.add("turn");
-  if (!compact) for (const p of ["words", "heartbeat"] as const) nameParts.add(p);
+  if (!compact) nameParts.add("words");
+  if (!compact && !stale) nameParts.add("heartbeat");
+  if (finished) nameParts.add("finishWords");
   if (cost && !inspector) for (const p of ["costWord", "cost"] as const) nameParts.add(p);
   const titleParts = new Set<TitlePart>();
   if (agent?.paneId) titleParts.add("pane");
@@ -169,20 +178,16 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
               {agent.name}
             </h2>
             {beside.has("pill") && (
-              <StatusPill status={status} activity={tier} size="sm">
+              <LivePill agentKey={agentKey} status={status}>
                 {herdr ? herdrAgentWord(herdr) : stopping ? "Stopping…" : <StateWord agent={agent} />}
-              </StatusPill>
+              </LivePill>
             )}
             {muted && (
               <Tooltip content="Notifications muted for this agent">
                 <BellOff tabIndex={0} className="focus-ring size-3.5 shrink-0 rounded-xs text-mute" aria-label="Notifications muted" />
               </Tooltip>
             )}
-            {working && beside.has("turn") && (
-              <span className="flex shrink-0 items-center gap-1 text-[11px] font-bold text-mute tabular">
-                turn <Elapsed since={agent.omp?.turnStartedAt ?? agent.stateSince} />
-              </span>
-            )}
+            {working && beside.has("turn") && <StateTime agent={agent} state="running" stale={stale} className="shrink-0 text-[11px] font-bold whitespace-nowrap text-mute tabular" />}
             {/* Live state beside the name (line two is full in a narrow column): `▶ :5173`, its server's name too while there is
                 room; never cut off (last in the row, its hover ground doesn't reach past it: mr-0), gone only from a column
                 too narrow for the name's floor beside it. */}
@@ -225,9 +230,9 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
           <RecapLine agent={agent} className="mt-0.5 max-w-[72ch]" />
           {!inspector && <ProgressLine agentKey={agentKey} className="mt-1 max-w-[72ch]" />}
         </div>
-        {!compact && (
-          <div data-fit="give" className={cn("hidden w-[112px] shrink-0", beside.has("heartbeat") && "@min-[36rem]/hdr:block")}>
-            <Heartbeat beat={beat} lastEventAt={agent.live.lastEventAt} status={status} height={26} />
+        {beside.has("heartbeat") && (
+          <div data-fit="give" className="hidden w-[112px] shrink-0 @min-[36rem]/hdr:block">
+            <LiveBeat agentKey={agentKey} status={status} height={26} />
           </div>
         )}
         {cost && beside.has("cost") && (
@@ -292,6 +297,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
             </Button>
           </Tooltip>
         )}
+        {finished && <FinishButtons agent={agent} words={beside.has("finishWords")} />}
         <ResumeButton agentKey={agentKey} />
       </div>
       <AutoResumeStrip agentKey={agentKey} />
@@ -303,6 +309,7 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
             <ThinkingPicker agentKey={agentKey} />
             <span className="mx-0.5 h-4 w-px shrink-0 bg-line-2" aria-hidden />
           </ControlChips>
+          {!compact && <BtwChip agentKey={agentKey} />}
           <LimitsChip agentKey={agentKey} />
           <ActionsMenu agentKey={agentKey} />
         </div>

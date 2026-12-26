@@ -131,6 +131,7 @@ pub(crate) mod fixtures {
                 tps: None,
                 tps_split: None,
                 line: None,
+                last_row: None,
             },
             needs: None,
             parked: None,

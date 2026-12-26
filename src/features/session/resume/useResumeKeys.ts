@@ -1,5 +1,5 @@
-import { useEffect } from "react";
 import { agentKey, getRoute, useUi } from "@/core";
+import { useWindowEvent } from "@/design";
 import { retrySubagent, retryTurn } from "./actions";
 import { resumeTargetAt } from "./target";
 import { isResumeKey } from "./words";
@@ -14,18 +14,14 @@ import { isResumeKey } from "./words";
  * program in it, the embedded browser keeps F5 for its page (both handle the key themselves).
  */
 export function useResumeKeys(): void {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || !isResumeKey(e)) return;
-      const route = getRoute();
-      const context = route.name === "agent" ? agentKey(route.hostId, route.agentId) : route.name === "board" ? useUi.getState().selectedKey : null;
-      const t = resumeTargetAt(e.target instanceof Element ? e.target : null, e.key !== "F5", context);
-      if (!t) return;
-      e.preventDefault();
-      if (e.repeat) return;
-      void (t.subagent ? retrySubagent(t.key, t.subagent) : retryTurn(t.key));
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  useWindowEvent("keydown", (e) => {
+    if (e.defaultPrevented || e.isComposing || !isResumeKey(e)) return;
+    const route = getRoute();
+    const context = route.name === "agent" ? agentKey(route.hostId, route.agentId) : route.name === "board" ? useUi.getState().selectedKey : null;
+    const t = resumeTargetAt(e.target instanceof Element ? e.target : null, e.key !== "F5", context);
+    if (!t) return;
+    e.preventDefault();
+    if (e.repeat) return;
+    void (t.subagent ? retrySubagent(t.key, t.subagent) : retryTurn(t.key));
+  });
 }

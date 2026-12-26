@@ -428,8 +428,8 @@ fn s05_ask_ui_response() {
     let needs = r.replica.needs().unwrap();
     assert_eq!(needs.kind, NeedsKind::Ask);
     assert!(needs.allow_other && needs.allow_chat && !needs.multi);
-    let ans = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
-    assert_eq!(r.replica.answer("2", &ans).unwrap(), vec![super::UiReply { req_id: 2, value: Some("Blue".into()) }]);
+    let ans = Answer { choices: vec!["Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
+    assert_eq!(r.replica.answer("2", &ans).unwrap(), vec![super::UiReply::plain(2, Some("Blue".into()))]);
     let wrong = Answer { choices: vec!["blue".into()], ..ans };
     assert_eq!(r.replica.answer("2", &wrong).unwrap_err().code, "invalid_params");
 }
@@ -529,6 +529,7 @@ fn s07_task_subagent() {
         assert_eq!(sub.completion_pct, None, "no probe answered in a 2 s run");
     }
     assert!(r.rows().iter().any(|i| matches!(i, TranscriptItem::User(u) if u.synthetic && u.author.as_deref() == Some("async-result"))));
+    assert!(!r.signals().iter().any(|s| matches!(s, Signal::Prompted { author: Some(a), .. } if a == "async-result")), "a job's result is no prompt");
 }
 
 /// A finished subagent's time is its run as omp measured it (`progress.durationMs`), however long
@@ -872,7 +873,7 @@ fn s16_tool_approval() {
     let n = r.replica.needs().unwrap();
     assert_eq!(n.kind, NeedsKind::Approval);
     assert_eq!(n.command.as_deref(), Some("echo approved-run"));
-    let ans = Answer { choices: vec!["Approve".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+    let ans = Answer { choices: vec!["Approve".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
     assert_eq!(r.replica.answer("1", &ans).unwrap()[0].value.as_deref(), Some("Approve"));
 }
 
@@ -1049,6 +1050,19 @@ fn journal_goal_plan_and_todo_edits() {
     assert!(at(31).1.is_none(), "status complete clears the goal");
     assert!(at(35).1.is_none() && at(35).2 == OmpMode::Normal);
     assert_eq!(at(36).3, 1, "user_todo_edit sets todos");
+    // Read again from its start with a `todo` call after the edit, the list is what the call left
+    // (an edit is a subagent's too, or an eval cell's: omp ≥ 19.8 writes each the same way).
+    let todo = |op: &str, name: &str| serde_json::json!({ "type": "message", "id": "t9", "parentId": null, "timestamp": "2026-10-20T22:00:00.000Z", "message": { "role": "toolResult", "toolCallId": "t9", "toolName": "todo", "isError": false, "content": [], "timestamp": 9, "details": { "op": op, "phases": [{ "name": name, "tasks": [{ "content": "x", "status": "pending" }] }] } } });
+    let edit = serde_json::json!({ "type": "custom", "id": "u9", "customType": "user_todo_edit", "data": { "phases": [{ "name": "Edited", "tasks": [] }] } });
+    let list = |entries: &[Value]| {
+        let mut r = Replica::new("x");
+        r.apply_journal_entries(entries, 10);
+        r.apply(&GuestEvent::Snapshot(Snapshot { entries: entries.iter().filter(|e| e["type"] == "message").cloned().collect(), ..snap.clone() }), at0);
+        r.meta().todos[0].name.clone()
+    };
+    assert_eq!(list(&[edit.clone(), todo("done", "Tool")]), "Tool");
+    assert_eq!(list(&[todo("done", "Tool"), edit.clone()]), "Edited");
+    assert_eq!(list(&[edit, todo("view", "Looked")]), "Edited", "a look at the list changes nothing");
     assert_eq!(rep.meta().todos[0].name, "Lab");
     // Journal lines never become transcript rows.
     assert_eq!(rep.len(), 2);
@@ -1611,7 +1625,7 @@ fn an_answer_of_several_rounds_goes_on_across_a_reload_through_a_copy() {
     let mut copy = r.reload_copy();
     let mut out = copy.apply(&GuestEvent::Snapshot(snap), at + 1);
     copy.apply(&round(7, vec![]), at + 1);
-    let both = Answer { choices: vec!["Red".into(), "Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+    let both = Answer { choices: vec!["Red".into(), "Blue".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
     let sent = r.answer("7", &both).unwrap();
     assert_eq!(sent.iter().map(|x| (x.req_id, x.value.as_deref())).collect::<Vec<_>>(), [(7, Some("Red"))]);
     r.take_over(copy, &mut out);

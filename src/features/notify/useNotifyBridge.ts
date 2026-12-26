@@ -3,6 +3,7 @@ import { useIsMobile } from "@/design";
 import { agentKey, markAgentNotificationsRead, navigate, onAgentMoved, onAgentsPruned, onAppEvent, parseAgentKey, type PrunedGone, useRoute } from "@/core";
 import { pruneAgents } from "@/features/dispatch/store";
 import { useLastTerminal } from "@/features/terminal/lastTerminal";
+import { keepReply } from "./keepReply";
 import { openHostPage, openPresented } from "./openNotification";
 import { dropToasts, inFront, showNotification } from "./toasts";
 
@@ -48,7 +49,8 @@ function followMoved(from: string, to: string): void {
  * - `openPage` (an OS notification that names a host's page) → `openHostPage`: a "decided for
  *   you" one lands on its decision in the Inbox (`notificationId`);
  * - `openPresented` (an OS notification about a document an agent presented) → `openPresented`:
- *   the agent's session with that document in the viewer.
+ *   the agent's session with that document in the viewer;
+ * - `keepReply` (a reply typed into an OS notification wasn't sent) → the agent's composer.
  */
 export function useNotifyBridge(): void {
   const route = useRoute();
@@ -83,6 +85,7 @@ export function useNotifyBridge(): void {
         if (e.type === "openAgent") navigate({ name: "agent", hostId: e.hostId, agentId: e.agentId });
         else if (e.type === "openPage") openHostPage(e.hostId, e.page, e.notificationId);
         else if (e.type === "openPresented") openPresented(e.hostId, e.agentId, e.name);
+        else if (e.type === "keepReply") keepReply(agentKey(e.hostId, e.agentId), e.text);
         else if (e.type === "notifyDone") {
           const ids = new Set(e.ids.map((id) => `${e.hostId}/${id}`));
           dropToasts((t, id) => ids.has(id) && (!t.needs || e.resolved));

@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -15,7 +15,10 @@ use std::time::Duration;
 use async_compression::tokio::bufread::ZstdDecoder;
 use async_compression::tokio::write::ZstdEncoder;
 use serde_json::Value;
-use tf_proto::host::{FEATURE_BROWSER, FEATURE_FORWARD, FEATURE_NOTIFY_KINDS, FEATURE_PRESENCE, FEATURE_SESSION_SYNC, FEATURE_ZSTD};
+use tf_proto::host::{
+    FEATURE_BROWSER, FEATURE_FORWARD, FEATURE_NOTIFY_KINDS, FEATURE_NOTIFY_MISSED, FEATURE_PRESENCE, FEATURE_SESSION_SYNC, FEATURE_TREE_WATCH,
+    FEATURE_ZSTD,
+};
 use tf_proto::{ai_request_ms, ApiError, ClientMsg, FwdEv, FwdOffer, HostMethod, HostState, Millis, Presence, ServerMsg, StatePatch};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
@@ -23,12 +26,23 @@ use tokio::time::Instant;
 
 use crate::util::now_ms;
 
+/// For what the host answers, or gives up by itself, sooner. The host never hears that the app gave
+/// up and finishes what it began, so whatever it gives longer has a limit here that outlasts its own:
+/// otherwise the user reads that a push failed, and it lands.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
-pub const TERM_OPEN_TIMEOUT: Duration = Duration::from_secs(15);
-/// Methods that may start an omp agent: hostd answers once it is launched, which on a slow
-/// host means waiting for a new pane's shell (up to 45 s) and for omp to become interactive
-/// (up to 90 s), plus the worktree for `worktree.create`.
-pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(180);
+/// A new tab or split for the shell (up to 30 s on the host), then its terminal (10 s).
+pub const TERM_OPEN_TIMEOUT: Duration = Duration::from_secs(45);
+/// What may start an omp agent, a message to a parked one included: hostd answers once it is
+/// launched, which on a slow host means waiting for a new pane (up to 30 s), its shell (45 s), omp
+/// becoming interactive (90 s) or being found running after all (60 s), and before that for a parked
+/// agent's worktree (60 s).
+pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
+/// A new worktree waits for the ones of its repository asked for before it (a fan-out asks for all at
+/// once, the host gives each 120 s), then for its agent.
+pub const WORKTREE_TIMEOUT: Duration = Duration::from_secs(610);
+/// What changes a repository: a commit runs the user's hooks, a push and `gh` go to the forge (the
+/// host gives each 180 s), and removing a big worktree takes a minute, with git asked before and after.
+pub const REPO_CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
 pub const PING_EVERY: Duration = Duration::from_secs(15);
 /// The link is dead once not one byte arrived since a ping sent this long ago (`Pings`).
 pub const PING_DEADLINE: Duration = Duration::from_secs(30);
@@ -49,23 +63,30 @@ pub const SNAPSHOT_SILENCE: Duration = Duration::from_secs(30);
 /// How long past its timeout a request waits at the most while messages keep arriving.
 const SLOW_ANSWER: Duration = Duration::from_secs(300);
 /// `accounts.unlink` runs omp's RPC logout on the host (up to 90 s), then reads the accounts again
-/// with a fresh quota report (`omp usage`, up to 45 s) and omp's config (`omp config list`, up to
-/// 20 s); `accounts.prefer` reads and writes omp's config around the accounts (a quota report
-/// older than 5 min is read anew). The app must not give up while the host still finishes it.
-pub const ACCOUNTS_CHANGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// with a fresh quota report and its history (`omp usage`, up to 45 s each) and omp's config (`omp
+/// config list`, up to 20 s); `accounts.prefer` reads and writes omp's config around the accounts (a
+/// quota report older than 5 min is read anew).
+pub const ACCOUNTS_CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
 /// `hostSync.*` (except `keyBegin`) run several omp commands on the host, each up to a minute on a
-/// slow one (`omp auth export|import`, `omp config list|set`, a model listing), and `apply` reads
-/// the plan before and after its writes.
+/// slow one (`omp auth export|import`, `omp config list|set`, a model listing).
 pub const HOST_SYNC_TIMEOUT: Duration = Duration::from_secs(180);
+/// `hostSync.apply` reads the plan before and after its writes, one omp command per setting.
+pub const HOST_SYNC_APPLY_TIMEOUT: Duration = Duration::from_secs(610);
 /// Skill and plugin installs, upgrades, removals and switches run omp's CLI on the host (downloads:
 /// `bun install`, `git clone`, registry tarballs; up to 240 s), then read the list again.
 pub const PLUGINS_CHANGE_TIMEOUT: Duration = Duration::from_secs(300);
-/// Rule changes start omp on the host twice (omp checks the file, then lists the rules again, up to
-/// 15 s and 20 s) around the write and the running sessions' `/reload keep` (`/reload-plugins` before omp 19.7.1).
-pub const RULES_CHANGE_TIMEOUT: Duration = Duration::from_secs(90);
-/// `agent.undoMessage` answers once the agent stopped what it ran (the host gives omp 60 s for the
-/// step back) and the transcript followed (up to 5 s), after a listing of its background jobs.
-pub const UNDO_TIMEOUT: Duration = Duration::from_secs(90);
+/// Changes of omp's rules, MCP servers and settings start omp on the host several times around the
+/// write (to check, to write, to list again: up to 20 s each), then the running sessions load them
+/// (`/reload keep`, up to 30 s).
+pub const OMP_CHANGE_TIMEOUT: Duration = Duration::from_secs(180);
+/// What the host does in steps, each with a limit of its own (up to 30 s): `agent.stop` waits for the
+/// turn to end before omp exits, `agent.secretSend` keeps the secret before the message goes,
+/// `agent.undoMessage` gives omp 60 s for the step back.
+pub const STEPS_TIMEOUT: Duration = Duration::from_secs(90);
+/// Reads that take a loaded host long: git over a big repository, a forge asked several times
+/// (`pulls.diff` fetches the branch first), omp's quota reports from every provider. Asked again
+/// after giving up, the host may have to start over.
+pub const SLOW_READ_TIMEOUT: Duration = Duration::from_secs(180);
 /// What omp does to a whole session: copy it, write it out, open another, step to another point in it.
 /// It answers when omp is done, after the running turn's tools stopped (the host gives it 10 min), and a
 /// host before 0.10.2 answers a compaction and a handoff as late. The app must not call one failed that
@@ -90,20 +111,34 @@ pub trait LinkSink: Send + Sync + 'static {
     fn silent(&self, _since: Option<Millis>) {}
 }
 
+/// The web page's safety net repeats these (`src/core/transport/ws.ts`, `CORE_LIMITS`): change both.
 pub fn timeout_for(method: &str) -> Duration {
     match method {
         "term.open" => TERM_OPEN_TIMEOUT,
-        // `agent.archive {archived: false}` and `agent.prompt` resume a parked agent.
-        "agent.start" | "agent.resume" | "agent.archive" | "agent.prompt" | "host.resume" | "worktree.create"
-        // `agent.autoResumeNow` may relaunch omp (a restart ticket brings an ended agent back).
-        | "automation.run" | "agent.autoResumeNow" | "agent.useAccount" => LAUNCH_TIMEOUT,
-        "accounts.unlink" | "accounts.prefer" => ACCOUNTS_CHANGE_TIMEOUT,
-        "hostSync.export" | "hostSync.plan" | "hostSync.seal" | "hostSync.apply" => HOST_SYNC_TIMEOUT,
-        "skills.install" | "skills.update" | "skills.installArchive" | "plugins.install" | "plugins.remove" | "plugins.setEnabled" | "plugins.upgrade"
-        | "plugins.marketplaceAdd" | "plugins.marketplaceUpdate" => PLUGINS_CHANGE_TIMEOUT,
-        "rules.save" | "rules.remove" | "rules.setEnabled" | "rules.setBuiltin" => RULES_CHANGE_TIMEOUT,
-        "agent.undoMessage" => UNDO_TIMEOUT,
+        // `agent.archive {archived: false}` and a message resume a parked agent, a review's and PR feedback's too.
+        "agent.start" | "agent.resume" | "agent.archive" | "agent.prompt" | "host.resume" | "pulls.send" | "prFeedback.send"
+        // A suggested reply may start the agent on a newer omp first; the others may relaunch it
+        // (a restart ticket brings an ended agent back).
+        | "agent.answer" | "agent.retry" | "agent.autoResumeNow" | "agent.useAccount"
+        // A move called off brings the agent back here.
+        | "move.abort" => LAUNCH_TIMEOUT,
+        // An automation may keep a worktree of its own.
+        "worktree.create" | "automation.run" | "automation.save" | "automation.delete" => WORKTREE_TIMEOUT,
+        "git.commit" | "git.push" | "gh.prCreate" | "gh.prMerge" | "pulls.merge" | "worktree.remove" | "cleanup.remove" => REPO_CHANGE_TIMEOUT,
+        "accounts.link" | "accounts.unlink" | "accounts.prefer" => ACCOUNTS_CHANGE_TIMEOUT,
+        "hostSync.export" | "hostSync.plan" | "hostSync.seal" => HOST_SYNC_TIMEOUT,
+        "hostSync.apply" => HOST_SYNC_APPLY_TIMEOUT,
+        "skills.install" | "skills.update" | "skills.installArchive" | "skills.remove" | "skills.removeUploaded" | "skills.setEnabled"
+        | "plugins.install" | "plugins.remove" | "plugins.setEnabled" | "plugins.upgrade" | "plugins.marketplaceAdd" | "plugins.marketplaceRemove"
+        | "plugins.marketplaceUpdate" => PLUGINS_CHANGE_TIMEOUT,
+        "rules.save" | "rules.remove" | "rules.setEnabled" | "rules.setBuiltin" | "mcp.save" | "mcp.remove" | "mcp.setEnabled" | "mcp.signOut"
+        | "mcp.reload" | "mcp.reloadSession" | "plugins.reload" | "omp.settingsSet" | "omp.recommendApply" | "omp.recommendDecline" => OMP_CHANGE_TIMEOUT,
+        "agent.undoMessage" | "agent.stop" | "agent.secretSend" | "agent.slash" | "agent.refusalRetry" | "move.finish" | "host.setupApply"
+        | "services.stop" | "services.kill" | "services.restart" | "cleanup.idleShellsClose" => STEPS_TIMEOUT,
         "agent.compact" | "agent.handoff" | "agent.fork" | "agent.branch" | "agent.navigate" | "agent.newSession" | "agent.export" => SESSION_WORK_TIMEOUT,
+        "git.status" | "git.diff" | "git.show" | "git.branches" | "gh.prStatus" | "gh.authStatus" | "glab.authStatus" | "pulls.get" | "pulls.diff"
+        | "pulls.image" | "forge.refs" | "forge.items" | "forge.issue" | "suggest.work" | "session.vocabulary" | "cleanup.plan" | "cleanup.prunePlan"
+        | "move.check" | "move.probe" | "accounts.list" | "host.limits" | "host.models" | "omp.settings" | "skills.list" => SLOW_READ_TIMEOUT,
         _ => DEFAULT_TIMEOUT,
     }
 }
@@ -137,6 +172,8 @@ const ZSTD_WINDOW_LOG_MAX: u32 = 23;
 
 /// Wire features this client asks hostd for in `hello` (`tf_proto::host`, point 7). `notifyKinds`:
 /// this core reads a notification kind it does not know as `info` (`NotifyKind`'s deserializer).
+/// `notifyMissed`: it lists what it missed without alerting (`Inner::on_missed`). `treeWatch`: its
+/// UI says when it shows a session's tree (`session.watchTree`).
 pub fn requested_features() -> Vec<String> {
     vec![
         FEATURE_ZSTD.to_string(),
@@ -144,6 +181,8 @@ pub fn requested_features() -> Vec<String> {
         FEATURE_PRESENCE.to_string(),
         FEATURE_FORWARD.to_string(),
         FEATURE_NOTIFY_KINDS.to_string(),
+        FEATURE_NOTIFY_MISSED.to_string(),
+        FEATURE_TREE_WATCH.to_string(),
     ]
 }
 
@@ -194,6 +233,8 @@ struct WireStats {
     /// When the last bytes arrived, in ms since `born`. tokio's clock: monotonic (unlike the wall
     /// clock, it never jumps), paused in tests.
     last_rx: AtomicU64,
+    /// The same moment by the wall clock (ms since 1970): `born`'s clock stands still while a phone, a Mac or a Linux laptop sleeps.
+    last_rx_wall: AtomicI64,
     /// `rx` as the last message was complete: bytes since belong to one on its way.
     whole: AtomicU64,
     /// When the first of the requests that wait now was sent, in ms since `born`.
@@ -222,6 +263,7 @@ impl WireStats {
             rx_plain: AtomicU64::new(0),
             tx_plain: AtomicU64::new(0),
             last_rx: AtomicU64::new(0),
+            last_rx_wall: AtomicI64::new(now_ms()),
             whole: AtomicU64::new(0),
             asked: AtomicU64::new(0),
             pinged: AtomicBool::new(false),
@@ -239,15 +281,18 @@ impl WireStats {
         if bytes > 0 {
             self.rx.fetch_add(bytes as u64, Ordering::Relaxed);
             self.last_rx.store(self.now(), Ordering::Relaxed);
+            self.last_rx_wall.store(now_ms(), Ordering::Relaxed);
             if self.pinged.load(Ordering::Acquire) && self.pinged.swap(false, Ordering::AcqRel) {
                 self.wake.notify_one();
             }
         }
     }
 
-    /// How long ago the last bytes arrived.
+    /// How long ago the last bytes arrived, a sleep in between included.
     fn silent_for(&self) -> Duration {
-        self.born.elapsed().saturating_sub(Duration::from_millis(self.last_rx.load(Ordering::Relaxed)))
+        let awake = self.born.elapsed().saturating_sub(Duration::from_millis(self.last_rx.load(Ordering::Relaxed)));
+        let wall = now_ms().saturating_sub(self.last_rx_wall.load(Ordering::Relaxed));
+        awake.max(Duration::from_millis(u64::try_from(wall).unwrap_or(0)))
     }
 
     /// Part of a message is here. The rest comes, after whatever pause (a lost packet holds up all
@@ -1446,14 +1491,46 @@ mod tests {
         use tf_hostd::ops::{accounts::LOGOUT_TIMEOUT, limits::OMP_USAGE_TIMEOUT};
         // One `omp config list` / `omp config set` on the host (omp_config's CLI timeout).
         let config = Duration::from_secs(20);
+        // A quota report and its history, one after the other.
+        let quota = OMP_USAGE_TIMEOUT * 2;
         // Logout, a fresh quota report, omp's config read once.
-        assert!(timeout_for("accounts.unlink") >= LOGOUT_TIMEOUT + OMP_USAGE_TIMEOUT + config);
+        assert!(timeout_for("accounts.unlink") > LOGOUT_TIMEOUT + quota + config);
         // omp's config read, read again, written and read around a quota report older than 5 min.
-        assert!(timeout_for("accounts.prefer") >= OMP_USAGE_TIMEOUT + config * 4);
-        assert_eq!(timeout_for("accounts.list"), DEFAULT_TIMEOUT);
-        // omp's credential export (≤ 60 s) and config reads on both sides of an apply.
-        assert_eq!(timeout_for("hostSync.apply"), HOST_SYNC_TIMEOUT);
+        assert!(timeout_for("accounts.prefer") > quota + config * 4);
+        for method in ["accounts.list", "host.limits"] {
+            assert!(timeout_for(method) > quota + config, "{method}");
+        }
         assert_eq!(timeout_for("hostSync.keyBegin"), DEFAULT_TIMEOUT);
+    }
+
+    /// Given up before the host does, a push that lands, a merged pull request or a message that
+    /// arrives reads as failed, and is done twice.
+    #[test]
+    fn what_the_host_goes_on_with_outlasts_its_own_limits() {
+        use tf_hostd::ops::agent::{INTERACTIVE_TIMEOUT, NEW_PANE_SHELL_WAIT};
+        use tf_hostd::ops::{gh, git, pulls};
+        use tf_hostd::restart::{fresh::PROMPT_WAIT, launch::ADOPT_WAIT};
+        // Staging everything before a commit.
+        assert!(timeout_for("git.commit") > git::HOOKS_TIMEOUT + Duration::from_secs(60));
+        assert!(timeout_for("git.push") > git::HOOKS_TIMEOUT);
+        // The new pull request is read back.
+        assert!(timeout_for("gh.prCreate") > gh::GH_SLOW + gh::GH_TIMEOUT);
+        assert!(timeout_for("gh.prMerge") > gh::GH_SLOW);
+        assert!(timeout_for("pulls.merge") > pulls::MERGE_TIMEOUT);
+        // A suggested reply: the agent starts on a newer omp first, then omp takes it.
+        assert!(timeout_for("agent.answer") > PROMPT_WAIT + DEFAULT_TIMEOUT);
+        // herdr makes a pane within 30 s.
+        let launch = Duration::from_secs(30) + NEW_PANE_SHELL_WAIT + INTERACTIVE_TIMEOUT + ADOPT_WAIT;
+        for method in ["agent.start", "agent.resume", "agent.archive", "agent.prompt", "agent.retry", "agent.autoResumeNow", "host.resume", "pulls.send", "prFeedback.send"] {
+            assert!(timeout_for(method) > launch, "{method}");
+        }
+        // herdr makes and removes worktrees within 120 and 60 s.
+        for method in ["worktree.create", "automation.run", "automation.save"] {
+            assert!(timeout_for(method) > Duration::from_secs(120) + launch, "{method}");
+        }
+        for method in ["worktree.remove", "cleanup.remove"] {
+            assert!(timeout_for(method) > Duration::from_secs(60) + pulls::github::GH_TIMEOUT, "{method}");
+        }
     }
 
     /// Given up here, omp would still copy, export or compact, and the user would read that it failed.

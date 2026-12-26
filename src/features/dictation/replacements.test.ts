@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { RambleFix } from "@/core/ai";
+import type { RambleFix } from "@/core/ramblePrompt";
 import { ramblerTeaches, termsOf } from "./dictionaryLearn";
 import { findReplacements, followReplacements, rambleReplacements, revertAll } from "./replacements";
 

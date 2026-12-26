@@ -52,7 +52,7 @@ export function SeenSheet() {
   };
   if (mobile) {
     return (
-      <BottomSheet open={!!sheet} onOpenChange={close} title={title} description={description} maxHeight="94dvh" autoFocus={false}>
+      <BottomSheet open={!!sheet} onOpenChange={close} title={title} description={description} maxHeight="94dvh">
         {sheet && <SeenBody sheet={sheet} mobile />}
       </BottomSheet>
     );

@@ -3,6 +3,7 @@ import { Command as Cmdk } from "cmdk";
 import { Search } from "lucide-react";
 import type { ComponentProps, ReactNode } from "react";
 import { cn } from "../lib/cn";
+import { useDialogFocus } from "../lib/focus";
 import { overlayClass } from "./Dialog";
 
 /** cmdk root, styled. Use inside CommandDialog or inline. */
@@ -15,6 +16,7 @@ export function CommandInput({ className, ...rest }: ComponentProps<typeof Cmdk.
     <div className="flex items-center gap-3 border-b border-line px-4" cmdk-input-wrapper="">
       <Search className="size-4 shrink-0 text-mute-2" aria-hidden />
       <Cmdk.Input
+        data-autofocus={rest.autoFocus || undefined}
         className={cn("h-14 w-full bg-transparent text-md font-semibold outline-none placeholder:text-mute-2 placeholder-shown:text-ellipsis", className)}
         {...rest}
       />
@@ -81,15 +83,20 @@ export interface CommandDialogProps {
   children: ReactNode;
   /** Props for the cmdk root (filter, loop, value…). */
   commandProps?: ComponentProps<typeof Cmdk>;
+  /** Esc closes it, unless this takes the key (preventDefault): back from a page of it. */
+  onEscapeKeyDown?: (e: KeyboardEvent) => void;
 }
 
 /** Command palette in a blurred modal, anchored high on the screen like Spotlight. */
-export function CommandDialog({ open, onOpenChange, title = "Command palette", children, commandProps }: CommandDialogProps) {
+export function CommandDialog({ open, onOpenChange, title = "Command palette", children, commandProps, onEscapeKeyDown }: CommandDialogProps) {
+  const focus = useDialogFocus(open);
   return (
     <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
       <RadixDialog.Portal>
         <RadixDialog.Overlay className={overlayClass} />
         <RadixDialog.Content
+          {...focus}
+          onEscapeKeyDown={onEscapeKeyDown}
           className="tf-pop fixed top-[14dvh] left-1/2 z-modal w-[min(640px,calc(100vw-24px))] -translate-x-1/2 overflow-hidden rounded-tile bg-[linear-gradient(180deg,var(--color-pop-1),var(--color-pop-2))] shadow-[var(--shadow-d3),0_0_0_1px_color-mix(in_srgb,var(--color-ink)_9%,transparent),0_0_80px_-20px_color-mix(in_srgb,var(--color-accent)_45%,transparent)] outline-none"
         >
           <RadixDialog.Title className="sr-only">{title}</RadixDialog.Title>

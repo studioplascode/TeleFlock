@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import type { CostInfo, ModelShare, Spender } from "@/core/gen";
 import { agentGlyphTheme, cn, formatCompact, formatUsd, NumberTicker, Popover, PopoverContent, PopoverTrigger, Tooltip, useFinePointer } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { GLOSSARY } from "@/features/shell/glossary";
 import { Term } from "@/features/shell/Term";
 import { CollapsibleTile } from "./inspector/InspectorCard";
@@ -69,7 +70,7 @@ function ModelBreakdown({ spender, shares, figure, format }: { spender: SpenderI
             <span className="flex items-baseline gap-1.5 text-[11px]">
               <span className="size-1.5 shrink-0 self-center rounded-full" style={{ background: theme.from }} aria-hidden />
               <span className="min-w-0 truncate font-mono font-semibold text-ink-2">{m.model}</span>
-              {m.provider && <span className="min-w-0 shrink-[2] truncate text-[10.5px] font-medium text-mute-2">{m.provider}</span>}
+              {m.provider && <span className="min-w-0 shrink-[2] truncate text-[10.5px] font-medium text-mute-2">{providerName(m.provider)}</span>}
               <span className="ml-auto shrink-0 font-semibold text-ink-2 tabular">{format(m.value)}</span>
               <span className="w-8 shrink-0 text-right font-medium text-mute tabular">{pctText(m.value, figure)}</span>
             </span>

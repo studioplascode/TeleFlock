@@ -10,6 +10,27 @@ No `:has()` on `body`, `html` or any other element that holds much of the page. 
 
 `FlightGroup {arrangement}` around the lanes, `CardFlight {flightId, grounded?}` (a `motion.div`) around each card, rendered once in its current lane (`motion/layout.tsx`). When `arrangement` (every lane's keys in order) changes, the cards' boxes are read right before and right after the commit, and each card that moved flies from where it was drawn: a Web Animation of `translate`, no fill, timed by `spring.flight`. The browser ends it, so no card stays away from its slot whatever the page's frames do; nothing flies across mounts of a group, under Reduced motion, while the window is inactive, for a `grounded` card (dnd-kit drags it) or outside a FlightGroup.
 
+## Names, and what stands beside them
+
+Agent and fan-out names run to 32 characters, start alike and differ at the end. `CutName {name}` cuts one in its middle ("harden-ssh… -careful"; `splitName`), whole where it fits and in its tooltip. `SpareText {text}` is what comes second on the line (a branch, a tool): it takes only the room that is left, truncates, and goes where less than four characters of it would show.
+
+## Focus in dialogs
+
+One rule (`lib/focus.ts`). Dialog, CommandDialog, BottomSheet and the full-screen viewers follow it with `useDialogFocus`, menus and popovers with `popperFocus`; what uses them does nothing more than name what asks for the focus.
+
+- **Opening** gives the focus to what asks with `autoFocus`: the field one came to type in (`autoFocus={!mobile}`: on a phone nothing brings the keyboard up by itself), or a question's main button. Where nothing asks, the dialog itself has it. Never Close, where Enter would send the person away.
+- **Enter** answers a question however it was opened: its main button has the focus (the Enter that opened it, still held down, doesn't count). A question that comes later, once a host answered, may find the user writing: the button doesn't get the focus then, and one that has it gives it up at the first letter. It submits a one-line field; in a longer text it is a new line and Ctrl+Enter submits. Esc closes; on a page of the palette it goes back.
+- **Closing** gives the focus back at once, while the dialog still fades out: to the text field that had it, or the button the keys had reached. After a click on a button, or when nothing had it, the page's own field takes it (`data-focus-home`: the session's and Dispatch's message box), so one types on; without one, that button. A dialog closed over another leaves it in that one. Menus and popovers are passed over: what had the focus before them counts. On a touch screen no text field gets it back.
+
+A dialog that puts the focus elsewhere says so in `onCloseAutoFocus` (preventDefault). A panel beside the page that has the focus while it is open (the split view) uses `useFocusReturn`.
+
+## Phone, sideways, keyboard
+
+- **Phone or desktop is one question** (`PHONE_LAYOUT` in `tokens.ts`): a window up to 767 px wide, or a phone turned sideways. Components follow it with `useIsMobile`, code that runs once asks `phoneLayout()`, and `md:` / `max-md:` mean the same (`styles/tokens.css`), so a phone turned sideways never gets half of each. No `(max-width: 767px)` of your own.
+- **Turned sideways** a phone has 360 to 410 px of height: `sideways:` for what leaves or shrinks then, `useSideways` for what stands elsewhere.
+- **While its keyboard is up** (`shell/softKeyboard.ts`): `kb:hidden` on what isn't needed to write, `composing:hidden` on what only leaves while the session's composer is typed into. No animation: the keyboard is one, and the rows are back with the room.
+- **A listener on the window is `useWindowEvent(type, handler, {on, capture})`**. With `addEventListener` in an effect the React Compiler makes one function of a handler that uses nothing of its component; when a page comes in while the last one still fades out, the browser ignores the second as a duplicate, and the page that leaves takes the only listener with it.
+
 ## Phone layouts hold at any text size
 
 Android's WebView grows text with the system font size (up to 1.3× at "Largest" on most phones) while boxes keep their size: px widths don't grow, the text in them does. Layouts must hold that at 360–412 px, so:

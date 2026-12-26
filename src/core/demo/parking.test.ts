@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { AppEvent, RetryResult, SessionSnapshot } from "../gen";
+import type { AppEvent, PastSession, RetryResult, SessionSnapshot, Started } from "../gen";
 import { agentKey } from "../keys";
 import { resolveSuccessor } from "../store/lifecycle";
 import { reduceEvents } from "../store/reduce";
@@ -73,6 +73,25 @@ describe("demo parking", () => {
     expect(back?.omp?.sessionId).toBe(sessionId);
     expect(back?.column).toBe("running");
     expect(r.state.hosts.forge?.state.workspaces.find((w) => w.id === back?.workspaceId)?.cwd).toBe(parked?.cwd);
+  });
+
+  test("omp quit in its pane: the session goes on there as the same agent, in a new pane as another one", async () => {
+    const r = rig();
+    const agent = r.state.agents[key("docs")];
+    const sessionFile = agent?.omp?.sessionFile ?? "";
+    const paneId = agent?.paneId ?? "";
+    await r.call("agent.stop", { agentId: "docs", mode: "exit" });
+    expect(r.state.agents[key("docs")]).toBeUndefined();
+    expect((await r.call<{ sessions: PastSession[] }>("host.sessions")).sessions.find((s) => s.file === sessionFile)?.live).toBe(false);
+
+    expect(await r.call<Started>("host.resume", { sessionFile, target: { kind: "pane", paneId } })).toMatchObject({ agentId: "docs", paneId });
+    r.clock.advance(2000);
+    expect(r.state.agents[key("docs")]?.omp).toMatchObject({ link: "live", sessionId: agent?.omp?.sessionId });
+
+    await r.call("agent.stop", { agentId: "docs", mode: "closePane" });
+    const { agentId = "" } = await r.call<Started>("host.resume", { sessionFile, target: { kind: "cwd", cwd: agent?.cwd } });
+    expect(agentId).not.toBe("docs");
+    expect(r.state.agents[key(agentId)]).toMatchObject({ name: "docs", omp: { sessionId: agent?.omp?.sessionId } });
   });
 
   test("the seeded parked agent whose session is deleted is pruned with its notification", () => {

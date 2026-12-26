@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 /**
  * Ask forms lab mock model provider (bridge 2.9.0: skip, send the answers so far, booldeck cards,
- * the answers a message sent instead reports): the Anthropic Messages API (`api: anthropic-messages`
- * in the lab's models.yml; POST /v1/messages, SSE when `stream: true`). Keyless, never calls anything.
+ * the answers a message sent instead reports; 2.13.0: notes on cards): the Anthropic Messages API
+ * (`api: anthropic-messages` in the lab's models.yml; POST /v1/messages, SSE when `stream: true`).
+ * Keyless, never calls anything.
  *
  * Stateless, keyed on the newest user prompt holding an `ASKF-` marker and on what follows it in the
  * history the request carries:
@@ -12,6 +13,7 @@
  *   ASKF-STEER   the same form (the run sends a message instead after two answers)
  *   ASKF-DECK    one `ask` call with {@link DECK}: a `<booldeck>` of three cards (a Mermaid diagram, an
  *                inline svg, a `<mark>`)
+ *   ASKF-NOTES   the same deck (the run writes a note on each card)
  * Once the call's result is in the history the turn ends with `ASKF-LAB <kind> done: <result>`, the
  * tool result's text on one line. Every other request (session title, side calls) gets a short text.
  *
@@ -23,7 +25,7 @@ import { join } from "node:path";
 const HOST = "127.0.0.1";
 const PORT = Number(process.env.MOCK_PORT) || 18841;
 const LOG = process.env.MOCK_LOG || join(process.env.HOME || "/tmp", "askforms-mock.log");
-const MARKER = /\bASKF-(FORM4|FINISH|STEER|DECK)\b/;
+const MARKER = /\bASKF-(FORM4|FINISH|STEER|DECK|NOTES)\b/;
 /** Four questions and a hidden input. */
 export const FORM4 = `<form>
 <p>Let's set up the <mark>new</mark> service.</p>
@@ -99,7 +101,7 @@ function decide(body: Json): Step {
 	if (after.some(m => m.role === "assistant")) return { kind: "side", text: "ASKF-LAB: waiting for the tool result." };
 	const ask = tools.find(t => typeof t?.name === "string" && t.name.toLowerCase() === "ask");
 	if (!ask) return { kind: "side", text: "ASKF-LAB: no ask tool offered." };
-	return { kind, call: { tool: ask.name, input: { html: kind === "deck" ? DECK : FORM4 }, intent: !!ask.input_schema?.properties?.i } };
+	return { kind, call: { tool: ask.name, input: { html: kind === "deck" || kind === "notes" ? DECK : FORM4 }, intent: !!ask.input_schema?.properties?.i } };
 }
 
 function stream(n: number, step: Step, inputTokens: number): Response {

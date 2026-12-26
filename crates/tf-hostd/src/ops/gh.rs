@@ -19,8 +19,10 @@ use crate::ops::gh_auth;
 use crate::ops::{to_value, Ctx};
 
 const PR_FIELDS: &str = "number,url,title,state,isDraft,mergeable,statusCheckRollup,mergeStateStatus,baseRefName";
-const GH_TIMEOUT: Duration = Duration::from_secs(60);
-const GH_SLOW: Duration = Duration::from_secs(180);
+/// One read. Public, like [`GH_SLOW`], for the app's request timeouts (tf-client `timeout_for`).
+pub const GH_TIMEOUT: Duration = Duration::from_secs(60);
+/// `gh pr create` and `gh pr merge`, `glab`'s alike.
+pub const GH_SLOW: Duration = Duration::from_secs(180);
 const QUICK: Duration = Duration::from_secs(10);
 
 pub async fn handle(ctx: &Ctx, req: HostMethod, _client: &ClientHandle) -> Result<Value, ApiError> {

@@ -3,6 +3,7 @@ import * as RadixDropdown from "@radix-ui/react-dropdown-menu";
 import { Check } from "lucide-react";
 import type { ReactNode } from "react";
 import { cn } from "../lib/cn";
+import { popperFocus } from "../lib/focus";
 
 // Scrolls instead of running off a short window (Radix exposes the space left on the chosen side).
 const contentCls =
@@ -35,13 +36,14 @@ export const DropdownMenu = RadixDropdown.Root;
 export const DropdownMenuTrigger = RadixDropdown.Trigger;
 export const DropdownMenuGroup = RadixDropdown.Group;
 
-export function DropdownMenuContent({ className, sideOffset = 6, collisionPadding = 12, ...rest }: RadixDropdown.DropdownMenuContentProps) {
+export function DropdownMenuContent({ className, sideOffset = 6, collisionPadding = 12, onCloseAutoFocus, ...rest }: RadixDropdown.DropdownMenuContentProps) {
   return (
     <RadixDropdown.Portal>
       <RadixDropdown.Content
         sideOffset={sideOffset}
         collisionPadding={collisionPadding}
         className={cn(contentCls, "max-h-(--radix-dropdown-menu-content-available-height)", className)}
+        {...popperFocus(onCloseAutoFocus)}
         {...rest}
       />
     </RadixDropdown.Portal>
@@ -82,12 +84,13 @@ export const ContextMenu = RadixContext.Root;
 export const ContextMenuTrigger = RadixContext.Trigger;
 export const ContextMenuGroup = RadixContext.Group;
 
-export function ContextMenuContent({ className, collisionPadding = 12, ...rest }: RadixContext.ContextMenuContentProps) {
+export function ContextMenuContent({ className, collisionPadding = 12, onCloseAutoFocus, ...rest }: RadixContext.ContextMenuContentProps) {
   return (
     <RadixContext.Portal>
       <RadixContext.Content
         collisionPadding={collisionPadding}
         className={cn(contentCls, "max-h-(--radix-context-menu-content-available-height)", className)}
+        {...popperFocus(onCloseAutoFocus)}
         {...rest}
       />
     </RadixContext.Portal>

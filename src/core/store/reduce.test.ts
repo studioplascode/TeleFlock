@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import type { Agent, HostState, SessionSnapshot, TranscriptItem } from "../gen";
+import type { Agent, HostState, Liveness, SessionSnapshot, TranscriptItem } from "../gen";
 import { reduceEvents } from "./reduce";
-import { type CoreState, initialCoreState } from "./state";
+import { type CoreEvent, type CoreState, initialCoreState } from "./state";
 
 function agent(id: string, column: Agent["column"] = "running"): Agent {
   return {
@@ -85,6 +85,29 @@ describe("host state", () => {
     expect(effects.some((e) => e.kind === "resync")).toBe(false);
   });
 
+  test("a patch that only moves an agent's beat leaves the agent and its host as they are", () => {
+    const patch = (rev: number, live: Partial<Liveness>): CoreEvent => ({
+      type: "hostPatch",
+      hostId: "h",
+      rev,
+      ops: [{ op: "agent", id: "a", value: { ...agent("a"), omp: { link: "live", todos: { done: 1, total: 3 } } as Agent["omp"], live: { streaming: true, thinking: false, line: "Reading", ...live } } }],
+    });
+    const split = (main: number) => ({ main, subagents: 0, advisor: 0 });
+    const s0 = reduceEvents(base(), [patch(6, { lastEventAt: 1000, tps: 20, tpsSplit: split(20) })]).state;
+    const s1 = reduceEvents(s0, [patch(7, { lastEventAt: 2000, tps: 35, tpsSplit: split(35) })]).state;
+    expect(s1.beats["h::a"]).toEqual({ lastEventAt: 2000, tps: 35, tpsSplit: split(35) });
+    expect(s1.agents["h::a"]).toBe(s0.agents["h::a"]);
+    expect(s1.hosts.h?.state).toBe(s0.hosts.h?.state);
+    expect(s1.hosts.h?.rev).toBe(7);
+    // What else moves comes along, and the rest of the agent stays the same objects.
+    const s2 = reduceEvents(s1, [patch(8, { lastEventAt: 3000, line: "Editing" })]).state;
+    expect(s2.agents["h::a"]?.live).toEqual({ streaming: true, thinking: false, line: "Editing" });
+    expect(s2.agents["h::a"]?.omp).toBe(s1.agents["h::a"]?.omp as NonNullable<Agent["omp"]>);
+    expect(s2.beats["h::a"]).toEqual({ lastEventAt: 3000 });
+    // It goes with its agent.
+    expect(Object.keys(reduceEvents(s2, [{ type: "hostPatch", hostId: "h", rev: 9, ops: [{ op: "agent", id: "a", value: null }] }]).state.beats)).toEqual(["h::b"]);
+  });
+
   test("agent deletion and insertion via patch", () => {
     const { state } = reduceEvents(base(), [
       { type: "hostPatch", hostId: "h", rev: 6, ops: [{ op: "agent", id: "b", value: null }] },
@@ -113,16 +136,55 @@ describe("host state", () => {
     expect(effects).toEqual([{ kind: "resync", hostId: "x" }]);
   });
 
-  test("$stateGet replaces state but keeps the tracked rev", () => {
-    const { state } = reduceEvents(base(), [{ type: "$stateGet", hostId: "h", state: hostState([agent("z")]) }]);
+  test("$stateGet replaces state but keeps the tracked rev; one that newer state overtook is dropped", () => {
+    const answer: CoreEvent = { type: "$stateGet", hostId: "h", state: hostState([agent("z")]), asked: 5 };
+    const { state } = reduceEvents(base(), [answer]);
     expect(state.hosts.h?.rev).toBe(5);
     expect(Object.keys(state.agents)).toEqual(["h::z"]);
+    const patched = reduceEvents(base(), [{ type: "hostPatch", hostId: "h", rev: 6, ops: [{ op: "agent", id: "a", value: agent("a", "needs") }] }, answer]).state;
+    expect(patched.agents["h::a"]?.column).toBe("needs");
+  });
+
+  test("a removed host takes everything of it along, and nothing of another", () => {
+    const profile = (id: string) => ({ id, name: id, kind: "local", herdrSession: "default", autoConnect: true }) as const;
+    const both = reduceEvents(base(), [
+      { type: "profiles", profiles: [profile("h"), profile("h2")] },
+      { type: "hostSnapshot", hostId: "h2", rev: 1, state: hostState([agent("x")]) },
+      { type: "hostStatus", hostId: "h", status: { phase: "offline", since: 1, attempt: 0 } },
+      { type: "session", hostId: "h", agentId: "a", ev: { k: "reset", snapshot: snap([]) } },
+      { type: "$activity", hostId: "h", page: { events: [], hasMore: false }, older: false },
+    ]).state;
+    const { state } = reduceEvents(both, [{ type: "profiles", profiles: [profile("h2")] }]);
+    expect([state.hosts, state.agents, state.beats, state.sessions, state.status, state.activity].map((m) => Object.keys(m))).toEqual([["h2"], ["h2::x"], ["h2::x"], [], [], []]);
+  });
+
+  test("activity pages in all its host keeps, and never with a hole in the middle", () => {
+    const event = (n: number) => ({ id: `e${n}`, at: n, agentId: "a", agentName: "a", kind: "prompted" as const, title: `${n}` });
+    /** The host's answer: up to 100 events before `before`, of the 1000 it keeps up to `newest`. */
+    const page = (newest: number, before = newest + 1): CoreEvent & { type: "$activity" } => {
+      const first = newest - 999;
+      const events = Array.from({ length: Math.min(100, before - first) }, (_, i) => event(before - 1 - i));
+      return { type: "$activity", hostId: "h", page: { events, hasMore: before - 100 > first }, older: before <= newest };
+    };
+    const ids = (s: CoreState) => s.activity.h?.events.map((ev) => ev.at) ?? [];
+    let s = reduceEvents(base(), [page(1000)]).state;
+    // 250 events later the newest 100 don't reach the ones loaded: start over from them, with more to load.
+    s = reduceEvents(s, [page(1250)]).state;
+    expect([ids(s).length, ids(s).at(-1), s.activity.h?.hasMore]).toEqual([100, 1151, true]);
+    // To the end: everything the host keeps, once, in order.
+    while (s.activity.h?.hasMore) s = reduceEvents(s, [page(1250, (ids(s).at(-1) ?? 0) + 1)]).state;
+    expect(ids(s)).toEqual(Array.from({ length: 1000 }, (_, i) => 1250 - i));
+    // A few more: they join, and the ones the host dropped go.
+    s = reduceEvents(s, [page(1253)]).state;
+    expect([ids(s).length, ids(s)[0], ids(s).at(-1), s.activity.h?.hasMore]).toEqual([1000, 1253, 254, false]);
   });
 
   test("identical snapshot keeps agent identity", () => {
     const s0 = base();
-    const { state } = reduceEvents(s0, [{ type: "hostSnapshot", hostId: "h", rev: 10, state: hostState([agent("a"), agent("b", "review")]) }]);
+    const seen = { ...agent("a"), live: { ...agent("a").live, lastEventAt: 9000 } };
+    const { state } = reduceEvents(s0, [{ type: "hostSnapshot", hostId: "h", rev: 10, state: hostState([seen, agent("b", "review")]) }]);
     expect(state.agents["h::a"]).toBe(s0.agents["h::a"]);
+    expect(state.beats["h::a"]?.lastEventAt).toBe(9000);
   });
 
   test("hostStatus → online after offline emits hostOnline", () => {
@@ -258,6 +320,23 @@ describe("sessions", () => {
     expect(s.sessions["h::a"]).toBeUndefined();
   });
 
+  test("a session that ended because omp moved to another one opens again, whichever the app hears first", () => {
+    const at = (rev: number, sessionId: string): CoreEvent => ({
+      type: "hostPatch",
+      hostId: "h",
+      rev,
+      ops: [{ op: "agent", id: "a", value: { ...agent("a"), omp: { link: "live", bridge: true, fast: false, mode: "normal", queue: { steering: [], followUp: [] }, sessionId } } }],
+    });
+    const { meta } = snap([]);
+    const open = reduceEvents(base(), [at(6, "s1"), { type: "session", hostId: "h", agentId: "a", ev: { k: "reset", snapshot: snap([], { meta: { ...meta, sessionId: "s1" } }) } }]).state;
+    const ended: CoreEvent = { type: "session", hostId: "h", agentId: "a", ev: { k: "ended", reason: "omp switched to another session" } };
+    for (const order of [[ended, at(7, "s2")], [at(7, "s2"), ended]]) {
+      expect(reduceEvents(open, order).effects.filter((e) => e.kind === "relink")).toEqual([{ kind: "relink", hostId: "h", agentId: "a" }]);
+    }
+    // omp exited: nothing to open until it is back.
+    expect(reduceEvents(open, [ended]).effects.some((e) => e.kind === "relink")).toBe(false);
+  });
+
   test("an errored session relinks when the agent's link turns live", () => {
     const linked = (link: "connecting" | "live"): Agent => ({
       ...agent("a"),
@@ -267,8 +346,21 @@ describe("sessions", () => {
     s = reduceEvents(s, [{ type: "$sessionError", hostId: "h", agentId: "a", error: { code: "not_connected", message: "x", retryable: true } }]).state;
     const r = reduceEvents(s, [{ type: "hostPatch", hostId: "h", rev: 7, ops: [{ op: "agent", id: "a", value: linked("live") }] }]);
     expect(r.effects.filter((e) => e.kind === "relink")).toEqual([{ kind: "relink", hostId: "h", agentId: "a" }]);
+    expect(r.state.sessions["h::a"]?.status).toBe("loading");
     const again = reduceEvents(r.state, [{ type: "hostPatch", hostId: "h", rev: 8, ops: [{ op: "agent", id: "a", value: { ...linked("live"), turns: 2 } }] }]);
     expect(again.effects.some((e) => e.kind === "relink")).toBe(false);
+  });
+
+  test("a transcript opened while its agent had ended opens again once the agent is back, and stays on show", () => {
+    const at = (rev: number, omp?: Agent["omp"]): CoreEvent => ({ type: "hostPatch", hostId: "h", rev, ops: [{ op: "agent", id: "a", value: { ...agent("a"), omp } }] });
+    const linked = (link: "connecting" | "live"): Agent["omp"] => ({ link, bridge: true, fast: false, mode: "normal", queue: { steering: [], followUp: [] }, sessionId: "s1" });
+    const shown = open(reduceEvents(base(), [at(6)]).state, [user("u1")]);
+    const starting = reduceEvents(shown, [at(7, linked("connecting"))]);
+    expect(starting.effects.some((e) => e.kind === "relink")).toBe(false);
+    const back = reduceEvents(starting.state, [at(8, linked("live"))]);
+    expect(back.effects.filter((e) => e.kind === "relink")).toEqual([{ kind: "relink", hostId: "h", agentId: "a" }]);
+    expect(back.state.sessions["h::a"]).toMatchObject({ status: "live", itemIds: ["u1"] });
+    expect(reduceEvents(back.state, [at(9, { ...linked("live")!, fast: true })]).effects.some((e) => e.kind === "relink")).toBe(false);
   });
 });
 

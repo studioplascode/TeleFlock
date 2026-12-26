@@ -5,7 +5,8 @@
 use std::path::{Path, PathBuf};
 
 use tf_proto::{ApiError, EscalateTo, NotifyKind, NotifyPolicy, PushChannel, PushChannelSave, PushKind, PushResult, PushWhen};
-use tracing::warn;
+
+use crate::paths::set_aside_bad;
 
 /// Channels per host.
 pub const MAX_CHANNELS: usize = 10;
@@ -58,18 +59,19 @@ pub fn path(home: &Path) -> PathBuf {
     home.join("notify.json")
 }
 
-/// Loads the file; a missing one is the defaults, an unreadable one too (logged, contents never).
-/// Channels saved before 0.10.2 come without `quiet`, a kind that is no longer sent.
+/// Loads the file; a missing one is the defaults, an unreadable one too, set aside first: it holds
+/// the channels, and the next save writes a new file. Channels saved before 0.10.2 come without
+/// `quiet`, a kind that is no longer sent.
 pub fn load(path: &Path) -> NotifyFile {
     let mut file = match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|e| {
             // Never `{e}`: serde quotes the offending value, which may be a secret.
-            warn!("{}: unreadable ({:?} error at line {}); using the defaults until the next change", path.display(), e.classify(), e.line());
+            set_aside_bad(path, &format!("{:?} error at line {}", e.classify(), e.line()));
             NotifyFile::default()
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => NotifyFile::default(),
         Err(e) => {
-            warn!("{}: {e}; using the defaults", path.display());
+            set_aside_bad(path, &format!("read: {e}"));
             NotifyFile::default()
         }
     };
@@ -456,7 +458,11 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
         }
+        // A broken one is kept for its channels: the next save starts a new file.
         std::fs::write(&p, b"{not json").unwrap();
         assert_eq!(load(&p), NotifyFile::default());
+        save(&p, &NotifyFile::default()).unwrap();
+        let aside: Vec<_> = std::fs::read_dir(td.path()).unwrap().map(|e| e.unwrap().path()).filter(|f| *f != p).collect();
+        assert_eq!(aside.iter().map(|f| std::fs::read(f).unwrap()).collect::<Vec<_>>(), [b"{not json"]);
     }
 }

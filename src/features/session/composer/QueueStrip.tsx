@@ -37,6 +37,8 @@ export function QueueStrip({
   const lastSteer = chips.findLastIndex((q, i) => q.kind === "steer" && taken[i]);
   const lastHeld = chips.findLastIndex((q) => q.kind === "afterReload");
   const popIdx = lastHeld >= 0 ? lastHeld : !canPull ? -1 : lastSteer >= 0 ? lastSteer : taken.lastIndexOf(true);
+  /** The chips as they stand, and which one carries the controls: only a change of it moves one (else motion measures the page on every render, each key typed). */
+  const row = `${chips.map((c) => c.id).join()}/${popIdx}`;
   const edit = async () => {
     const text = await run(pullQueued(agentKey, false));
     if (text !== null) onPulled(text);
@@ -57,6 +59,7 @@ export function QueueStrip({
             {chips.map((q, i) => (
               <motion.span
                 layout
+                layoutDependency={row}
                 key={q.id}
                 initial={{ opacity: 0, scale: 0.8, y: 6 }}
                 animate={{ opacity: 1, scale: 1, y: 0, transition: spring.bouncy }}

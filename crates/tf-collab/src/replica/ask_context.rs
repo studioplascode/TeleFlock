@@ -56,16 +56,21 @@ pub(crate) fn ask_context(order: &[String], items: &HashMap<String, TranscriptIt
     bound(&text)
 }
 
-/// `text` within [`CONTEXT_MAX`]. A longer one keeps its end, led by a `…` paragraph, from the first
+/// `text` within [`CONTEXT_MAX`] ([`end_within`]).
+pub(crate) fn bound(text: &str) -> String {
+    end_within(text, CONTEXT_MAX)
+}
+
+/// `text` within `max` bytes. A longer one keeps its end, led by a `…` paragraph, from the first
 /// paragraph start that fits (outside code blocks), unless that drops more than half the room a
 /// line cut keeps: then from the first line start that fits, where one inside a code block reopens
 /// its fence; a single overlong line is cut at a character.
-pub(crate) fn bound(text: &str) -> String {
+pub fn end_within(text: &str, max: usize) -> String {
     let text = text.trim();
-    if text.len() <= CONTEXT_MAX {
+    if text.len() <= max {
         return text.to_owned();
     }
-    let room = CONTEXT_MAX - CUT_MARK.len();
+    let room = max.saturating_sub(CUT_MARK.len());
     let min = text.len() - room;
     // The first paragraph start, line start outside a code block, and line start inside one (with
     // the line that opened it) at or after `min`.
@@ -119,7 +124,7 @@ pub(crate) fn bound(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tf_proto::{AssistantItem, CompactionItem, ThinkingItem, ToolItem, ToolStatus, UserItem};
+    use tf_proto::{AssistantItem, ThinkingItem, ToolItem, ToolStatus, UserItem};
 
     fn say(id: &str, at: Millis, text: &str) -> TranscriptItem {
         TranscriptItem::Assistant(AssistantItem {
@@ -137,11 +142,11 @@ mod tests {
     }
 
     fn think(id: &str, at: Millis, text: &str) -> TranscriptItem {
-        TranscriptItem::Thinking(ThinkingItem { id: id.into(), at, text: text.into(), streaming: false, duration_ms: None, since: None, redacted: false })
+        TranscriptItem::Thinking(ThinkingItem { id: id.into(), at, text: text.into(), streaming: false, duration_ms: None, since: None, redacted: false, title: None })
     }
 
     fn user(id: &str, at: Millis, text: &str, synthetic: bool) -> TranscriptItem {
-        TranscriptItem::User(UserItem { id: id.into(), at, text: text.into(), images: vec![], author: None, steering: false, synthetic })
+        TranscriptItem::User(UserItem { id: id.into(), at, text: text.into(), images: vec![], author: None, steering: false, synthetic, from_btw: false })
     }
 
     fn tool(id: &str, at: Millis, name: &str) -> TranscriptItem {
@@ -162,6 +167,9 @@ mod tests {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         })
     }
 
@@ -201,7 +209,7 @@ mod tests {
         // Nothing since the prompt: empty, not the earlier turn.
         let (order, items) = transcript(vec![say("a50.0", 50, "an earlier turn"), user("u1", 100, "go on", false), tool("t:ask1", 300, "ask")]);
         assert_eq!(ask_context(&order, &items, "t:ask1"), "");
-        let (order, items) = transcript(vec![say("a50.0", 50, "before the compaction"), TranscriptItem::Compaction(CompactionItem { id: "c1".into(), at: 60, summary: "s".into(), tokens_before: None }), tool("t:ask1", 300, "ask")]);
+        let (order, items) = transcript(vec![say("a50.0", 50, "before the compaction"), TranscriptItem::Compaction(super::super::compaction::handoff_row("s", "c1".into(), 60)), tool("t:ask1", 300, "ask")]);
         assert_eq!(ask_context(&order, &items, "t:ask1"), "");
         assert_eq!(ask_context(&order, &items, "t:gone"), "");
     }

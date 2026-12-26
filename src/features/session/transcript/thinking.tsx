@@ -4,7 +4,7 @@ import { cn, formatElapsed, Shimmer, useNow } from "@/design";
 
 /** The chip of a thought: its row's, and what stands in for the row while the model thinks unseen. */
 export const thoughtChip = (live: boolean) =>
-  cn("inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold shadow-hairline", live ? "bg-accent/10 text-accent-ink" : "bg-ink/[0.04] text-mute hover:text-ink");
+  cn("inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] font-semibold shadow-hairline", live ? "bg-accent/10 text-accent-ink" : "bg-ink/[0.04] text-mute hover:text-ink");
 
 /**
  * Since when the thought streaming in `item` is thought. A host before 0.10.2 doesn't say (`ThinkingItem.since`): the
@@ -27,7 +27,7 @@ export function ThinkingNow({ since }: { since: number | undefined }) {
   return (
     <>
       <Brain className="tf-loop size-3 shrink-0 animate-breathe [--tf-breath:1.2s]" />
-      <Shimmer>
+      <Shimmer className="shrink-0">
         {since !== undefined && now - since >= 1000 ? (
           <>
             {/* Its seconds are no news to a screen reader. */}

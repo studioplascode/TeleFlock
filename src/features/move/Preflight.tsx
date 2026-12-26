@@ -232,6 +232,7 @@ export function PreflightView({ pre, dstHostId, dstLabel, srcLabel }: { pre: Pre
             </div>
           ) : (
             <FolderBrowser
+              key={dstHostId}
               hostId={dstHostId}
               mode="folder"
               value={choice.cwd}

@@ -1,6 +1,7 @@
 import type { ThinkingLevel } from "@/core/gen";
 import { usePrefs, useSettings } from "@/core";
 import { Select, Switch } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { Term } from "@/features/shell/Term";
 import { Ticks } from "@/features/shell/Ticks";
 import { ModelPresets } from "./ModelPresets";
@@ -19,7 +20,7 @@ export function NewAgentsPage() {
   const models = useModels();
   const options = [
     { value: NONE, label: "Host default", hint: "Whatever omp is configured to use" },
-    ...models.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider })),
+    ...models.map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) })),
   ];
   if (model && !models.some((m) => `${m.provider}/${m.id}` === model)) options.push({ value: model, label: model, hint: "saved" });
   return (

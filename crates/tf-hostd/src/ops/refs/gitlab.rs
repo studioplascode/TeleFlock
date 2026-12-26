@@ -69,7 +69,8 @@ fn labels(v: Option<&Value>) -> Vec<ForgeLabel> {
 }
 
 /// An issue or a merge request (`GET …/issues`, `…/merge_requests`, or one of them) as a chip and a
-/// hover card show it.
+/// hover card show it. GitLab sends the description with every one: an issue is read whole, a merge
+/// request but for its checks and review.
 pub(super) fn parse_item(v: &Value, kind: ForgeItemKind) -> Option<ForgeItem> {
     let number = u32::try_from(v.get("iid")?.as_u64()?).ok()?;
     let pull = kind == ForgeItemKind::Pull;
@@ -118,7 +119,7 @@ pub(super) fn parse_item(v: &Value, kind: ForgeItemKind) -> Option<ForgeItem> {
         cross_repo: pull && source.is_some() && target.is_some() && source != target,
         checks: None,
         review: None,
-        detailed: false,
+        detailed: !pull,
     })
 }
 

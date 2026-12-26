@@ -121,6 +121,7 @@ fn taskbar_progress(look: Look) -> (tauri::window::ProgressBarStatus, Option<u64
 
 pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     if let Some(w) = app.get_webview_window("main") {
+        crate::place::arrange(app);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();

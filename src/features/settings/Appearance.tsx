@@ -301,6 +301,7 @@ function PasteDialog({ draft, onImport, onClose }: { draft: { text: string; name
 }
 
 function PasteBody({ draft, onImport, onClose }: { draft: { text: string; name?: string }; onImport(text: string, fileName?: string): void; onClose(): void }) {
+  const mobile = useIsMobile();
   const [text, setText] = useState(draft.text);
   const issues: readonly ThemeIssue[] = text.trim() ? inspectThemeCss(text).issues : [];
   const errors = issues.filter((i) => i.severity === "error");
@@ -329,7 +330,7 @@ function PasteBody({ draft, onImport, onClose }: { draft: { text: string; name?:
             placeholder={":root {\n  --color-bg: #10141c;\n}"}
             spellCheck={false}
             wrap="off"
-            data-autofocus
+            data-autofocus={!mobile || undefined}
             className="block h-[40vh] w-full resize-y bg-transparent px-3 py-2.5 font-mono text-[12px] leading-[1.55] text-ink-2 outline-none placeholder:text-mute-2"
           />
         </div>

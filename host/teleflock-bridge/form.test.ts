@@ -3,7 +3,8 @@
 // "Bridge 2.5.0"), the form text each field carries (`about`), and the race against omp's dialog;
 // 2.9.0 (docs/bridge-protocol.md "Bridge 2.9.0"): skipping a question, sending the answers so far,
 // omp ≥ 19.4's `<booldeck>` cards, declinable forms (MCP elicitation), the form's pictures, Mermaid
-// diagrams and highlights, and the answers a message sent instead reports (omp's `onAbandon`).
+// diagrams and highlights, and the answers a message sent instead reports (omp's `onAbandon`);
+// 2.13.0 ("Bridge 2.13.0"): notes on cards, and what a text field takes.
 // omp's parser and data functions are stood in for by the parsed form and the same rules as omp's
 // `@oh-my-pi/pi-coding-agent/tools/html-form/data` (fieldQuestions, choiceValue, textValue, fieldError).
 import { afterAll, describe, expect, test } from "bun:test";
@@ -152,7 +153,7 @@ describe("ask form (guest flow)", () => {
 			kind: "editor",
 			title: "Session lifetime (days)",
 			prefill: "30",
-			nav: { index: 1, total: 2, back: BACK, skip: SKIP, finish: FINISH, answered: 1 },
+			nav: { index: 1, total: 2, back: BACK, skip: SKIP, finish: FINISH, answered: 1, input: { type: "number" } },
 			reqId: 2,
 		});
 		// omp's check: asked again with its error, the typed text kept.
@@ -270,7 +271,7 @@ describe("ask form (guest flow)", () => {
 		const p = runGuestForm(hub, kit(form), form, new AbortController().signal);
 		await tick();
 		// Nothing answered yet: Skip, no Finish.
-		expect(last()).toEqual({ kind: "editor", title: "Project name", nav: { index: 0, total: 4, skip: SKIP, answered: 0 }, reqId: 1 });
+		expect(last()).toEqual({ kind: "editor", title: "Project name", nav: { index: 0, total: 4, skip: SKIP, answered: 0, input: { type: "text" } }, reqId: 1 });
 		hub.answer(1, SKIP);
 		await tick();
 		expect(last()).toMatchObject({ kind: "select", title: "Language?", nav: { index: 1, total: 4, back: BACK, skip: SKIP, answered: 0 }, reqId: 2 });
@@ -285,7 +286,7 @@ describe("ask form (guest flow)", () => {
 		hub.answer(4, BACK);
 		await tick();
 		// The skipped field comes back as it was: unanswered.
-		expect(last()).toEqual({ kind: "editor", title: "Project name", nav: { index: 0, total: 4, skip: SKIP, finish: FINISH, answered: 1 }, reqId: 5 });
+		expect(last()).toEqual({ kind: "editor", title: "Project name", nav: { index: 0, total: 4, skip: SKIP, finish: FINISH, answered: 1, input: { type: "text" } }, reqId: 5 });
 		hub.answer(5, SKIP);
 		await tick();
 		hub.answer(6, "Rust");
@@ -318,6 +319,34 @@ describe("ask form (guest flow)", () => {
 		expect(last()).toMatchObject({ title: "Anything else?", nav: { answered: 1 }, reqId: 6 });
 		hub.answer(6, FINISH);
 		expect(formData(await p)).toEqual({ v: "2", name: "teleflock" });
+	});
+
+	test("2.13.0: a text field says what it takes, a lone one too; an answer that breaks its rule is asked again once, then stands", async () => {
+		const due: FormTextField = { kind: "text", name: "due", label: [{ text: "Due" }], type: "date", value: "", placeholder: " e.g.\n 2026-12-24 " };
+		const why: FormTextField = { kind: "text", name: "why", label: [{ text: "Why?" }], type: "textarea", multiline: true, value: "" };
+		const two: FormSpec = { sections: [{ title: [], blocks: [due, why].map(field => ({ kind: "field" as const, field })) }], fields: [due, why], hidden: [] };
+		const { hub, last } = hubWithFrames();
+		void runGuestForm(hub, kit(two), two, new AbortController().signal);
+		await tick();
+		expect(last().nav).toMatchObject({ index: 0, input: { type: "date", placeholder: "e.g. 2026-12-24" } });
+		hub.answer(1, "2026-12-31");
+		await tick();
+		expect((last().nav as Json).input).toEqual({ type: "textarea" });
+
+		const lone: FormTextField = { kind: "text", name: "port", label: [{ text: "Port" }], type: "number", value: "" };
+		const form: FormSpec = { sections: [{ title: [], blocks: [{ kind: "field", field: lone }] }], fields: [lone], hidden: [] };
+		const one = hubWithFrames();
+		const p = runGuestForm(one.hub, kit(form), form, new AbortController().signal);
+		await tick();
+		expect(one.last()).toEqual({ kind: "editor", title: "Port", nav: { index: 0, total: 1, answered: 0, input: { type: "number" } }, reqId: 1 });
+		one.hub.answer(1, "the usual");
+		await tick();
+		expect(one.last()).toMatchObject({ title: "Port (Enter a number)", prefill: "the usual", reqId: 2 });
+		one.hub.answer(2, "any free");
+		await tick();
+		expect(one.last()).toMatchObject({ title: "Port (Enter a number)", prefill: "any free", reqId: 3 });
+		one.hub.answer(3, "any free");
+		expect(formData(await p)).toEqual({ port: "any free" });
 	});
 
 	test("2.9.0: text between a group's own options stays with it (omp's `optionsEnd`)", () => {
@@ -507,6 +536,117 @@ describe("2.9.0: booldeck cards", () => {
 	});
 });
 
+describe("2.13.0: notes on cards", () => {
+	/** Four cards of a deck, the last one with sides of its own. */
+	const deck = (): FormSpec => ({
+		sections: [],
+		fields: [],
+		hidden: [["batch", "7"]],
+		cards: [card("n1", "N+1 queries"), card("badge", "Badge count"), card("tls", "TLS by hand"), card("nat", "Idle NAT", [], "Fix", "Ignore")],
+	});
+	/** omp ≥ 19.7, whose ask tool tells the notes on cards. */
+	const noting = (form: FormSpec): FormKit => ({ ...kit(form), cardNotes: true });
+
+	test("each note goes to omp under its card's verdict (yes, no, skipped, not reached), in the deck's order, in omp's own shape", async () => {
+		const form = deck();
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, noting(form), form, new AbortController().signal);
+		await tick();
+		expect(last().nav).toEqual({ index: 0, total: 4, skip: SKIP, answered: 0, note: true });
+		hub.answer(1, "Keep", "only on /orders");
+		await tick();
+		hub.answer(2, "Drop", "nobody saw it\nin a month");
+		await tick();
+		// Skipped with a note: it is part of what Finish sends, so it counts.
+		hub.answer(3, SKIP, "ask ana first");
+		await tick();
+		expect(last()).toMatchObject({ title: "Idle NAT", nav: { index: 3, finish: FINISH, answered: 3 }, reqId: 4 });
+		hub.answer(4, FINISH, "whose is it?");
+		expect(await p).toEqual({
+			data: { batch: "7", n1: true, badge: false },
+			notes: [
+				{ name: "n1", question: "N+1 queries", option: "Keep", value: true, text: "only on /orders" },
+				{ name: "badge", question: "Badge count", option: "Drop", value: false, text: "nobody saw it\nin a month" },
+				{ name: "tls", question: "TLS by hand", option: "Skip", text: "ask ana first" },
+				{ name: "nat", question: "Idle NAT", option: "Skip", text: "whose is it?" },
+			],
+		});
+	});
+
+	test("Back brings a card up with its note, kept until an answer changes or empties it; the note of the card left behind stays too", async () => {
+		const form = deck();
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, noting(form), form, new AbortController().signal);
+		await tick();
+		hub.answer(1, "Keep", "first");
+		await tick();
+		hub.answer(2, BACK, "half a thought");
+		await tick();
+		expect(last()).toMatchObject({ title: "N+1 queries", nav: { answer: { choices: ["Keep"], note: "first" }, answered: 2 }, reqId: 3 });
+		// An app that knows no notes answers without one: the card keeps it.
+		hub.answer(3, "Drop");
+		await tick();
+		expect(last()).toMatchObject({ title: "Badge count", nav: { answer: { choices: [], note: "half a thought" } }, reqId: 4 });
+		hub.answer(4, SKIP, "  ");
+		await tick();
+		hub.answer(5, FINISH);
+		expect(await p).toEqual({ data: { batch: "7", n1: false }, notes: [{ name: "n1", question: "N+1 queries", option: "Drop", value: false, text: "first" }] });
+	});
+
+	test("an omp before 19.7 is offered none and told none: its ask tool fails on the note of a skipped card", async () => {
+		const form = deck();
+		const { hub, last } = hubWithFrames();
+		const p = runGuestForm(hub, kit(form), form, new AbortController().signal);
+		await tick();
+		expect((last().nav as Json).note).toBeUndefined();
+		hub.answer(1, SKIP, "from nowhere");
+		await tick();
+		expect(last().nav).toMatchObject({ answered: 0 });
+		hub.answer(2, "Keep");
+		await tick();
+		hub.answer(3, FINISH);
+		expect(await p).toEqual({ data: { batch: "7", badge: true } });
+	});
+
+	test("a message sent instead reports the notes too: TeleFlock's over the TUI's, each under the verdict the two give together", async () => {
+		const form = deck();
+		const { hub } = hubWithFrames();
+		const steer = new AbortController();
+		const reported: Json[] = [];
+		const omp = {
+			formDialog(_html: string, opts: { signal: AbortSignal; onAbandon?(given: unknown): void }): Promise<unknown> {
+				const { promise, resolve } = Promise.withResolvers<unknown>();
+				opts.signal.addEventListener("abort", () => {
+					opts.onAbandon?.({
+						data: { n1: true, tls: true },
+						notes: [
+							{ name: "n1", question: "N+1 queries", option: "Keep", value: true, text: "from the terminal" },
+							{ name: "badge", question: "Badge count", option: "Skip", text: "overwritten" },
+						],
+					});
+					resolve(undefined);
+				});
+				return promise;
+			},
+		};
+		const p = raceMember(hub, "formDialog", omp.formDialog as never, omp, ["<form>…</form>", { signal: steer.signal, onAbandon: (g: Json) => reported.push(g) }], fallbackApproval, noting(form));
+		await tick();
+		hub.answer(1, "Drop");
+		await tick();
+		hub.answer(2, SKIP, "from the phone");
+		await tick();
+		steer.abort();
+		expect(await p).toBeUndefined();
+		expect(reported.at(-1)).toEqual({
+			data: { n1: false, tls: true },
+			notes: [
+				{ name: "n1", question: "N+1 queries", option: "Drop", value: false, text: "from the terminal" },
+				{ name: "badge", question: "Badge count", option: "Skip", text: "from the phone" },
+			],
+		});
+	});
+});
+
 describe("formDialog race", () => {
 	test("hostd's answers win over omp's form dialog, which closes; without omp's form functions the dialog stays omp's", async () => {
 		const { form } = sessionForm();
@@ -594,7 +734,7 @@ describe("formDialog race", () => {
 		const ask = () => raceMember(hub, "declinableFormDialog", omp.declinableFormDialog as never, omp, ["<form>…</form>", {}], fallbackApproval, kit(form));
 		const declined = ask();
 		await tick();
-		expect(last()).toEqual({ kind: "editor", title: "Email", nav: { index: 0, total: 1, decline: DECLINE, answered: 0 }, reqId: 1 });
+		expect(last()).toEqual({ kind: "editor", title: "Email", nav: { index: 0, total: 1, decline: DECLINE, answered: 0, input: { type: "text" } }, reqId: 1 });
 		hub.answer(1, DECLINE);
 		expect(await declined).toBe("decline");
 		const cancelled = ask();

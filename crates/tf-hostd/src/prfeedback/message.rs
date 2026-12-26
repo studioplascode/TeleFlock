@@ -21,6 +21,7 @@ use tf_proto::{Forge, PrFeedbackKind, PrReviewVerdict};
 use super::store::{Item, PullKey, by_pull};
 use crate::automations::github::lines;
 use crate::automations::printable;
+use crate::ops::refs::plain;
 
 /// The most of one piece of feedback the message carries.
 const ITEM_MAX: usize = 6_000;
@@ -389,13 +390,15 @@ pub fn label(i: &Item) -> String {
     format!("💬 {} · {}", author_of(i), place(i))
 }
 
-/// One line of the text, for notifications and cards.
+/// One line of the text as it reads, without its Markdown marks, for notifications.
 pub fn excerpt(text: &str, max: usize) -> String {
     let line = lines(text)
         .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with("<!--"))
+        .filter(|l| !l.starts_with("<!--") && !l.starts_with("```"))
+        .map(|l| plain(&printable(l)))
+        .find(|l| !l.trim().is_empty())
         .unwrap_or_default();
-    crate::util::clip(&printable(line), max)
+    crate::util::clip(line.trim(), max)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {

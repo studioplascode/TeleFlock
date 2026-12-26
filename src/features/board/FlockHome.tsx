@@ -5,7 +5,8 @@ import { navigate, useAgent, useColumnKeys, useCore, useHostIds, useHosts, useHo
 import { isChat } from "@/core/chats";
 import type { Column } from "@/core/gen";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
-import { herdrAgentWord, herdrCardTime, herdrOrbStatus } from "@/features/hosts/herdrHealth";
+import { herdrAgentWord, herdrOrbStatus } from "@/features/hosts/herdrHealth";
+import { useMultiHost } from "@/features/hosts/HostBadge";
 import { CountdownChip } from "@/features/autoAnswer/CountdownChip";
 import { askText } from "@/features/inbox/askText";
 import { AgentSaid } from "@/features/session/ask/AgentSaid";
@@ -13,13 +14,13 @@ import { withoutQuestion } from "@/features/session/ask/askContext";
 import { resumeNow } from "@/features/session/resume/actions";
 import { ticketActions } from "@/features/session/resume/words";
 import { stopTurn } from "@/features/session/stop";
-import { ACTIONS, isFresh, LANE_TITLE, NEEDS_WORD, STATE_WORD, stateTime } from "@/features/shell/vocab";
+import { ACTIONS, isFresh, LANE_TITLE, NEEDS_WORD, STATE_WORD } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import {
   AgentGlyph,
   Button,
   CardFlight,
-  Elapsed,
+  CutName,
   EmptyState,
   FlightGroup,
   Heartbeat,
@@ -34,7 +35,7 @@ import {
   useCalmMotion,
   useNow,
 } from "@/design";
-import { DiffStat } from "./AgentCard";
+import { DiffStat, HostTag } from "./AgentCard";
 import { archiveWithUndo, canReview, openAgent, openAnswerHud, openTerminal, promptAgent, setArchived, useMuted } from "./agentActions";
 import { CardMenuButton } from "./CardMenu";
 import { FilterChip } from "./FilterChip";
@@ -63,9 +64,11 @@ import { ReplyOffer } from "@/features/replies/ReplyOffer";
 import { PhoneNotices } from "./Notices";
 import { QuickAnswer } from "./QuickAnswer";
 import { RepoTag } from "./RepoTag";
+import { StateTime } from "./StateTime";
 import { QueueAllButton } from "./QueueAllDialog";
 import { AwayChip, FlockMenuButton } from "@/features/beforeYouGo/AwayChip";
 import { type SwipeAction, SwipeRow } from "./SwipeRow";
+import { NextUpPhone } from "./nextUp/NextUpCard";
 import { boardSetupGap } from "./setupGap";
 import { useBeat } from "./useBeat";
 import { PrProbe } from "./worktreePr";
@@ -134,7 +137,7 @@ function Widgets() {
   const quiet = useCore((s) =>
     running.reduce((n, k) => {
       const a = s.agents[k];
-      const at = silentSince(a);
+      const at = silentSince(a, s.beats[k]?.lastEventAt);
       const online = a !== undefined && (s.hosts[a.hostId] === undefined || s.status[a.hostId]?.phase === "online");
       return online && at !== undefined && now - at > QUIET_AFTER_MS ? n + 1 : n;
     }, 0),
@@ -153,8 +156,8 @@ function Widgets() {
         {/* Keyed by the count: Calm's bounded sunset pulse plays again for each new arrival (the button keeps focus). */}
         <Tile key={needs.length} variant={needs.length > 0 ? "sunset" : "default"} className={cn(tile, needs.length > 0 && "sun-pulse")}>
           <NumberTicker value={needs.length} className="font-display text-display leading-none font-bold" />
-          <span className={cn("text-xs leading-tight font-bold", needs.length > 0 ? "text-white/90" : "text-mute")}>
-            need you{needs.length > 0 && <span className="text-white"> · Answer&nbsp;→</span>}
+          <span className={cn("text-xs leading-tight font-bold", needs.length === 0 && "text-mute")}>
+            need you{needs.length > 0 && <> · Answer&nbsp;→</>}
           </span>
         </Tile>
       </button>
@@ -205,6 +208,7 @@ function Widgets() {
 function NeedsCard({ agentKey }: { agentKey: string }) {
   const agent = useAgent(agentKey);
   const stale = useHostStale(agent?.hostId ?? "");
+  const multiHost = useMultiHost();
   const muted = useMuted(agentKey);
   if (!agent?.needs) return null;
   const n = agent.needs;
@@ -216,19 +220,23 @@ function NeedsCard({ agentKey }: { agentKey: string }) {
     <SwipeRow id={agentKey} actions={swipeActions(agentKey, "needs")} onOpen={() => openAgent(agentKey)}>
       <div data-status="needs-you" data-morph="surface" data-morph-key={agentKey} className={cn("card-surface st-border-grad rounded-xl p-3.5 pt-2.5", stale && "opacity-70 grayscale-[0.6]")}>
         <div className="flex items-center gap-2">
-          <span data-status="needs-you" className="min-w-0 truncate rounded-full st-bg px-2 py-0.5 font-display text-[10px] font-bold tracking-[0.12em] uppercase">
-            {agent.name} · {NEEDS_WORD[n.kind]}
+          <span data-status="needs-you" className="shrink-0 rounded-full st-bg px-2 py-0.5 font-display text-[10px] font-bold tracking-[0.12em] uppercase">
+            {NEEDS_WORD[n.kind]}
           </span>
-          {muted && <BellOff className="size-3.5 shrink-0 text-mute-2" aria-label="Notifications muted" />}
           <AutoResumeBadge agentKey={agentKey} />
-          <span className="ml-auto shrink-0 text-xs font-bold whitespace-nowrap text-sun-ink">
-            waiting <Elapsed since={n.since} />
-          </span>
+          <StateTime agent={agent} state="needs" stale={stale} className="ml-auto shrink-0 text-xs font-bold whitespace-nowrap text-sun-ink tabular" />
           <span className="-mr-1.5 shrink-0">
             <CardMenuButton agentKey={agentKey} lane="needs" mobile />
           </span>
         </div>
-        <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} className="mt-1 flex" />
+        <div className="flex min-w-0 items-center gap-1.5">
+          <CutName name={agent.name} className="text-sm font-extrabold text-ink" />
+          {muted && <BellOff className="size-3 shrink-0 text-mute-2" aria-label="Notifications muted" />}
+        </div>
+        <div className="mt-1 flex min-w-0 items-center gap-1.5">
+          {multiHost && <HostTag hostId={agent.hostId} className="max-w-2/5" />}
+          <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} className="min-w-6 flex-1" />
+        </div>
         <AgentNote agentKey={agentKey} variant="phone" className="mt-2 w-full" />
         {said && <AgentSaid key={n.requestId} text={said} variant="phone" className="mt-2" />}
         <p className="mt-1.5 font-display text-lg leading-snug font-bold text-ink">
@@ -293,11 +301,12 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
   // herdr is down on its host: nothing runs, whatever the cached lane says (Review and Done rows were idle already)
   const herdrHealth = useHerdrDown(agent?.hostId ?? "");
   const herdr = column === "running" || column === "needs" ? herdrHealth : undefined;
-  const stale = useHostStale(agent?.hostId ?? "") || herdr !== undefined;
+  const hostStale = useHostStale(agent?.hostId ?? "");
+  const stale = hostStale || herdr !== undefined;
+  const multiHost = useMultiHost();
   const muted = useMuted(agentKey);
   const retry = retryOf(agent);
   const quiet = useQuiet(column === "running" && !stale, agent);
-  const now = useNow(30_000);
   if (!agent) return null;
   // the lane the row is drawn in leads the host state during an optimistic move
   const fresh = column === "review" && isFresh(agent);
@@ -319,35 +328,28 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
           )}
         </span>
         <div className="min-w-0 flex-1">
+          {/* the name has its line for itself (real ones run to 32 characters); where it works and since when go below */}
           <div className="flex min-h-8 items-center gap-1.5">
             {column === "running" && !herdr && <AgentOrb agentKey={agentKey} status={status} tool={agent.live.tool} quiet={quiet} size={7} />}
-            <span data-morph="name" data-morph-key={agentKey} className="min-w-[4ch] truncate text-sm font-extrabold text-ink">
-              {agent.name}
-            </span>
+            <CutName name={agent.name} data-morph="name" data-morph-key={agentKey} className="text-sm font-extrabold text-ink" />
             {muted && <BellOff className="size-3 shrink-0 text-mute-2" aria-label="Notifications muted" />}
-            {agent.parked && <ParkedChip agentKey={agentKey} />}
-            <AutoResumeBadge agentKey={agentKey} />
-            {/* takes only the room the name, time and ⋯ leave: the branch gives way first, then the repo name (the chip keeps its icon) */}
-            <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} className="min-w-6 flex-[1_1_0]" />
-            <span className="ml-auto shrink-0 font-mono text-2xs text-mute tabular">
-              {herdr ? (
-                herdrCardTime(herdr)
-              ) : column === "running" ? (
-                <>
-                  turn <Elapsed since={agent.omp?.turnStartedAt ?? agent.stateSince} />
-                </>
-              ) : (
-                ended ? stateTime("ended", ended.at, now) : stateTime(state, agent.stateSince, now)
-              )}
-            </span>
-            <span className="shrink-0">
+            <span className="ml-auto shrink-0">
               <CardMenuButton agentKey={agentKey} lane={column} mobile />
             </span>
           </div>
+          <div className="-mt-0.5 mb-1 flex min-w-0 items-center gap-1.5 pr-1.5">
+            {multiHost && <HostTag hostId={agent.hostId} className="max-w-2/5" />}
+            {/* the room the host and the time leave: the branch gives way first, then the repo name (the chip keeps its icon) */}
+            <RepoTag hostId={agent.hostId} repo={agent.repo} branch={agent.branch} cwd={agent.cwd} chat={isChat(agent)} className="min-w-6 flex-[1_1_0]" />
+            <StateTime agent={agent} state={state} stale={hostStale} herdr={herdr} className="ml-auto shrink-0 font-mono text-2xs text-mute tabular" />
+          </div>
           <p className={cn("pr-1.5 font-semibold text-ink-2", column === "done" ? "truncate text-xs" : "line-clamp-2 text-sm leading-snug")}>{agent.title || agent.name}</p>
           <div className="pr-1.5">
-            {/* not in the line above: at the largest text size the name, the time and ⋯ fill it */}
-            <FeedbackChip agentKey={agentKey} className="mt-1" />
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 empty:hidden">
+              {agent.parked && <ParkedChip agentKey={agentKey} />}
+              <AutoResumeBadge agentKey={agentKey} />
+              <FeedbackChip agentKey={agentKey} />
+            </div>
             <AgentNote agentKey={agentKey} variant="phone" className="mt-1.5 mb-0.5 w-full" />
             {herdr && <p className="mt-1 text-xs font-semibold text-mute">{herdrAgentWord(herdr)}</p>}
             {column === "running" && !herdr && (
@@ -364,12 +366,11 @@ function AgentRow({ agentKey, column }: { agentKey: string; column: Column }) {
                   <AgentHeartbeat
                     agentKey={agentKey}
                     status={quiet || retry ? "idle" : status}
-                    lastEventAt={agent.live.lastEventAt}
                     showAge={!quiet && !retry}
                     height={16}
                     className="min-w-0 flex-1"
                   />
-                  {quiet ? <QuietChip since={agent.live.lastEventAt ?? 0} className="shrink-0" /> : !retry && <TpsSparkline tps={agent.live.tps} status={status} />}
+                  {quiet ? <QuietChip agentKey={agentKey} className="shrink-0" /> : !retry && <TpsSparkline agentKey={agentKey} status={status} />}
                 </div>
                 <RowMeta agentKey={agentKey} />
               </>
@@ -556,6 +557,8 @@ export function FlockHome() {
             ))}
           </Section>
         )}
+        {/* a search or a repository picked here looks for something else */}
+        {!empty && !q && !repo && <NextUpPhone />}
         {running.length > 0 && (
           <Section column="running" count={running.length} id={RUNNING_ID} action={<QueueAllButton mobile />}>
             {running.map((k) => (

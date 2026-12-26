@@ -14,9 +14,11 @@ import {
   MessageCircleQuestion,
   MessagesSquare,
   NotebookText,
+  PenLine,
   Search,
   ShieldQuestion,
   ShieldX,
+  SlidersHorizontal,
   SquareTerminal,
   Wrench,
 } from "lucide-react";
@@ -38,6 +40,8 @@ import { SessionCtx, useSessionRef } from "../context";
 import { AnsiText } from "./AnsiText";
 import { CodeCard, EvalBody } from "./CodeCard";
 import { shownEvalCells } from "./evalArgs";
+import { CallFacts } from "./JobLinks";
+import { SettingBody, SettingSummary } from "./SettingCard";
 import { useOpenOnFind } from "../find/reveal";
 import { DiffStatText, FileDiffView } from "./DiffBody";
 import { TodoPhases, todoCounts } from "./TodoList";
@@ -46,11 +50,11 @@ import { PullsCard } from "@/features/pulls/PullsCard";
 import { ShellScriptBody } from "./ShellScriptView";
 import { TELEFLOCK_TOOL_LABELS } from "./teleflockTools";
 import { diffOpensAtFirst } from "./diffCard";
-import { bashFacts, commandItem, soleCommand } from "./toolCommands";
+import { callFacts, commandItem, soleCommand } from "./toolCommands";
 import { McpFailureBody } from "@/features/mcp/FixStrip";
 import { KIND_WORDS } from "@/features/mcp/fix";
 
-type ViewType = ToolView["type"] | "generic";
+type ViewType = ToolView["type"] | "setting" | "generic";
 
 const ICON: Record<ViewType, typeof Wrench> = {
   diff: FilePen,
@@ -64,6 +68,7 @@ const ICON: Record<ViewType, typeof Wrench> = {
   ask: MessageCircleQuestion,
   markdown: NotebookText,
   irc: MessagesSquare,
+  setting: SlidersHorizontal,
   generic: Wrench,
 };
 
@@ -94,6 +99,7 @@ const TONE: Record<ViewType, string> = {
   ask: "bg-sun-1/15 text-sun-1",
   markdown: "bg-ink/8 text-ink-2",
   irc: "bg-omp-pink/15 text-omp-pink",
+  setting: "bg-accent/15 text-accent-hi",
   generic: "bg-ink/6 text-mute",
 };
 
@@ -110,6 +116,7 @@ const OPEN_BY_DEFAULT: Record<ViewType, boolean> = {
   ask: true,
   markdown: true,
   irc: true,
+  setting: false,
   generic: false,
 };
 
@@ -214,7 +221,7 @@ function StatusMeta({ item, extra, settled }: { item: ToolItem; extra?: ReactNod
 /** Header summary to the right of the title, per view. */
 function summary(item: ToolItem): ReactNode {
   const v = item.view;
-  if (!v) return null;
+  if (!v) return item.setting && item.status !== "error" ? <SettingSummary change={item.setting} /> : null;
   switch (v.type) {
     case "diff": {
       const a = v.files.reduce((s, f) => s + f.added, 0);
@@ -263,10 +270,10 @@ function summary(item: ToolItem): ReactNode {
   }
 }
 
-/** The card's label: the tool (TeleFlock's own by the label omp shows), or the prefix of a quick command the user ran (`!`, `!!`, `$`, `$$`). */
+/** The card's label: the tool (TeleFlock's own by the label omp shows, an MCP one as `server/tool`), or the prefix of a quick command the user ran (`!`, `!!`, `$`, `$$`). */
 function label(item: ToolItem): string {
   const run = item.userRun;
-  if (!run) return TELEFLOCK_TOOL_LABELS[item.tool] ?? item.tool;
+  if (!run) return TELEFLOCK_TOOL_LABELS[item.tool] ?? item.label ?? item.tool;
   const p = run.python ? "$" : "!";
   return run.excluded ? p + p : p;
 }
@@ -275,8 +282,8 @@ function headTitle(item: ToolItem): ReactNode {
   const v = item.view;
   if (v?.type === "bash") return <Highlighted code={v.command.split("\n")[0] ?? ""} lang={item.userRun?.python ? "python" : "sh"} />;
   if (v?.type === "task") return <span className="font-sans">{v.agents.length} subagent{v.agents.length === 1 ? "" : "s"}</span>;
-  // A call without arguments is titled with the tool's name, which a TeleFlock tool's label replaced.
-  if (item.title === item.tool && TELEFLOCK_TOOL_LABELS[item.tool]) return null;
+  // A call without arguments is titled with the tool's name, which a label may have replaced.
+  if (item.title === item.tool && (TELEFLOCK_TOOL_LABELS[item.tool] || item.label)) return null;
   return item.title;
 }
 
@@ -313,7 +320,7 @@ export function ToolCard({ item }: { item: ToolItem }) {
  * current match in it opens the card.
  */
 function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; openAtFirst?: boolean; nested?: { row: string; output?: string } }) {
-  const type: ViewType = item.view?.type ?? "generic";
+  const type: ViewType = item.view?.type ?? (item.setting ? "setting" : "generic");
   // The rich view often lands only when the call finishes: pick the icon from the tool name meanwhile.
   const kind: ViewType = type !== "generic" ? type : (TOOL_KIND.find(([re]) => re.test(item.tool))?.[1] ?? "generic");
   const [openState, setOpen] = useState<boolean | null>(null);
@@ -417,7 +424,7 @@ function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; o
           className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-ink-2"
           title={typeof item.title === "string" ? item.title : undefined}
         >
-          {live && type === "generic" ? <Shimmer>{item.title}</Shimmer> : headTitle(item)}
+          {live && type === "generic" ? <Shimmer>{headTitle(item)}</Shimmer> : headTitle(item)}
         </span>
         <StatusMeta item={item} extra={summary(item)} settled={settled} />
         {hasBody && <ChevronDown className={cn("size-3.5 shrink-0 text-mute-2 transition-transform duration-300", !open && "-rotate-90")} />}
@@ -427,7 +434,7 @@ function ToolCallCard({ item, openAtFirst = false, nested }: { item: ToolItem; o
         <div className="border-t border-line">
           {mcpFailure ? (
             // A failed MCP call: which server failed and how, its fixes, and omp's raw error under a fold.
-            <McpFailureBody item={item} failure={mcpFailure} findRow={nested ? (nested.output ? nested.row : "") : item.id} findText={nested ? nested.output : item.output}>
+            <McpFailureBody item={item} failure={mcpFailure} fold={!evalCall} findRow={nested ? (nested.output ? nested.row : "") : item.id} findText={nested ? nested.output : item.output}>
               <div data-find-skip={nested ? true : undefined}>
                 <ToolBody item={item} clipped={clipped} />
               </div>
@@ -455,7 +462,13 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
   const cells = shownEvalCells(item);
   // An eval call's code, also while the model is still writing it (pending, no code yet).
   if (cells.length > 0 || (item.tool === "eval" && !v && item.status === "pending"))
-    return <EvalBody item={item} cells={cells} image={v?.type === "image" ? <ImageBody view={v} title={item.title} /> : undefined} />;
+    return (
+      <>
+        <EvalBody item={item} cells={cells} image={v?.type === "image" ? <ImageBody view={v} title={item.title} /> : undefined} />
+        <FactsLine item={item} />
+      </>
+    );
+  if (item.setting) return <SettingBody item={item} change={item.setting} />;
   if (!v) return <GenericBody item={item} />;
   switch (v.type) {
     case "diff":
@@ -478,7 +491,6 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
           {v.cwd}
         </>
       ) : null;
-      const facts = bashFacts(v);
       return (
         <div>
           {whole ? (
@@ -496,7 +508,7 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
               )}
             </div>
           )}
-          {facts.length > 0 && <div data-find-skip className="border-t border-line px-3 py-1 text-2xs text-mute-2 max-md:px-2.5">{facts.join(" · ")}</div>}
+          <FactsLine item={item} />
         </div>
       );
     }
@@ -604,7 +616,7 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
                 {q.question !== item.title && <span className="min-w-0 text-[13px] font-bold text-ink">{q.question}</span>}
                 <span data-find-skip className="inline-flex items-center gap-1.5 rounded-full bg-sun-1/12 px-2.5 py-1 text-[11.5px] font-bold text-sun-1 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-sun-1)_30%,transparent)]">
                   <ArrowDown className="tf-loop size-3 animate-bounce" />
-                  Answer in the card below · {q.options.length} option{q.options.length === 1 ? "" : "s"}
+                  Answer in the card below{q.options.length > 0 && ` · ${q.options.length} option${q.options.length === 1 ? "" : "s"}`}
                 </span>
               </div>
             ) : (
@@ -633,6 +645,15 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
                     {q.answer}
                   </div>
                 )}
+                {q.notes?.map((n, j) => (
+                  <div key={j} className="mt-1.5 flex items-start gap-1.5 text-xs text-ink-2">
+                    <PenLine className="mt-0.5 size-3 shrink-0 text-mute" aria-label="Note" />
+                    <span className="min-w-0 break-words whitespace-pre-wrap">
+                      {n.option !== q.answer && <span className="font-bold text-mute">{n.option}: </span>}
+                      {n.text}
+                    </span>
+                  </div>
+                ))}
               </div>
             ),
           )}
@@ -644,6 +665,17 @@ function ToolBody({ item, clipped }: { item: ToolItem; clipped: boolean }) {
     case "irc":
       return <Markdown text={v.text} className="px-3 py-2.5 text-[12.5px]" />;
   }
+}
+
+/** The line under a call's output with what else omp tells of it (`CallFacts`), if anything. */
+function FactsLine({ item }: { item: ToolItem }) {
+  const { access, jobs } = callFacts(item);
+  if (!access && jobs.length === 0) return null;
+  return (
+    <div data-find-skip className="flex flex-wrap items-center gap-x-1.5 border-t border-line px-3 py-1 text-2xs text-mute-2 max-md:px-2.5">
+      <CallFacts item={item} />
+    </div>
+  );
 }
 
 /** Max thumbnail height (px) of an image tool view. */

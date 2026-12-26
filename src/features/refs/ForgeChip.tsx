@@ -1,6 +1,6 @@
 import { type ReactNode, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { openLink } from "@/core";
-import { cn } from "@/design";
+import { cn, watchNear } from "@/design";
 import { focusChip, hoverChip, leaveChip, releaseChip, toggleCard } from "./card";
 import { type RefTone, stateLook } from "./RefCard";
 import { useRefScope } from "./scope";
@@ -20,41 +20,13 @@ export const CHIP_TONE: Record<RefTone, string> = {
   muted: "bg-ink/8 text-mute shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-ink)_8%,transparent)]",
 };
 
-/** One observer for every chip: a chip asks for its reference once it comes near the viewport. */
-const watched = new Map<Element, () => void>();
-let observer: IntersectionObserver | null = null;
-
-function watch(el: Element, seen: () => void): () => void {
-  if (typeof IntersectionObserver === "undefined") {
-    seen();
-    return () => {};
-  }
-  observer ??= new IntersectionObserver(
-    (entries) => {
-      for (const e of entries) {
-        if (!e.isIntersecting) continue;
-        watched.get(e.target)?.();
-        watched.delete(e.target);
-        observer?.unobserve(e.target);
-      }
-    },
-    { rootMargin: "200px" },
-  );
-  watched.set(el, seen);
-  observer.observe(el);
-  return () => {
-    watched.delete(el);
-    observer?.unobserve(el);
-  };
-}
-
-/** Whether the element has come near the viewport (it stays so). */
+/** Whether the element has come near the viewport (it stays so): a chip asks for its reference then. */
 function useSeen(ref: RefObject<Element | null>): boolean {
   const [seen, setSeen] = useState(false);
   useEffect(() => {
     const el = ref.current;
     if (seen || !el) return;
-    return watch(el, () => setSeen(true));
+    return watchNear(el, "200px", (near) => near && setSeen(true));
   }, [ref, seen]);
   return seen;
 }

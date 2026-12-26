@@ -1,10 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { aiTesting, suggestBranch } from "@/core/ai";
-import { CHAT_REPO } from "@/core/chats";
 import type { Agent, Workspace } from "@/core/gen";
 import { usePrefs } from "@/core/prefs";
 import type { DispatchEntry } from "./store";
-import { baseSlug, branchNamesTaken, cleanSuggestion, commandSlug, commandTask, nameDispatch, prefetchKey, rambleAbout, recentFolders, recentRepos, resolveAgent, slimThreads, threadBase, uniqueSlug } from "./thread";
+import { baseSlug, branchNamesTaken, cleanSuggestion, commandSlug, commandTask, nameDispatch, prefetchKey, recentFolders, recentRepos, resolveAgent, slimThreads, threadBase, uniqueSlug } from "./thread";
 
 /** The 0.4.1 task Dispatch named `need-inspect-repository`, as typed (one line, inline points)… */
 const FAILING_INLINE =
@@ -287,16 +286,6 @@ describe("resolveAgent", () => {
     const notes: Workspace = { id: "w3", label: "tidy-notes", cwd: "/home/a/notes", tabs: [], rollup: "idle", order: 0 };
     const tidy = agent({ id: "n1", name: "tidy-notes", paneId: "w3:p1", workspaceId: "w3", cwd: "/home/a/notes" });
     expect(resolveAgent(inPlace({ name: "tidy-notes", phase: "unknown" }), [tidy], { repo: "/home/a/notes", workspaces: [notes] })?.id).toBe("n1");
-  });
-});
-
-describe("rambleAbout", () => {
-  test("Rambler hears the repository's name, or the folder's; a chat has no repository to name", () => {
-    expect(rambleAbout("/home/u/src/teleflock/")).toBe("Repository: teleflock");
-    expect(rambleAbout("github.com/acme/api")).toBe("Repository: api");
-    expect(rambleAbout("/home/u/notes", true)).toBe("Folder: notes");
-    expect(rambleAbout(CHAT_REPO)).toBeUndefined();
-    expect(rambleAbout(null)).toBeUndefined();
   });
 });
 

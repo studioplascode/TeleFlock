@@ -31,7 +31,12 @@ used?: number, status: LimitStatus,
  */
 amount?: number, limit?: number, 
 /**
- * `percent` | `tokens` | `requests` | `credits` | `usd` | `minutes` | `bytes` | `unknown`.
+ * What is left of a balance the provider reports without a limit, in `unit` (prepaid
+ * credits; below 0: overdrawn). Hosts ≥ 0.10.3.
+ */
+remaining?: number, 
+/**
+ * `percent` | `tokens` | `requests` | `credits` | `usd` | `kwh` | `minutes` | `bytes` | `unknown`.
  */
 unit: string, notes: Array<string>, 
 /**

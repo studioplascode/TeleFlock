@@ -16,6 +16,6 @@ device: string,
 /**
  * Wire features this client speaks ([`FEATURE_ZSTD`], [`FEATURE_SESSION_SYNC`],
  * [`FEATURE_PRESENCE`], [`FEATURE_FORWARD`], [`FEATURE_BROWSER`],
- * [`FEATURE_NOTIFY_KINDS`]).
+ * [`FEATURE_NOTIFY_KINDS`], [`FEATURE_NOTIFY_MISSED`], [`FEATURE_TREE_WATCH`]).
  */
 features?: Array<string>, };

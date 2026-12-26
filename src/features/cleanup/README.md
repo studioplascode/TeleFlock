@@ -16,13 +16,13 @@ card's Disk tile ("Clean up ›") and ⋯ menu, and the board's low-disk notice.
 export function CleanupView(props: { hostId?: string }): JSX.Element;
 // WorktreeRow.tsx — one worktree: kind chip, branch, path, last agent, PR, created/used, changes, size, Delete / Forget (Forget off on hosts before 0.9.6)
 // StorageSection.tsx — omp storage: sessions kept (measured only), Check (dry run), per-category picks, Apply, last apply
-// LowDiskNotice.tsx — board notice row (Notices.tsx, kind "disk"): host low on disk → Clean up…, and Prune N GB… for its biggest idle worktrees on hosts that prune (their report asked with `peek`, only of tf-hostd ≥ 0.10.0); hidden for a day or until worse
+// LowDiskNotice.tsx — board notice row (Notices.tsx, kind "disk"): host low on disk → Clean up… (another disk than the home folder's: Show disks → Hosts), and Prune N GB… for its biggest idle worktrees on hosts that prune (their report asked with `peek`, only of tf-hostd ≥ 0.10.0); hidden for a day or until worse
 // actions.tsx — removeOne (confirm, naming the cards that leave the board with it (`cardsLeaving`) → cleanup.remove, with `expect` / `forget` on hosts ≥ 0.9.6: a worktree that changed is confirmed again with its current row, a folder back is offered for Delete; force / trust asked separately), removeMany (confirm the exact list, one at a time, never force; a changed worktree is listed as not removed), deleteAll (a group's Delete all: cleanup.plan → confirm everything that goes, again when something is lost for good → cleanup.remove {discard} one at a time)
 // deleteAll.ts — deletesAll / lossesOf / planDeleteAll / totalsWords / discardOf / expectForAll / whyNot / outcomeTitle: Delete all's plan and summary (deleteAll.test.ts)
 // DeleteAllDialogs.tsx — DeleteAllButton (a group header's "Delete all N…"), DeleteAllList / GraveList (the two confirms' bodies), DeleteAllResults (each worktree's result)
 // background.ts — revalidates / followsScan / expectOf / backgroundNote: hosts that keep their report fresh by themselves (background.test.ts)
 // classify.ts — classify / holdOf / bulkSet / totals / sortForPage / ago (the page's ages: "just now", "12m ago") (classify.test.ts)
-// disk.ts — diskLevel / showDiskNotice (classify.test.ts)
+// disk.ts — diskLevel / hostDisks / showDiskNotice (classify.test.ts); the host's metrics (features/hosts/metrics.ts) use them too
 // rebuild.ts — prunes / peeksReport / idle / showsRebuildable / pruneAllSet / biggestSet / defaultUnticked / plannedOf / planTotals / pruneTargets / runTotals / runTitle / prunedLine / pruneAnswered / pruneUnanswered / pruneRetryIn: Prune's sets, preview, run and the run shown (rebuild.test.ts)
 // PruneDialog.tsx — the prune preview (cleanup.prunePlan, folders ticked but those with no build or lock file beside them, what stays and why, why not now, Retry) and its run (cleanup.prune, followed with cleanup.pruneStatus; Stop: cleanup.pruneCancel; stopped when the host restarted; what is left, Remove what is left: cleanup.pruneLeftovers)
 // pruneStore.ts — usePruneDialog: openPrune (a row's Prune…, Prune all idle…, the low-disk notice) / watchPrune (the Disk tile's Show) / closePrune
@@ -181,9 +181,11 @@ the host's tf-hostd predates the page ("Update TeleFlock on <host>").
   install), in two lines at most (phones give it the row's whole width), "12m ago" later; every age on the page reads
   "just now" in its first seconds, never a bare "now". The worktree, its branch, its uncommitted changes and `.env`
   always stay.
-- **Low disk** (`diskLevel` of `HostHealth`, home file system): critical under 2 GiB free; low under 10 GiB that
-  is also under 15 % of the disk. The board notice (online hosts only) links to the page; hiding it lasts a
-  day unless the level gets worse. The page's disk tile uses the same tones. For what pruning frees it asks the host's
+- **Low disk** (`diskLevel`): critical under 2 GiB free; low under 5 % of the disk, or under 10 GiB that is also
+  under 15 % of it. The board notice (online hosts only) is about the lowest of the disks the host's agents use
+  (`hostDisks`: the home folder's, hosts ≥ 0.10.3 also others) and links to the page, or for another disk than the
+  home folder's to the disks on Hosts; hiding it lasts a day unless the level gets worse. The page's disk tile (the
+  home folder's) uses the same tones. For what pruning frees on the home folder's disk the notice asks the host's
   report as it is (`peek`: no scan starts), only of hosts whose tf-hostd is 0.10.0 or later (`peeksReport`; the demo
   host always): older ones ignore `peek` and may start a scan.
 

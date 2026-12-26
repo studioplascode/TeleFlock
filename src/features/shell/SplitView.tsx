@@ -1,7 +1,7 @@
 import { SquareTerminal } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { lazy, type PointerEvent as ReactPointerEvent, type ReactNode, Suspense, useRef, useState } from "react";
-import { cn, Spinner, spring, StatusOrb } from "@/design";
+import { cn, Spinner, spring, StatusOrb, useFocusReturn } from "@/design";
 import { agentKey, navigate, parseAgentKey, type SplitState, useAgent, useHosts, useUi } from "@/core";
 import type { TermTarget } from "@/core/gen";
 import { useMultiHost } from "@/features/hosts/HostBadge";
@@ -31,8 +31,8 @@ function SplitHeader({ split }: { split: TermOrSession }) {
   const hostName = useHosts((h) => (split.kind === "terminal" ? (h.profiles.find((p) => p.id === split.hostId)?.name ?? split.hostId) : ""));
   const multiHost = useMultiHost();
   const hostId = split.kind === "session" ? parseAgentKey(split.key).hostId : split.hostId;
-  // With several hosts the chip names the host (and opens its details), so the title doesn't.
-  const title = split.kind === "session" ? (agent?.name ?? "Session") : agent ? `${agent.name} · terminal` : multiHost ? "Terminal" : `Terminal · ${hostName}`;
+  // Its agent has a chip of its own, and with several hosts the host has one (that opens its details): the title names neither.
+  const title = split.kind === "session" ? (agent?.name ?? "Session") : agent || multiHost ? "Terminal" : `Terminal · ${hostName}`;
   const expand = () => {
     useUi.getState().setSplit(null);
     if (split.kind === "session") {
@@ -43,6 +43,7 @@ function SplitHeader({ split }: { split: TermOrSession }) {
   return (
     <SplitHeaderRow
       icon={split.kind === "terminal" ? <SquareTerminal className="size-4 text-mute" /> : agent && <StatusOrb status={COLUMN_STATUS[agent.column]} size={8} label={null} />}
+      agentKey={split.kind === "terminal" ? key : undefined}
       title={title}
       hostId={hostId}
       onExpand={expand}
@@ -92,6 +93,9 @@ export function SplitFrame({ children }: { children: ReactNode }) {
   const [ratio, setRatio] = useState(readRatio);
   const [dragging, setDragging] = useState(false);
   const frame = useRef<HTMLDivElement>(null);
+  const beside = useRef<HTMLDivElement>(null);
+  // A terminal beside takes the focus: closed again (Ctrl+\), the composer has it back.
+  useFocusReturn(split !== null, beside);
 
   const commit = (r: number) => {
     const v = Math.min(MAX, Math.max(MIN, r));
@@ -123,6 +127,7 @@ export function SplitFrame({ children }: { children: ReactNode }) {
       <AnimatePresence>
         {split && (
           <motion.div
+            ref={beside}
             key="split"
             className="flex min-h-0 min-w-0 flex-1"
             initial={{ opacity: 0, x: 40 }}

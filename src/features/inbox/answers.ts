@@ -1,4 +1,4 @@
-import type { Answer, AskStep, NeedsKind, NeedsOption, NeedsYou } from "@/core/gen";
+import type { Answer, AskInput, AskStep, NeedsKind, NeedsOption, NeedsYou } from "@/core/gen";
 
 /** Ids of the two synthetic options an option-less confirm gets. */
 const CONFIRM_ID = "__confirm";
@@ -85,6 +85,61 @@ export function askGoesOn(step: AskStep | undefined, answer: Partial<Answer>): b
   if (answer.back) return true;
   if (!step || answer.cancel || answer.finish || answer.decline || answer.chat) return false;
   return step.index + 1 < step.total;
+}
+
+/**
+ * `answer` with the note on a deck's card (`step.canNote`, hosts ≥ 0.10.3 with bridge 2.13.0) as it is `written` now,
+ * unless that is the one the host has: whichever way the card goes (a side, Skip, Undo, "send answers so far") takes it
+ * along; what ends the ask without its answers doesn't.
+ */
+export function withNote(step: AskStep | undefined, answer: Partial<Answer>, written: string): Partial<Answer> {
+  const note = written.trim();
+  if (!step?.canNote || answer.cancel || answer.decline || answer.chat || note === (step.note ?? "")) return answer;
+  return { ...answer, note };
+}
+
+/** How a text question's answer is typed. */
+export interface TextEntry {
+  /** Several lines (Ctrl+Enter submits), or one (Enter does). */
+  multiline: boolean;
+  /** It is said as well as typed: a microphone. Not a number, a date, an address, a password. */
+  spoken: boolean;
+  /** Shown as dots, and never kept as a draft. */
+  secret: boolean;
+  /** In the code font: a plain editor's text (a commit message, a file), and what has a form of its own. */
+  mono: boolean;
+  /** The keyboard a phone brings up. */
+  inputMode?: "decimal" | "email" | "url" | "tel";
+  placeholder: string;
+}
+
+/** `<input type>`s whose answer has a form of its own. The field stays a line of text: the bridge says what is wrong with an answer. */
+const TYPED: Record<string, { inputMode?: TextEntry["inputMode"]; placeholder?: string }> = {
+  number: { inputMode: "decimal" },
+  range: { inputMode: "decimal" },
+  date: { placeholder: "YYYY-MM-DD" },
+  "datetime-local": { placeholder: "YYYY-MM-DDThh:mm" },
+  month: { placeholder: "YYYY-MM" },
+  week: { placeholder: "YYYY-Www" },
+  time: { placeholder: "hh:mm" },
+  email: { inputMode: "email" },
+  url: { inputMode: "url" },
+  tel: { inputMode: "tel" },
+  color: { placeholder: "#rrggbb" },
+  password: {},
+};
+
+/** `step.input` (hosts ≥ 0.10.3 with bridge 2.13.0); without it (an older one, a plain editor) the answer is any text. */
+export function textEntry(input: AskInput | undefined): TextEntry {
+  const typed = input && TYPED[input.type];
+  return {
+    multiline: !input || input.type === "textarea",
+    spoken: !typed,
+    secret: input?.type === "password",
+    mono: !input || typed !== undefined,
+    ...(typed?.inputMode ? { inputMode: typed.inputMode } : {}),
+    placeholder: input?.placeholder ?? typed?.placeholder ?? "Type your answer…",
+  };
 }
 
 /** `1 answer`, `18 answers`. */

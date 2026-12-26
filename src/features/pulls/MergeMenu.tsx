@@ -18,6 +18,7 @@ import {
   cn,
   toast,
 } from "@/design";
+import { MergePin } from "@/features/review/merge";
 import { defaultMethod, forgeWords, mergeMethods, mergeOffer, methodWords } from "./model";
 
 type Pending = { method: MergeMethod; auto: boolean } | null;
@@ -115,6 +116,7 @@ export function MergeMenu({ hostId, setId, pr, repo, forge, mobile = false, onDo
                 <Button
                   variant="primary"
                   icon={<GitMerge />}
+                  autoFocus
                   onClick={() => {
                     const p = pending;
                     setPending(null);
@@ -127,10 +129,7 @@ export function MergeMenu({ hostId, setId, pr, repo, forge, mobile = false, onDo
             }
           >
             <div className="flex flex-col gap-3 text-sm text-mute">
-              <p>
-                <span className="font-semibold text-ink">{pr.title}</span> into <span className="font-mono text-ink-2">{pr.baseRef}</span>, at{" "}
-                <span className="font-mono text-ink-2">{pr.headOid.slice(0, 7)}</span>, the commit you see: {w.site} refuses the merge if the branch moved since.
-              </p>
+              <MergePin title={pr.title} base={pr.baseRef} head={pr.headOid} site={w.site} />
               {pending.auto && <p>{gitlab ? "GitLab merges it once its pipeline succeeds (and its approvals and threads let it)." : "GitHub merges it once its required checks and reviews pass (the repository must allow auto-merge)."}</p>}
               <label className="flex items-center gap-2.5 text-xs text-ink-2">
                 <Switch checked={deleteBranch || !!repo?.deleteBranchOnMerge} disabled={repo?.deleteBranchOnMerge} onCheckedChange={setDeleteBranch} label={`${deleteWords} after merging`} />

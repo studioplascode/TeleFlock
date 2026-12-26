@@ -2,14 +2,15 @@ import { create } from "zustand";
 import { core, getRoute, useSettings } from "@/core";
 import { deviceStorage } from "@/core/deviceStorage";
 import { coreStore } from "@/core/store/store";
-import { announce, isAndroid, isTauri } from "@/design";
+import { announce, dismissToast, isAndroid, isTauri, toast } from "@/design";
 import { APP_VERSION } from "@/features/updates/releaseNotes";
 import { worded } from "../catalog";
 import { openSetting } from "../links";
-import { SettingsSync, type SyncHosts, type SyncKind, type SyncView } from "./engine";
+import { SettingsSync, type SyncKind, type SyncView } from "./engine";
 import { SOURCES } from "./registry";
+import type { SyncHosts } from "./replica";
 
-/** Settings sync as the app shows it (`useSettingsSync`): off until the user turns it on, on this device alone. */
+/** Settings sync as the app shows it (`useSettingsSync`): off until the user turns it on, or one of their hosts has what their other devices share. */
 export type SettingsSyncView = SyncView;
 
 /** Android and iOS, the app or a browser: such a device never takes a computer's settings, nor the other way round. */
@@ -22,6 +23,8 @@ function kindHere(): SyncKind {
 
 export const useSettingsSync = create<SettingsSyncView>(() => ({
   on: false,
+  shared: false,
+  own: false,
   kind: kindHere(),
   hostId: null,
   hostName: null,
@@ -34,6 +37,8 @@ export const useSettingsSync = create<SettingsSyncView>(() => ({
 }));
 
 const hosts: SyncHosts = {
+  // A simulated host keeps nothing for a real app.
+  list: () => coreStore.getState().profiles.flatMap((p) => (p.kind !== "demo" || core.backend === "demo" ? [p.id] : [])),
   phase(hostId) {
     const { profiles, profilesLoaded, status } = coreStore.getState();
     if (!profilesLoaded) return null;
@@ -45,6 +50,7 @@ const hosts: SyncHosts = {
   get: (hostId, p) => core.host(hostId).call("host.clientSettings", p),
   put: (hostId, p) => core.host(hostId).call("host.clientSettingsPut", p),
   forget: (hostId, p) => core.host(hostId).call("host.clientSettingsForget", p),
+  leave: (hostId, p) => core.host(hostId).call("host.clientSettingsLeave", p),
   subscribe: (changed) =>
     coreStore.subscribe((s, prev) => {
       // Agents change hosts' states many times a second: only the few facts sync looks at count.
@@ -55,6 +61,15 @@ const hosts: SyncHosts = {
 
 /** The demo keeps its own: it never touches what a real app on this page's address remembers. */
 const storageKey = () => (core.backend === "demo" ? "tf.demo.settingsSync" : "tf.settingsSync");
+
+/** Settings → Sync is open: what happened shows there by itself. */
+function onItsPage(): boolean {
+  const route = getRoute();
+  return route.name === "settings" && route.page === "sync";
+}
+
+/** The toast that says this device joined by itself. */
+let joinedToast: number | null = null;
 
 export const settingsSync = new SettingsSync({
   sources: SOURCES,
@@ -74,20 +89,42 @@ export const settingsSync = new SettingsSync({
   },
   kind: kindHere,
   device: () => useSettings.getState().deviceName,
+  newId: () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) => b.toString(16).padStart(2, "0")).join(""),
   now: () => Date.now(),
   after(ms, fn) {
     const t = setTimeout(fn, ms);
     return () => clearTimeout(t);
   },
-  show: (view) => useSettingsSync.setState(view),
-  lost(why) {
-    // The page says it itself.
-    const route = getRoute();
-    if (route.name === "settings" && route.page === "sync") return;
+  show(view) {
+    useSettingsSync.setState(view);
+    if (view.on || joinedToast === null) return;
+    dismissToast(joinedToast);
+    joinedToast = null;
+  },
+  lost(why, shares) {
+    if (onItsPage()) return;
     announce({
-      title: "Settings sync is off",
-      description: `${why}. ${worded("This {device} keeps its settings.", kindHere() === "mobile")}`,
+      title: shares ? "Some settings no longer sync" : "Settings sync is off",
+      description: `${why}. ${shares ? "Your words, templates and defaults still sync with all your devices." : worded("This {device} keeps its settings.", kindHere() === "mobile")}`,
       action: { label: "Open settings", onClick: () => openSetting("syncSettings") },
+    });
+  },
+  joined(hostId) {
+    if (onItsPage()) return;
+    // On a phone too, unlike the app's other news (`announce`): nobody was asked, and what they wrote goes to that host from now on.
+    joinedToast = toast({
+      title: "Your words, templates and defaults now sync",
+      description: `With your other devices, through ${hosts.name(hostId) ?? "your host"}.`,
+      action: { label: "Settings", onClick: () => openSetting("syncSettings") },
+      duration: 12_000,
+    });
+  },
+  stayedOff(hostId) {
+    if (onItsPage()) return;
+    announce({
+      title: "Your other devices now sync",
+      description: `Their words, templates and defaults, through ${hosts.name(hostId) ?? "your host"}. ${worded("Sync was off on this {device}, so it keeps its own.", kindHere() === "mobile")}`,
+      action: { label: "Settings", onClick: () => openSetting("syncSettings") },
     });
   },
 });

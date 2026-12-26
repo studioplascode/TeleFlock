@@ -28,7 +28,8 @@ import {
   watchValue,
   wrappedRows,
 } from "./shellScript";
-import { bashFacts, soleCommand } from "./toolCommands";
+import { CallFacts } from "./JobLinks";
+import { callFacts, soleCommand } from "./toolCommands";
 
 /** Rows past the fold a script shows rather than fold (CodeBlock's FOLD_SLACK). */
 const FOLD_SLACK = 4;
@@ -332,24 +333,23 @@ function ScriptFooter({ item, view }: { item: ToolItem; view: BashView }) {
   const now = useNow(live && frozenAt === undefined ? 1000 : null);
   const timeoutS = view.timeoutS ?? undefined;
   const text = footerText(live ? liveElapsed((frozenAt ?? now) - item.at) : (item.durationMs ?? undefined), timeoutS);
-  const facts = bashFacts(view);
-  if (!text && facts.length === 0) return null;
+  const facts = callFacts(item);
+  if (!text && !facts.access && facts.jobs.length === 0) return null;
   return (
-    <div data-find-skip className={cn("flex items-center gap-1.5 border-t border-line px-3 py-1 font-mono text-2xs text-mute-2 tabular max-md:px-2.5", view.timedOut && "text-warn")}>
-      {text && (
-        <>
-          <Timer className="size-3 shrink-0" aria-hidden />
-          <span className="sr-only">{timeoutS ? "Run time / timeout:" : "Run time:"}</span>
-          {text}
-        </>
-      )}
-      {view.timedOut && <span className="font-sans font-semibold">· timed out</span>}
-      {facts.map((f, i) => (
-        <span key={f} className="font-sans">
-          {text || i > 0 ? "· " : ""}
-          {f}
-        </span>
-      ))}
+    <div data-find-skip className="flex flex-wrap items-center gap-x-1.5 border-t border-line px-3 py-1 text-2xs text-mute-2 max-md:px-2.5">
+      <CallFacts
+        item={item}
+        lead={
+          text && (
+            <span className={cn("flex items-center gap-1.5 font-mono tabular", view.timedOut && "text-warn")}>
+              <Timer className="size-3 shrink-0" aria-hidden />
+              <span className="sr-only">{timeoutS ? "Run time / timeout:" : "Run time:"}</span>
+              {text}
+              {view.timedOut && <span className="font-sans font-semibold">· timed out</span>}
+            </span>
+          )
+        }
+      />
     </div>
   );
 }

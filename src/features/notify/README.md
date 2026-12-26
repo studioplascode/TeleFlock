@@ -44,8 +44,12 @@ shows nothing on phones either.
 | `alert` | Meaning | UI |
 |---|---|---|
 | absent | host before 0.7.0, or routing off | toast, haptic, chime as before |
-| `false` | the host routed it to another device in use | listed in the bell and inbox (the store does that), **no** toast, haptic or chime; open toasts of that agent stay |
-| `true` (same id again) | the host escalated it to this device | toast, haptic and chime now; it replaces that agent's open toast like any newer notification |
+| `false` | the host routed it to another device in use, or it came while this device was not connected (hosts ≥ 0.10.3) | listed in the bell and inbox (the store does that), **no** toast, haptic or chime; open toasts of that agent stay |
+| `true` (same id again) | the host escalated it to this device, or no device had heard of it | toast, haptic and chime now; it replaces that agent's open toast like any newer notification |
+
+Of several questions the host sends after the fact at once (a phone that connects, several that went unseen for as
+long), only the first comes with `alert: true`; the core posts the others to the system without a sound (architecture
+§3.21 "One ring").
 
 **While TeleFlock is in front** (apps ≥ 0.10.1) the system gets no notification: the toast in the
 window is the alert, and the event says so with `inApp: true`. In front means the page's last
@@ -56,6 +60,12 @@ reached the system carries `inApp`: a kind switched off, a muted agent or `alert
 The chime then is TeleFlock's own (`chimes` in `chime.ts`: Sound on, outside quiet hours); on a phone
 there is only the haptic, since a chime would ignore the silent switch. Settings' Test button always
 posts to the system.
+
+**A reply that wasn't sent** (apps ≥ 0.10.3). A reply typed into a computer's system notification can fail: the
+host is away, the question was answered meanwhile. The core then posts "Not sent to ana: ‹reason›", listed here
+like any other, and hands the text over as `AppEvent` `keepReply`: it goes into that agent's composer, below what
+is typed there (`keepReply.ts`), once, although the shell may hand it over twice. Never a password or a secret: their
+notifications have no reply field, and the core hands none over.
 
 ## Presented documents (`presented`, apps and hosts ≥ 0.9.1)
 
@@ -139,6 +149,7 @@ version now and then ("Put the latest test results in a report…"): each live `
 |---|---|
 | `usePresenceReporter.ts`, `presence.ts` | presence reporting and its pure tracker |
 | `useNotifyBridge.ts` | core events into the UI: arriving, settled and opened notifications, agents that moved or left |
+| `keepReply.ts` | a reply that wasn't sent, into its agent's composer |
 | `toasts.ts` | `showNotification`: whether an arriving notification pops up here, and its toast, haptic and chime |
 | `openNotification.ts` | opening a notification (bell, Inbox, a toast's Open): the host page it names (`open:idleShells`, `open:decisions`), the presented document it names in its agent's session (`open:presented/…`, `openPresented`), else its agent; one of the host's own (no agent, such as "Closed 3 idle shells") is read then, here and on the other devices (`app.notifyRead` with `agentId: ""`: every host-level one of that host), since no session view ever reads it |
 | `presented.ts` | the document a notification names (`notificationDocument`) and reading a document's notifications once it is shown (`readPresentedNotifications`) |

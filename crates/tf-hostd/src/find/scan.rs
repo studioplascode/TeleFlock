@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use serde_json::Value;
+use tf_collab::replica::{readable_summary, BTW_INJECT, COMPACTION_MARKER, HANDOFF};
 use tf_proto::{Millis, SearchSnippet, SearchStop, SnippetKind};
 
 use super::text::{snippet, strip_ansi, Needle, Prefilter};
@@ -147,7 +148,11 @@ pub fn entry_parts<'a>(entry: &'a Value, f: &mut dyn FnMut(Part<'a>)) {
                         let row_id = t.map(|t| format!("a{t}.{i}"));
                         match blk.get("type").and_then(Value::as_str) {
                             Some("text") => text_part(f, SnippetKind::Assistant, blk.get("text"), None, row_id, t),
-                            Some("thinking") => text_part(f, SnippetKind::Thinking, blk.get("thinking"), None, row_id, t),
+                            // Claude's narration between tool calls is a thought to the API and part of the answer to the reader.
+                            Some("thinking") => {
+                                let kind = if blk.get("narration") == Some(&Value::Bool(true)) { SnippetKind::Assistant } else { SnippetKind::Thinking };
+                                text_part(f, kind, blk.get("thinking"), None, row_id, t);
+                            }
                             Some("toolCall") => {
                                 let tool = blk.get("name").and_then(Value::as_str);
                                 let row_id = blk.get("id").and_then(Value::as_str).map(|id| format!("t:{id}"));
@@ -185,19 +190,24 @@ pub fn entry_parts<'a>(entry: &'a Value, f: &mut dyn FnMut(Part<'a>)) {
         }
         Some("custom_message") => {
             let custom = entry.get("customType").and_then(Value::as_str);
-            if custom == Some("image-attachment") {
+            if matches!(custom, Some("image-attachment" | COMPACTION_MARKER)) {
                 return;
             }
-            let kind = if custom == Some("collab-prompt") { SnippetKind::User } else { SnippetKind::Other };
+            let kind = match custom {
+                Some("collab-prompt" | BTW_INJECT) => SnippetKind::User,
+                Some(HANDOFF) => SnippetKind::Summary,
+                _ => SnippetKind::Other,
+            };
             let text = content_text(entry.get("content"));
             if !text.is_empty() {
                 f(Part { kind, text: Cow::Owned(text), tool: None, row_id: at_entry.map(|t| format!("u{t}")), at: at_entry });
             }
         }
         Some("compaction" | "branch_summary") => {
-            let id = entry.get("id").and_then(Value::as_str).map(|id| format!("c{id}"));
-            let summary = entry.get("summary").filter(|s| s.as_str().is_some_and(|s| !s.is_empty())).or_else(|| entry.get("shortSummary"));
-            text_part(f, SnippetKind::Summary, summary, None, id, at_entry);
+            if let Some(summary) = readable_summary(entry) {
+                let row_id = entry.get("id").and_then(Value::as_str).map(|id| format!("c{id}"));
+                f(Part { kind: SnippetKind::Summary, text: Cow::Borrowed(summary), tool: None, row_id, at: at_entry });
+            }
         }
         _ => {}
     }
@@ -321,6 +331,38 @@ pub(crate) mod tests {
         let mut ids = Vec::new();
         entry_parts(&entry, &mut |p| ids.push(p.row_id));
         assert_eq!(ids, [Some("ck1".to_owned())]);
+    }
+
+    #[test]
+    fn what_the_user_sent_on_from_a_side_answer_is_a_prompt() {
+        let kind = |custom: &str| {
+            let entry = json!({ "type": "custom_message", "id": "e1", "customType": custom, "content": "Also fix the logout.", "display": true, "timestamp": "2026-12-25T13:03:29.902Z" });
+            let mut kinds = Vec::new();
+            entry_parts(&entry, &mut |p| kinds.push(p.kind));
+            kinds
+        };
+        assert_eq!((kind("btw-inject"), kind("async-result")), (vec![SnippetKind::User], vec![SnippetKind::Other]));
+    }
+
+    /// What a compaction left for people to read, and what Claude said between two calls: as their
+    /// rows show them, for a file read now and for the index (which reads a line lean).
+    #[test]
+    fn summaries_and_narration_are_what_their_rows_show() {
+        let parts = |entry: Value| {
+            let mut parts = Vec::new();
+            entry_parts(&entry, &mut |p| parts.push((p.kind, p.text.into_owned())));
+            let docs: Vec<_> = crate::find::index::docs::line_docs(entry.to_string().as_bytes(), false).into_iter().map(|d| (d.kind, d.text)).collect();
+            assert_eq!(docs, parts, "the index has the same");
+            parts
+        };
+        let compaction = |method: &str, summary: &str| parts(json!({ "type": "compaction", "id": "k1", "timestamp": "2026-10-20T10:05:00.000Z", "method": method, "summary": summary, "shortSummary": "Remote compaction" }));
+        assert_eq!(compaction("remote", "## Goal\nKeep the login"), [(SnippetKind::Summary, "## Goal\nKeep the login".to_owned())]);
+        assert_eq!(compaction("remote", "Remote compaction preserved provider-native history for this session."), []);
+        assert_eq!(compaction("snapcompact", "Resume prior conversation. Earlier turns archived under HISTORY below."), []);
+        let message = |custom: &str| parts(json!({ "type": "custom_message", "id": "e1", "customType": custom, "content": "Go on from here.", "display": true, "timestamp": "2026-12-25T13:03:29.902Z" }));
+        assert_eq!((message("handoff"), message("idle-compaction-marker")), (vec![(SnippetKind::Summary, "Go on from here.".to_owned())], vec![]));
+        let said = |narration: bool| parts(json!({ "type": "message", "id": "e2", "message": { "role": "assistant", "timestamp": 1, "content": [{ "type": "thinking", "thinking": "I'll move the lock.", "narration": narration }] } }))[0].0;
+        assert_eq!((said(true), said(false)), (SnippetKind::Assistant, SnippetKind::Thinking));
     }
 
     #[test]

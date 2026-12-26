@@ -1,6 +1,7 @@
-//! How long the model thought over the parts of a reply: the same number live, rebuilt from the
+//! The thoughts of a reply. How long the model took for each: the same number live, rebuilt from the
 //! session file with the notes tf-hostd kept, and, as far as omp wrote it down, from the file alone
-//! (a parked session, a subagent's transcript).
+//! (a parked session, a subagent's transcript). What it says a thought is about, and what comes as
+//! a thought but is said to the user.
 
 use serde_json::{json, Value};
 use tf_proto::*;
@@ -200,6 +201,56 @@ fn a_reply_that_starts_over_is_followed_from_its_start() {
     assert_eq!(live.thinking(22_000), (false, None), "it writes");
     let row = live.rows().pop();
     assert!(matches!(&row, Some(TranscriptItem::Assistant(a)) if a.streaming && a.text == "Drop the"), "{row:?}");
+}
+
+/// With omp's `thinkingTitles` the provider writes short titles in place of a summary: the newest
+/// one is what the model is at.
+#[test]
+fn a_titled_thought_says_what_it_is_about() {
+    let titled = |t: &str| json!({ "type": "thinking", "thinking": t, "thinkingSignature": "sig", "titles": true });
+    let line = |live: &Live| live.r.liveness(T0 + 5_000).line;
+    let mut live = Live::new();
+    live.part(900, "thinking_start", 0, &[titled("")]);
+    assert_eq!((thought(&live, 0).title, line(&live).as_deref()), (None, Some("Thinking…")));
+    live.part(1_000, "thinking_delta", 0, &[titled("Reading the failing test")]);
+    assert_eq!((thought(&live, 0).title.as_deref(), line(&live).as_deref()), (Some("Reading the failing test"), Some("Reading the failing test")));
+    live.part(3_000, "thinking_delta", 0, &[titled("Reading the failing test\nTracing the race in the pool\n")]);
+    let row = thought(&live, 0);
+    assert_eq!((row.title.as_deref(), row.text.as_str()), (Some("Tracing the race in the pool"), "Reading the failing test\nTracing the race in the pool\n"));
+    let content = [titled("Reading the failing test\nTracing the race in the pool\n"), text("It reads too early.")];
+    live.part(8_000, "text_delta", 1, &content);
+    assert_eq!(line(&live).as_deref(), Some("It reads too early."));
+    let msg = reply(&content, json!({ "ttft": 900, "duration": 8_500 }));
+    live.event(8_510, json!({ "type": "message_end", "message": msg }));
+    assert_eq!(from_file(&msg).iter().map(|i| if let TranscriptItem::Thinking(t) = i { t.title.clone() } else { None }).collect::<Vec<_>>(), [Some("Tracing the race in the pool".into()), None]);
+    // A summary's last line is no title.
+    assert!(matches!(&from_file(&reply(&[thinking("Hm.\nIt reads too early.", None)], json!({})))[0], TranscriptItem::Thinking(t) if t.title.is_none()));
+}
+
+/// Claude's narration between its tool calls comes as a thought; omp knows it from the signature
+/// that ends it and shows it as the answer.
+#[test]
+fn what_claude_tells_the_user_between_calls_is_no_thought() {
+    let said = "The lock is held across the call, so I'll move it.";
+    let call = json!({ "type": "toolCall", "id": "c1", "name": "bash", "arguments": { "command": "ls" } });
+    let narration = json!({ "type": "thinking", "thinking": said, "thinkingSignature": "sig", "narration": true });
+    let mut live = Live::new();
+    live.part(1_000, "thinking_delta", 0, &[thinking("The lock is held", None)]);
+    assert!(matches!(&live.rows()[0], TranscriptItem::Thinking(_)));
+    live.part(2_000, "thinking_end", 0, std::slice::from_ref(&narration));
+    let row = live.rows().remove(0);
+    assert!(matches!(&row, TranscriptItem::Assistant(a) if a.text == said && !a.streaming && a.id == format!("a{T0}.0")), "{row:?}");
+    let content = [narration.clone(), call];
+    live.part(2_050, "toolcall_end", 1, &content);
+    assert_eq!(live.r.liveness(T0 + 2_100).line.as_deref(), Some(said), "what the agent said last");
+    let msg = reply(&content, json!({ "stopReason": "toolUse" }));
+    live.event(2_100, json!({ "type": "message_end", "message": msg }));
+    assert_eq!(from_file(&msg)[0], live.rows()[0]);
+
+    // One that failed after it carries its error, as after any other words.
+    let failed = reply(&[narration], json!({ "stopReason": "error", "errorMessage": "529 Overloaded" }));
+    let rows = from_file(&failed);
+    assert!(matches!(&rows[..], [TranscriptItem::Assistant(a)] if a.error.as_deref() == Some("529 Overloaded") && a.text == said), "{rows:?}");
 }
 
 /// The provider refused the request at first: the waits between its attempts are no thinking.

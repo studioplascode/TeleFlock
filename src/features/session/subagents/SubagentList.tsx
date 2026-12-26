@@ -8,7 +8,7 @@ import { usePeekRow } from "@/features/peek/store";
 import { sessionScope, type SubMarks, subMarksOf, useInspectorCards } from "../inspector/cards";
 import { useSessionUi } from "../state";
 import { completedSummary, groupSubagents, opensByDefault, type SubagentNode, tallyTotal } from "./grouping";
-import { RollupText, SubagentCard } from "./Subagents";
+import { RollupText, SubagentRow } from "./Subagents";
 
 /**
  * The session's subagents as the Subagents panel shows them (sidebar and the phone's Agents tab): a
@@ -65,7 +65,7 @@ function SubagentBranch({ node, agentKey, scope, marks }: { node: SubagentNode; 
   return (
     <div className="flex min-w-0 flex-col">
       <div className="min-w-0" {...peek}>
-        <SubagentCard sub={node.sub} label={node.label} note={node.orphanOf && `from ${node.orphanOf}`} dense onOpen={() => useSessionUi.getState().openSubagent(agentKey, id)} />
+        <SubagentRow sub={node.sub} label={node.label} note={node.orphanOf && `from ${node.orphanOf}`} onOpen={() => useSessionUi.getState().openSubagent(agentKey, id)} />
       </div>
       {node.children.length > 0 && (
         // The rail starts under the row's status orb.

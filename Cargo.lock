@@ -6115,6 +6115,7 @@ dependencies = [
  "tf-transport",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "url",
  "webpki-roots",
  "windows-sys 0.61.2",
  "zip",

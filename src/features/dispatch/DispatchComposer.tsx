@@ -32,6 +32,7 @@ import {
   toast,
   useStepFit,
 } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { AgentRolesSection, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
 import { launchMainText, overridesSummary, selectorLabel } from "@/features/agentRoles/roles";
 import { hostTakesRoleModel, mainRoles, mainSelector, ROLE_MODEL_MIN_HOSTD, roleName, roleOf, thinkingChoices } from "@/features/agentRoles/mainModel";
@@ -60,7 +61,7 @@ import { type DispatchIssue, dispatchIssue } from "./issues";
 import { type FirstCommand, firstCommand, NEW_AGENT_OFFER, useNewAgentCommands } from "./commands";
 import { MAX_TASK_IMAGES } from "./images";
 import { type DispatchOptions, suggestDispatchName } from "./store";
-import { commandTask, prefetchKey, rambleAbout } from "./thread";
+import { commandTask, prefetchKey } from "./thread";
 import { dispatchTools, hasMenu, menuLabel, shortChars } from "./toolPlan";
 
 const DEFAULT = "default";
@@ -105,7 +106,7 @@ export interface DispatchComposerProps {
   hostId?: string;
   /** The thread's repository or folder: with AI naming on, the task's name is fetched while the user pauses typing. */
   repo?: string | null;
-  /** `repo` is a folder that is no repository (Rambler hears it as a folder). */
+  /** `repo` is a folder that is no repository. */
   folder?: boolean;
   /** Draft key of the task text, images and files (per target + repo), so an unsent task survives navigation (text and images: reloads too). */
   draftKey: string;
@@ -184,10 +185,9 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   useImperativeHandle(ref, () => ({ focus: () => ta.current?.focus(), text: () => latest.current }), []);
   const disabled = !!disabledReason;
   // Dictation, tidied into a task by a model on the target host when Rambler is on (Settings → Dictation).
-  const about = rambleAbout(repo, folder);
-  // The repository's words (its files and changes) bias the speech recognizer and go to Rambler.
-  const target = hostId && repo && about ? { hostId, cwd: repo } : undefined;
-  const ramble = useRamblerDictation({ ...(hostId ? { hostId } : {}), ...(about ? { about } : {}), ...(target ? { target } : {}), text, setText, field: ta, mobile, box: draftKey });
+  // The repository's words (its files and changes) bias the speech recognizer and go to Rambler, with what it is in short.
+  const target = hostId && repo && !isChatRepo(repo) ? { hostId, cwd: repo } : undefined;
+  const ramble = useRamblerDictation({ ...(hostId ? { hostId } : {}), ...(target ? { target } : {}), text, setText, field: ta, mobile, box: draftKey });
   const dictation = ramble.dictation;
   const canSend = !disabled && (!!text.trim() || images.length > 0 || uploads.length > 0);
   const pill = useModelPill(hostId, options);
@@ -445,6 +445,7 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
         aria-label="Task"
         disabled={disabled}
         autoFocus={!mobile && !disabled}
+        data-focus-home={(!mobile && !disabled) || undefined}
         // Phone: Enter is a newline (the button dispatches; Ctrl/Meta+Enter from a hardware keyboard), so the keyboard shows a return key.
         enterKeyHint={mobile ? "enter" : undefined}
         maxHeight={mobile ? 140 : 240}
@@ -735,7 +736,7 @@ function OptionsPopover({
         disabled: !can,
       });
     }
-    for (const m of models) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider });
+    for (const m of models) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) });
     if (options.model !== DEFAULT && !opts.some((o) => o.value === options.model)) opts.push({ value: options.model, label: options.model });
     return opts;
   }, [models, hostRoles, options.roleModels, options.model, takesRoles, demo, catalog?.preset]);

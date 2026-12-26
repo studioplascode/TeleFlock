@@ -147,11 +147,13 @@ wire_struct! {
         #[serde(default)]
         pub cross_repo: bool,
         /// Its head's checks (GitLab: its head pipeline's jobs). Absent: none, or not read
-        /// (a GitLab merge request without `detail`).
+        /// (`detailed`).
         pub checks: Option<ChecksSummary>,
-        /// Absent: no review asked for or given yet, or not read (GitLab without `detail`).
+        /// Absent: no review asked for or given yet, or not read (`detailed`).
         pub review: Option<ForgeReview>,
-        /// Checks and review were read (always on GitHub; on GitLab with `detail`).
+        /// Everything its hover card shows was read: the description's start, a pull or merge
+        /// request's checks and review. Not so in GitHub's rows of `forge.items` (hosts ≥ 0.10.3)
+        /// and for a GitLab merge request without `detail`.
         #[serde(default)]
         pub detailed: bool,
     }
@@ -202,6 +204,10 @@ wire_struct! {
         pub kind: Option<ForgeItemKind>,
         /// At most this many (default 30, at most [`ITEMS_PER_CALL`]).
         pub limit: Option<u32>,
+        /// The app takes the last list the host has while it reads a newer one (`refreshing`), and
+        /// waits up to this long (ms, ≤ 20 000) for that one. Absent (apps before 0.10.3): the
+        /// answer waits for a list under 30 s old. Older hosts ignore it and always wait.
+        pub wait_ms: Option<u32>,
     }
 }
 
@@ -211,6 +217,10 @@ wire_struct! {
         /// Open ones, the latest updated first; a number asked for comes first, whatever its state.
         #[serde(default)]
         pub items: Vec<ForgeItem>,
+        /// This is the last list; the host reads a newer one now (only for an ask with `waitMs`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub refreshing: bool,
     }
 }
 

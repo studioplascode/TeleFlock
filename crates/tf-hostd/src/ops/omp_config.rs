@@ -726,7 +726,7 @@ async fn set(omp: &Omp, changes: &[OmpSettingChange]) -> Result<OmpSettings, Api
     };
     drop_values();
     if changes.iter().any(|c| c.key == "modelRoles") {
-        crate::ops::host::invalidate_models().await;
+        crate::ops::host::invalidate_models();
     }
     if let Err(e) = written {
         // Earlier changes of the batch may have landed: TeleFlock's recommendations look again.
@@ -834,7 +834,7 @@ impl OmpAt {
         drop_values();
         crate::ops::omp_recommend::nudge();
         if changes.iter().any(|c| c.key == "modelRoles") {
-            crate::ops::host::invalidate_models().await;
+            crate::ops::host::invalidate_models();
         }
         out
     }

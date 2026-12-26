@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { type NamePart, nameFit, readableWidth, type TitlePart, titleFit } from "./headerFit";
 
-const ALL_NAME: ReadonlySet<NamePart> = new Set(["esc", "server", "words", "turn", "heartbeat", "costWord", "cost", "pill"]);
+const ALL_NAME: ReadonlySet<NamePart> = new Set(["esc", "server", "words", "turn", "heartbeat", "costWord", "finishWords", "cost", "pill"]);
 const ALL_TITLE: ReadonlySet<TitlePart> = new Set(["pane", "repo", "radarWords", "radar", "host"]);
 
 /** The parts gone at each step, in the order they went. */
@@ -16,12 +16,13 @@ describe("beside the name", () => {
     expect([...nameFit(0, ALL_NAME, false).shown].sort()).toEqual([...ALL_NAME].sort());
   });
 
-  test("hints and words go first, then the heartbeat and the turn's clock, then the cost, the state pill last", () => {
-    expect(goneOrder((s) => nameFit(s, ALL_NAME, false), ALL_NAME)).toEqual(["esc", "server", "words", "heartbeat", "turn", "costWord", "cost", "pill"]);
+  test("hints and words go first, then the heartbeat and the turn's clock, Mark done's words, the cost, the state pill last", () => {
+    expect(goneOrder((s) => nameFit(s, ALL_NAME, false), ALL_NAME)).toEqual(["esc", "server", "words", "heartbeat", "turn", "costWord", "finishWords", "cost", "pill"]);
   });
 
   test("while a turn runs the pill goes before the cost: the Stop button says it runs", () => {
-    expect(goneOrder((s) => nameFit(s, ALL_NAME, true), ALL_NAME)).toEqual(["esc", "server", "words", "heartbeat", "turn", "costWord", "pill", "cost"]);
+    const running = new Set([...ALL_NAME].filter((p) => p !== "finishWords"));
+    expect(goneOrder((s) => nameFit(s, running, true), running)).toEqual(["esc", "server", "words", "heartbeat", "turn", "costWord", "pill", "cost"]);
   });
 
   test("steps exist only for what the header has: a split's compact header without cost or turn", () => {

@@ -10,6 +10,7 @@ import { connAction } from "@/features/hosts/ConnStatusCard";
 import { AlertsPage } from "@/features/notify/HostAlerts";
 import { PrFeedbackPage } from "@/features/prFeedback/PrFeedbackSettings";
 import { MobileHeader } from "@/features/shell/MobileHeader";
+import { PageScroll } from "@/features/shell/PageScroll";
 import { PHASE_TEXT, phaseBusy } from "@/features/shell/status";
 import { AgentsPage } from "./AgentsPage";
 import { AppearancePage } from "./Appearance";
@@ -20,7 +21,7 @@ import { useSettingsDevice } from "./device";
 import { HostScope, hostHas, useHostScope, useSettingsHost } from "./host";
 import { NewAgentsPage } from "./NewAgentsPage";
 import { NotificationsPage } from "./NotificationsPage";
-import { OpenRow, pageSyncs, Section } from "./parts";
+import { OpenRow, pageReach, Section } from "./parts";
 import { HostPicker, SettingsIndex, useDeviceScope, useGroupName } from "./SettingsIndex";
 import { ShortcutsPage } from "./ShortcutsPage";
 import { SettingsSyncRows, useSettingsSync } from "./sync";
@@ -79,6 +80,7 @@ function Columns({ page }: { page?: SettingsPage }) {
   const box = useRef<HTMLDivElement>(null);
   const wide = useMinWidth(box, 640);
   const shown = page ?? (wide ? "appearance" : undefined);
+  const id = `settings:${shown ?? "list"}`;
   return (
     <div ref={box} className="flex h-full min-h-0">
       {wide && (
@@ -86,7 +88,7 @@ function Columns({ page }: { page?: SettingsPage }) {
           <SettingsIndex current={shown} roomy={false} />
         </aside>
       )}
-      <div key={shown ?? "list"} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
+      <PageScroll key={id} page={id}>
         <motion.div initial={{ opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={spring.smooth} className={cn("mx-auto w-full max-w-[780px]", wide ? "px-8 pt-7 pb-14" : "px-5 pt-5 pb-10")}>
           {!wide && shown && (
             <Button size="sm" variant="ghost" icon={<ChevronLeft />} className="mb-3 -ml-2" onClick={() => navigate({ name: "settings" })}>
@@ -95,7 +97,7 @@ function Columns({ page }: { page?: SettingsPage }) {
           )}
           {shown ? <Page page={shown} narrow={!wide} /> : <SettingsIndex roomy />}
         </motion.div>
-      </div>
+      </PageScroll>
     </div>
   );
 }
@@ -124,12 +126,12 @@ function Page({ page, narrow }: { page: SettingsPage; narrow: boolean }) {
 /** Whose settings a page shows and where they are kept, in words. */
 function Scope({ page }: { page: SettingsPage }) {
   const host = useSettingsHost();
-  const deviceScope = useDeviceScope();
-  const synced = useSettingsSync((s) => s.on) && (page === "sync" || pageSyncs(page));
+  const synced = useSettingsSync((s) => (page === "sync" ? s.on : pageReach(page, s) !== null));
+  const deviceScope = useDeviceScope(page === "sync" ? undefined : page);
   const [icon, text] =
     PAGES[page].group === "host"
       ? [<Server key="host" />, `Saved on ${host?.name ?? "the host"} for all devices and agents`]
-      : [synced ? <CloudSync key="sync" /> : isAndroid ? <Smartphone key="phone" /> : <Monitor key="computer" />, synced ? deviceScope : worded("Saved on this {device}")];
+      : [synced ? <CloudSync key="sync" /> : isAndroid ? <Smartphone key="phone" /> : <Monitor key="computer" />, deviceScope];
   return (
     <span className="inline-flex max-w-full items-center gap-1.5 self-start rounded-full bg-ink/6 py-1 pr-3 pl-2.5 text-xs font-bold text-ink-2 shadow-hairline [&>svg]:size-3.5 [&>svg]:shrink-0 [&>svg]:text-accent-hi">
       {icon}

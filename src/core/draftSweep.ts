@@ -14,12 +14,18 @@ export function answerDraftKey(agentKey: string, requestId: string, field: strin
   return draftKey(ANSWER_SCOPE, agentKey, requestId, field);
 }
 
+/** The question has its answer: what was written for it is no draft any more. */
+export function clearAnswerDrafts(agentKey: string, requestId: string): void {
+  const its = answerDraftKey(agentKey, requestId, "");
+  drafts.clearWhere((key) => key.startsWith(its));
+}
+
 /** Recently typed answers are kept even if the host has not reported their request yet. */
 const GRACE_MS = 30_000;
 
 /**
  * Answer drafts whose request is gone: the agent's online host lists the agent without that
- * pending request (answered elsewhere, cancelled) or no longer lists the agent at all.
+ * pending request or closing question (answered elsewhere, cancelled) or no longer lists the agent at all.
  */
 export function staleAnswerDrafts(s: Pick<CoreState, "agents" | "hosts" | "status">, entries: Record<string, { at: number }>, now: number): string[] {
   const stale: string[] = [];
@@ -28,7 +34,8 @@ export function staleAnswerDrafts(s: Pick<CoreState, "agents" | "hosts" | "statu
     if (scope !== ANSWER_SCOPE || !agentKey || now - e.at < GRACE_MS) continue;
     const { hostId } = parseAgentKey(agentKey);
     if (s.status[hostId]?.phase !== "online" || !s.hosts[hostId]) continue;
-    if (s.agents[agentKey]?.needs?.requestId !== requestId) stale.push(key);
+    const a = s.agents[agentKey];
+    if (a?.needs?.requestId !== requestId && a?.replies?.ask.requestId !== requestId) stale.push(key);
   }
   return stale;
 }

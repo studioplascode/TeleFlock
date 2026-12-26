@@ -22,4 +22,10 @@ kind?: ForgeItemKind,
 /**
  * At most this many (default 30, at most [`ITEMS_PER_CALL`]).
  */
-limit?: number, };
+limit?: number, 
+/**
+ * The app takes the last list the host has while it reads a newer one (`refreshing`), and
+ * waits up to this long (ms, ≤ 20 000) for that one. Absent (apps before 0.10.3): the
+ * answer waits for a list under 30 s old. Older hosts ignore it and always wait.
+ */
+waitMs?: number, };

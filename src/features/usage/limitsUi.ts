@@ -1,6 +1,8 @@
-import { describePace, type WindowPace } from "@/core";
-import type { LimitWindow, ModelAccess } from "@/core/gen";
+import { describePace, formatPct, type WindowPace } from "@/core";
+import type { LimitAccount, LimitWindow, ModelAccess } from "@/core/gen";
 import type { Status } from "@/design";
+import { formatUsd } from "@/design/lib/format";
+import { providerName } from "@/features/accounts/providers";
 
 /**
  * How subscription accounts and their quota windows read wherever the app lists them (Accounts,
@@ -19,19 +21,33 @@ export function modelAccessLines(models: ModelAccess[] | undefined): { text: str
     .map((m) => ({ text: m.denied ? `No access to ${m.model}` : `Serves ${m.model}`, denied: m.denied, model: m.model }));
 }
 
-/** Display names of omp provider ids that report subscription limits. */
-export const PROVIDER_NAMES: Record<string, string> = {
-  anthropic: "Claude",
-  "openai-codex": "ChatGPT · Codex",
-  "github-copilot": "GitHub Copilot",
-  "google-gemini-cli": "Gemini CLI",
-  "google-antigravity": "Antigravity",
-  cursor: "Cursor",
-  "xai-oauth": "xAI",
-  zai: "Z.ai",
-  kimi: "Kimi",
-  "minimax-code": "MiniMax",
-};
+/** A provider's name beside its limits: ChatGPT's are those of its Codex plan. */
+export const limitsProvider = (id: string): string => (id === "openai-codex" ? "ChatGPT · Codex" : providerName(id));
+
+/** Whose limits they are. omp names nobody for an API key: the host's label is the provider's id there. */
+export const limitsOwner = (a: Pick<LimitAccount, "label" | "provider">): string | undefined => (a.label === a.provider ? undefined : a.label);
+
+/** An amount in the unit a provider meters in, the unit's word left to {@link unitWord}. A request takes a sliver of a kWh. */
+const quantity = (n: number, unit: string): string => (unit === "usd" ? formatUsd(n) : n.toLocaleString("en-US", { maximumFractionDigits: unit === "kwh" ? 4 : 2 }));
+const unitWord = (unit: string): string => (unit === "usd" ? "" : ` ${unit === "kwh" ? "kWh" : unit === "minutes" ? "min" : unit}`);
+
+/** What is used of a quota, in the provider's own unit: `0.35 / 1 kWh`, `$3.10 / $20.00`, `5,000 / 20,000 tokens`. */
+export function usedAmount(w: Pick<LimitWindow, "amount" | "limit" | "unit">): string | undefined {
+  return w.amount != null && w.limit != null ? `${quantity(w.amount, w.unit)} / ${quantity(w.limit, w.unit)}${unitWord(w.unit)}` : undefined;
+}
+
+/** What is left of a balance that has no limit to measure it by: `$9.20 left`, `$1.50 overdrawn`. */
+export function balanceLeft(w: Pick<LimitWindow, "remaining" | "unit">): string | undefined {
+  if (w.remaining == null) return undefined;
+  if (w.unit === "usd" && w.remaining < 0) return `${formatUsd(-w.remaining)} overdrawn`;
+  return `${quantity(w.remaining, w.unit)}${unitWord(w.unit)} left`;
+}
+
+/** What is left of a quota window, `43% left`; past its limit how much of it is used, `107% used`, as omp says it. */
+export function windowLeft({ used, remaining }: Pick<WindowPace, "used" | "remaining">): string | undefined {
+  if (used != null && used > 1) return `${formatPct(used)} used`;
+  return remaining != null ? `${formatPct(remaining)} left` : undefined;
+}
 
 /** Bar / text tint: exhausted → error, runs out or omp's warning → needs-you, otherwise done. */
 export function paceStatus(w: LimitWindow, pace: WindowPace): Status {

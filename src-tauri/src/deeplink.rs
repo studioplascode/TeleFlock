@@ -2,7 +2,8 @@
 //!
 //! * `teleflock://agent/<hostId>/<agentId>`: open that agent.
 //! * `teleflock://agent/<hostId>/<agentId>?n=<notificationId>`: a notification body tap; routed
-//!   through `Engine::notification_action` (marks it handled and opens the agent).
+//!   through `Engine::open_notification` (reads it and opens what it is about, or the agent when an
+//!   earlier process posted it).
 //! * `teleflock://notification/<hostId>/<notificationId>`: the body tap of a notification without
 //!   an agent that opens a host's page (the idle-shells summary); routed the same way.
 //! * `teleflock://answer-next`: open the Answer-next HUD.

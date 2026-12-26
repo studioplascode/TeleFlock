@@ -1,4 +1,5 @@
 import { type CoreError, type CoreState, core, draftKey, drafts, isResuming, markResuming, onAgentMoved, onAgentsPruned, parseAgentKey, toApiError, useDrafts } from "@/core";
+import { setDraftWorkBusy } from "@/core/draftFlush";
 import { getDraftImages, hydrateDraftImages, setDraftImages, updateDraftImages } from "@/core/draftImages";
 import type { Delivery } from "@/core/gen";
 import { coreStore } from "@/core/store/store";
@@ -192,6 +193,17 @@ function fail(id: string, error: NonNullable<PendingSend["error"]>): void {
 // ---------------------------------------------------------------- while something is on its way
 
 let unwatch: (() => void) | null = null;
+
+/**
+ * Whether a message can still go out by itself. For half an hour at most (`STALE_MS`), however long its host stays away:
+ * then it is the user's to send, and so are those written behind it.
+ */
+export function goingOut(): boolean {
+  return Object.keys(useOutbox.getState().byAgent).some((key) => nextOf(key) !== undefined);
+}
+
+// The updater doesn't restart the app by itself while one can: the next run would only offer it (`adopt`).
+useOutbox.subscribe(() => setDraftWorkBusy("outbox", goingOut()));
 
 /** Follows the store (and the clock: pauses, ages) while any message or command is on its way. */
 function watch(): void {

@@ -8,7 +8,7 @@ import { ComposerPopup } from "@/features/session/composer/SlashPalette";
 import { hoverChip, leaveChip, releaseChip, toggleCard } from "./card";
 import { CHIP_TONE } from "./ForgeChip";
 import { ageWords, type RefTone, stateLook, TONE_TEXT } from "./RefCard";
-import { type RefScope, listItems, scopeKey, useRefs, useScopeDown, useScopeRepo, wantRef } from "./store";
+import { type RefScope, listItems, sameRow, scopeKey, useRefs, useScopeDown, useScopeRepo, wantRef } from "./store";
 import { pickerQueryAt, scanRefs } from "./tokens";
 
 /*
@@ -275,6 +275,7 @@ function quietFailure(e: ApiError): boolean {
 interface PickerList {
   items: ForgeItem[];
   repo?: ForgeRepoRef;
+  /** Asked for, or shown from last time while a newer one is read. */
   loading: boolean;
   error?: ApiError;
 }
@@ -301,32 +302,35 @@ function useRefPicker(o: {
   const seq = useRef(0);
   const multi = !!o.onStart;
 
-  // The list follows the query and the filters, a moment after the last keystroke.
+  // The list follows the query and the filters, a moment after the last keystroke (at once on opening).
   const query = at?.query ?? null;
   useEffect(() => {
     if (query === null || !scope) return;
     const n = ++seq.current;
     setList((l) => ({ ...l, loading: true, error: undefined }));
-    const t = setTimeout(() => {
-      listItems(scope, { query, mine, label })
-        .then((r) => {
-          if (n !== seq.current) return;
-          setList({ items: r.items, repo: r.repo, loading: false });
-          if (!label) setLabels(topLabels(r.items, 8));
-          setSel(0);
-        })
-        .catch((err: unknown) => {
-          if (n !== seq.current) return;
-          const e = toApiError(err);
-          if (quietFailure(e)) {
-            // Nothing to offer here: the store remembers it, the picker stays shut.
-            useRefs.setState((s) => ({ down: { ...s.down, [scopeKey(scope)]: { code: e.code, message: e.message, until: Date.now() + 10 * 60_000 } } }));
-            setAt(null);
-            return;
-          }
-          setList({ items: [], loading: false, error: e });
-        });
-    }, 140);
+    const ask = () => {
+      let shown: ForgeItem[] | undefined;
+      listItems(scope, { query, mine, label }, (r, more) => {
+        if (n !== seq.current) return;
+        // A newer list in place of the one shown keeps the user on their row.
+        const before = shown;
+        shown = r.items;
+        setList({ items: r.items, repo: r.repo, loading: more });
+        if (!label) setLabels(topLabels(r.items, 8));
+        setSel((s) => (before ? sameRow(before, s, r.items) : 0));
+      }).catch((err: unknown) => {
+        if (n !== seq.current) return;
+        const e = toApiError(err);
+        if (quietFailure(e)) {
+          // Nothing to offer here: the store remembers it, the picker stays shut.
+          useRefs.setState((s) => ({ down: { ...s.down, [scopeKey(scope)]: { code: e.code, message: e.message, until: Date.now() + 10 * 60_000 } } }));
+          setAt(null);
+          return;
+        }
+        setList({ items: [], loading: false, error: e });
+      });
+    };
+    const t = setTimeout(ask, query ? 140 : 0);
     return () => clearTimeout(t);
   }, [query, mine, label, scope]);
 

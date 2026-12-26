@@ -128,6 +128,8 @@ impl HerdrClient {
     pub async fn installed_version(&self) -> Result<String> {
         let mut cmd = tokio::process::Command::new(self.binary());
         cmd.arg("--version").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null()).kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         strip_herdr_env(&mut cmd);
         let out = tokio::time::timeout(Duration::from_secs(10), cmd.output())
             .await

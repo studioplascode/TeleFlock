@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { AgentEnded, AutoResume, RequestTrace } from "@/core/gen";
 import { ACTIONS } from "@/features/shell/vocab";
 import { findCommand } from "../composer/slash";
-import { badgeText, dontToast, endedWords, f5Offer, formatResumeAt, isResumeKey, nothingReason, retryToast, STALL_AFTER_MS, stallDetail, stallText, stalledSince, stripWords, ticketActions, ticketTickMs } from "./words";
+import { badgeText, dontToast, endedWords, type F5Facts, f5Offer, formatResumeAt, isResumeKey, nothingReason, retryToast, requestSilentSince, STALL_AFTER_MS, stallDetail, stallsAt, stallText, stripWords, ticketActions, ticketTickMs } from "./words";
 
 const UTC = { locale: "en-GB", timeZone: "UTC" };
 /** Tue 3 Nov 2026, 01:00 UTC. */
@@ -150,20 +150,22 @@ describe("resume words", () => {
   test("F5 from a menu and mid-request: a stopped turn the host knows of, a request that sent nothing", () => {
     const now = 1_000_000;
     const omp = { link: "live", requestRestart: true };
-    const working = { column: "running", live: { lastEventAt: now - STALL_AFTER_MS }, omp };
-    expect(stalledSince(working)).toBe(now - STALL_AFTER_MS);
-    expect(f5Offer(working, now)).toBe("restart");
-    expect(f5Offer(working, now - 1)).toBeNull();
+    const working = { column: "running", omp };
+    const heardAt = now - STALL_AFTER_MS;
+    expect(requestSilentSince(working, heardAt)).toBe(heardAt);
+    expect(f5Offer(working, heardAt, now)).toBe("restart");
+    expect(f5Offer(working, heardAt, now - 1)).toBeNull();
     // Not waiting on the provider, or a bridge that cannot restart a request: nothing to restart.
-    expect(stalledSince({ ...working, live: { lastEventAt: 0, tool: { name: "bash" } } })).toBeUndefined();
-    expect(stalledSince({ ...working, omp: { ...omp, retry: {} } })).toBeUndefined();
-    expect(stalledSince({ ...working, omp: { link: "live" } })).toBeUndefined();
+    expect(requestSilentSince({ ...working, live: { tool: { name: "bash" } } }, 0)).toBeUndefined();
+    expect(requestSilentSince({ ...working, omp: { ...omp, retry: {} } }, 0)).toBeUndefined();
+    expect(requestSilentSince({ ...working, omp: { link: "live" } }, 0)).toBeUndefined();
     // Idle: the host's flag decides; a ticket offers Resume now instead.
-    expect(f5Offer({ column: "review", omp: { link: "live", retryable: true } }, now)).toBe("resume");
-    expect(f5Offer({ column: "review", omp: { link: "live", retryable: false } }, now)).toBeNull();
-    expect(f5Offer({ column: "review", omp: { link: "live" } }, now)).toBeNull();
-    expect(f5Offer({ column: "review", autoResume: {}, omp: { link: "live", retryable: true } }, now)).toBeNull();
-    expect(f5Offer({ column: "review", omp: { link: "notShared", retryable: true } }, now)).toBeNull();
+    const idle = (over: object) => f5Offer({ column: "review", ...over }, 0, now);
+    expect(idle({ omp: { link: "live", retryable: true } })).toBe("resume");
+    expect(idle({ omp: { link: "live", retryable: false } })).toBeNull();
+    expect(idle({ omp: { link: "live" } })).toBeNull();
+    expect(idle({ autoResume: {}, omp: { link: "live", retryable: true } })).toBeNull();
+    expect(idle({ omp: { link: "notShared", retryable: true } })).toBeNull();
     expect(stallText(45_000)).toEqual({ text: "No data from the provider for 45s" });
     expect(isResumeKey({ ...keys, key: "F5", code: "F5" })).toBe(true);
     expect(isResumeKey({ ...keys, key: "F5", code: "F5", ctrlKey: true })).toBe(false);
@@ -176,32 +178,46 @@ describe("resume words", () => {
   test("a stall by omp's trace: from what the provider sent, never from what the agent showed", () => {
     const now = 1_000_000;
     const request: RequestTrace = { provider: "anthropic", model: "claude-opus-5", startedAt: now - 80_000, frames: 0, pings: 0, chars: 0, restarting: false };
-    const at = (over: Partial<RequestTrace>) => ({ column: "running", live: { lastEventAt: now - 80_000 }, omp: { link: "live", requestRestart: true, request: { ...request, ...over } } });
+    const at = (over: Partial<RequestTrace>) => ({ column: "running", omp: { link: "live", requestRestart: true, request: { ...request, ...over } } });
     const answered = { at: now - 60_000, status: 200, transport: "http" as const };
+    /** The agent itself last said something when the request went out. */
+    const heardAt = now - 80_000;
+    const offer = (a: F5Facts, t = now) => f5Offer(a, heardAt, t);
+    const silentSince = (a: F5Facts) => requestSilentSince(a, heardAt);
 
     // The false alarm: the model thinks unseen, so the agent's last event is 80 s old while events come in.
     const thinking = at({ response: answered, firstFrameAt: now - 59_000, lastFrameAt: now - 2_000, frames: 67 });
-    expect(stalledSince(thinking)).toBe(now - 2_000);
-    expect(f5Offer(thinking, now)).toBeNull();
+    expect(silentSince(thinking)).toBe(now - 2_000);
+    expect(offer(thinking)).toBeNull();
     // Without the trace (a bridge before 2.11.0) the same agent reads as stalled, as before.
-    expect(f5Offer({ ...thinking, omp: { link: "live", requestRestart: true } }, now)).toBe("restart");
+    expect(offer({ ...thinking, omp: { link: "live", requestRestart: true } })).toBe("restart");
 
     // Really silent: from its newest event, else its answer, else when it was sent.
     const silent = at({ response: answered, firstFrameAt: now - 59_000, lastFrameAt: now - STALL_AFTER_MS, frames: 67 });
-    expect(f5Offer(silent, now)).toBe("restart");
-    expect(f5Offer(silent, now - 1)).toBeNull();
-    expect(stalledSince(at({ response: answered }))).toBe(now - 60_000);
-    expect(stalledSince(at({}))).toBe(now - 80_000);
+    expect(offer(silent)).toBe("restart");
+    expect(offer(silent, now - 1)).toBeNull();
+    expect(silentSince(at({ response: answered }))).toBe(now - 60_000);
+    expect(silentSince(at({}))).toBe(now - 80_000);
 
     // A retry's wait is no silence: it counts from when the next attempt went out.
     const retry = { at: now - 70_000, delayMs: 40_000, attempt: 1, maxAttempts: 11, status: 429 };
-    expect(f5Offer(at({ retries: [retry] }), now)).toBe("restart");
-    expect(f5Offer(at({ retries: [{ ...retry, delayMs: 90_000 }] }), now)).toBeNull();
+    expect(offer(at({ retries: [retry] }))).toBe("restart");
+    expect(offer(at({ retries: [{ ...retry, delayMs: 90_000 }] }))).toBeNull();
     // omp already restarts it; no request in flight (the host says so): nothing to restart.
-    expect(stalledSince(at({ restarting: true }))).toBeUndefined();
-    expect(stalledSince({ column: "running", live: { lastEventAt: 0 }, omp: { link: "live" } })).toBeUndefined();
+    expect(silentSince(at({ restarting: true }))).toBeUndefined();
+    expect(silentSince({ column: "running", omp: { link: "live" } })).toBeUndefined();
 
-    // The strip names the provider, a missing answer, and the ping that says the connection is up.
+    // The strip warns later, once the connection gave no sign of life for as long as omp waits with its line: a ping is one.
+    expect(stallsAt(at({ response: answered, firstFrameAt: now - 59_000, lastFrameAt: now - 50_000, frames: 67 }), heardAt)).toBe(now + 10_000);
+    expect(stallsAt(at({ response: answered, firstFrameAt: now - 59_000, lastFrameAt: now - 50_000, frames: 67, pings: 9, lastPingAt: now - 3_000 }), heardAt)).toBe(now + 57_000);
+    expect(stallsAt(at({ lineAfterMs: 20_000 }), heardAt)).toBe(now - 50_000);
+    // omp can't see the stream (Amazon Bedrock): no alarm, however long; a menu still offers the restart.
+    const unseen = at({ provider: "amazon-bedrock", untraced: true });
+    expect(stallsAt(unseen, heardAt)).toBeUndefined();
+    expect(offer(unseen)).toBe("restart");
+    expect(offer(at({ provider: "amazon-bedrock", untraced: true, firstFrameAt: now - 9_000, lastFrameAt: now - 3_000 }))).toBeNull();
+
+    // The strip names the provider, a missing answer, and the ping after which the connection went quiet.
     expect(stallText(45_000, silent.omp.request, now)).toEqual({ text: "No data from Claude for 45s", ping: undefined });
     expect(stallText(45_000, { ...silent.omp.request, lastPingAt: now - 3_000 }, now).ping).toBe("last ping 3s ago");
     expect(stallText(45_000, { ...silent.omp.request, lastPingAt: now - 50_000 }, now).ping).toBeUndefined();
@@ -209,7 +225,7 @@ describe("resume words", () => {
     expect(stallDetail(80_000, at({}).omp.request, now)[0]).toBe("omp sent the request 1:20 ago and Claude has not answered yet.");
     expect(stallDetail(60_000, at({ response: answered, lastPingAt: now - 3_000 }).omp.request, now).slice(0, 2)).toEqual([
       "Claude took the request (HTTP 200) and has sent nothing for 1:00.",
-      "Pings still arrive: the connection is up, and the model may just be slow.",
+      "Its pings stopped too: the connection looks dead.",
     ]);
   });
 

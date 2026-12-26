@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { highlight } from "./highlight";
+import { highlight, highlightRuns, type TokenRuns } from "./highlight";
 
 /** The non-blank tokens of `code` as `kind:text`, after checking that the tokens spell `code` exactly. */
 function toks(code: string, lang: string): string[] {
@@ -86,6 +86,46 @@ describe("shell", () => {
     ]);
     // still being written: the body runs to the end
     expect(toks("cat <<EOF\nline", "bash")).toEqual(["fn:cat", "op:<<", "str:EOF\nline"]);
+  });
+});
+
+describe("text that streams in", () => {
+  const many = (n: number, line: (i: number) => string) => Array.from({ length: n }, (_, i) => line(i)).join("\n");
+  // Longer than a few runs, each with what spans lines in its language.
+  const TEXTS: [string | undefined, string][] = [
+    ["ts", `${many(60, (i) => `  if (a${i} / 2 > b) {\n\n    f(${i});\n  }`)}\n/*\n${many(70, (i) => ` it's step ${i}`)}\n*/\nconst t = \`\n${many(50, (i) => `  \${x.map((y) => \`${i} \${y}\`)}`)}\`;\n${many(60, (i) => `const re${i} = /[/"]+/g; // "`)}`],
+    ["python", `${many(50, (i) => `def f${i}(self):\n\treturn "a"`)}\ns = f"""\n${many(60, (i) => `{x${i}!r} "quoted"`)}\n"""\n${many(50, (i) => `y${i} = 'b'`)}\n`],
+    ["bash", `${many(50, (i) => `echo "$HOME" | grep -c ${i}`)}\ncat <<'EOF' > out\n${many(60, (i) => `if [ ${i} ]; then "$x"`)}\nEOF\n${many(50, (i) => `ls -la ${i} # list`)}`],
+    [undefined, many(170, (i) => `${" ".repeat(i % 5)}line ${i}`)],
+  ];
+  const text = (r: TokenRuns) => r.runs.map((run) => run.map((t) => t.text).join(""));
+  /** The tokens with neighbours of one kind joined: where a run ends is no difference. */
+  const joined = (r: TokenRuns) =>
+    r.runs.flat().reduce<{ text: string; kind: string }[]>((out, t) => {
+      const last = out.at(-1);
+      if (last?.kind === t.kind) last.text += t.text;
+      else out.push({ ...t });
+      return out;
+    }, []);
+
+  test("has the colours of the whole text after every chunk", () => {
+    for (const [lang, code] of TEXTS) {
+      let runs: TokenRuns | undefined;
+      for (let at = 0; at < code.length; ) {
+        at = Math.min(code.length, at + 1 + ((at * 7919) % 173));
+        runs = highlightRuns(code.slice(0, at), lang, runs);
+        expect(joined(runs)).toEqual(joined(highlightRuns(code.slice(0, at), lang)));
+      }
+      expect(runs?.runs.length).toBeGreaterThan(3);
+    }
+  });
+
+  test("each run ends with its line: drawn as blocks they add no blank line, and copy none", () => {
+    for (const [lang, code] of TEXTS) {
+      const parts = text(highlightRuns(code, lang));
+      expect(parts.join("")).toBe(code);
+      for (const p of parts.slice(0, -1)) expect(p.endsWith("\n")).toBe(true);
+    }
   });
 });
 

@@ -317,6 +317,7 @@ pub enum Outcome {
     Hold,
 }
 
+#[derive(Clone)]
 pub struct Core {
     data: SessionData,
     /// Agents whose countdown came from disk and has not met its question since: the first
@@ -370,12 +371,15 @@ impl Core {
         self.changes != self.saved
     }
 
-    /// The data to save, when something changed since the last call.
-    pub fn take_dirty(&mut self) -> Option<SessionData> {
-        self.is_dirty().then(|| {
-            self.saved = self.changes;
-            self.data.clone()
-        })
+    /// The data to save, when something changed since the last save, and up to which change it goes
+    /// ([`Self::saved`]).
+    pub fn unsaved(&self) -> Option<(SessionData, u64)> {
+        self.is_dirty().then(|| (self.data.clone(), self.changes))
+    }
+
+    /// The file has everything up to `change`.
+    pub fn saved(&mut self, change: u64) {
+        self.saved = change;
     }
 
     fn touch(&mut self, changed: bool) {
@@ -1040,6 +1044,13 @@ mod tests {
     /// Past the start grace.
     const T0: Millis = 1_000_000;
 
+    /// `c` saved, as a restart reads it.
+    fn stored(c: &mut Core) -> SessionData {
+        let (data, change) = c.unsaved().expect("something to save");
+        c.saved(change);
+        serde_json::from_str(&serde_json::to_string(&data).unwrap()).unwrap()
+    }
+
     fn policy(mins: u32, only_when_no_app: bool) -> AutoAnswer {
         AutoAnswer { enabled: true, after_secs: mins * 60, only_when_no_app }
     }
@@ -1160,8 +1171,21 @@ mod tests {
         // brought it up again with the side it had.
         let mut card = needs(NeedsKind::Ask, "6", vec![opt("Yes", false), opt("No", false)], false);
         let side = tf_proto::SwipeCard { yes: "Yes".into(), no: "No".into(), content: None };
-        card.step =
-            Some(AskStep { index: 1, total: 3, can_back: true, choices: vec!["No".into()], text: None, can_skip: true, can_finish: true, answered: Some(1), can_decline: false, card: Some(side) });
+        card.step = Some(AskStep {
+            index: 1,
+            total: 3,
+            can_back: true,
+            choices: vec!["No".into()],
+            text: None,
+            can_skip: true,
+            can_finish: true,
+            answered: Some(1),
+            can_decline: false,
+            card: Some(side),
+            can_note: true,
+            note: Some("only staging".into()),
+            input: None,
+        });
         assert_eq!(kind_of(card), (false, Some(Declinable::Ask)));
         // Left alone: plan reviews, terminal-only waits and prompts, errors.
         for kind in [NeedsKind::PlanReview, NeedsKind::Blocked, NeedsKind::Error] {
@@ -1286,13 +1310,11 @@ mod tests {
         let mut c = core_with(policy(1, false));
         c.add_note("a1", "the approval “A”".into(), false, T0);
         c.add_note("a2", "the approval “B”".into(), false, T0);
-        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
-        let mut back = Core::new(saved, T0 + MIN);
+        let mut back = Core::new(stored(&mut c), T0 + MIN);
         let n = back.notes_due(T0 + MIN, true);
         assert_eq!(n.iter().map(|n| n.agent_id.as_str()).collect::<Vec<_>>(), ["a1", "a2"]);
         // Handed out, saved (the worker saves before sending), then tf-hostd stopped.
-        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&back.take_dirty().unwrap()).unwrap()).unwrap();
-        let mut again = Core::new(saved, T0 + 2 * MIN);
+        let mut again = Core::new(stored(&mut back), T0 + 2 * MIN);
         assert!(again.notes_due(T0 + 2 * MIN, true).is_empty(), "never twice");
         assert!(again.data().notes.is_empty() && again.is_dirty());
     }
@@ -1331,8 +1353,7 @@ mod tests {
         let mut c = core_with(policy(20, false));
         let approval = |req: &str| live("a1", Some(needs(NeedsKind::Approval, req, vec![opt("Approve", true), opt("Deny", false)], false)));
         c.observe(&approval("9"), T0, false);
-        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
-        let mut c = Core::new(saved, T0 + 30 * MIN);
+        let mut c = Core::new(stored(&mut c), T0 + 30 * MIN);
         let d = c.observe(&approval("12"), T0 + 30 * MIN + START_GRACE_MS, false).and_then(|v| v.decline).expect("adopted");
         assert_eq!(d.request_id, "12");
         let f = c.due(T0 + 30 * MIN + START_GRACE_MS).remove(0);
@@ -1366,6 +1387,9 @@ mod tests {
                 answered: None,
                 can_decline: false,
                 card: None,
+                can_note: false,
+                note: None,
+                input: None,
             });
             live("a1", Some(n))
         };
@@ -1561,8 +1585,8 @@ mod tests {
         let a = live("a1", Some(ask("7")));
         countdown(&mut c, &a, T0, false);
         c.set_own("a2", Some(policy(30, true)), T0, false);
-        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
-        assert!(c.take_dirty().is_none());
+        let saved = stored(&mut c);
+        assert!(!c.is_dirty());
 
         // tf-hostd restarts at +25 (the deadline passed while it was down).
         let now = T0 + 25 * MIN;
@@ -1660,8 +1684,7 @@ mod tests {
         let ids = |c: &Core| c.review_items().0.into_iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&c), ["d1", "d2"]);
         // Saved with the session's data, and there after a restart.
-        let saved: SessionData = serde_json::from_str(&serde_json::to_string(&c.take_dirty().unwrap()).unwrap()).unwrap();
-        let mut c = Core::new(saved, T0 + 2 * MIN);
+        let mut c = Core::new(stored(&mut c), T0 + 2 * MIN);
         assert_eq!(ids(&c), ["d1", "d2"]);
         assert!(!c.is_dirty());
         // Reviewed on one device: gone for every device, with its notification named; reviewing it
@@ -1673,7 +1696,7 @@ mod tests {
         let kept = &c.data().decisions[0];
         assert_eq!((kept.reviewed_at, kept.reviewed_by.as_deref()), (Some(T0 + 3 * MIN), Some("Desk")));
         // A reviewed item stays reviewed across a restart.
-        let mut c = Core::new(c.take_dirty().unwrap(), T0 + 5 * MIN);
+        let mut c = Core::new(stored(&mut c), T0 + 5 * MIN);
         assert_eq!(ids(&c), ["d2"]);
         assert_eq!(c.review(&[], true, T0 + 6 * MIN, "Desk").len(), 1);
         assert!(c.review_items().0.is_empty());
@@ -1704,8 +1727,7 @@ mod tests {
         assert!(c.expire_decisions(T0 + DECISION_KEEP_MS));
         assert_eq!(c.review_items().0.into_iter().map(|d| d.id).collect::<Vec<_>>(), ["young"]);
         // A daemon that was down past their time drops them at start, and saves that.
-        c.take_dirty();
-        let c = Core::new(c.data().clone(), T0 + 2 * DECISION_KEEP_MS);
+        let c = Core::new(stored(&mut c), T0 + 2 * DECISION_KEEP_MS);
         assert!(c.review_items().0.is_empty() && c.is_dirty());
     }
 
@@ -1838,7 +1860,7 @@ mod tests {
         assert_eq!((w.ended_at, w.ended_by.as_deref()), (Some(T0 + 20 * MIN), Some("Desk")));
         assert_eq!(c.away_until(T0 + 21 * MIN), None);
         // Nothing holds any more: back now changes nothing; a new window is a new one.
-        c.take_dirty();
+        stored(&mut c);
         c.set_away(None, None, "Pixel", || unreachable!(), T0 + 21 * MIN, true).unwrap();
         assert!(!c.is_dirty());
         c.set_away(Some(600), None, "Pixel", || "w3".into(), T0 + 22 * MIN, true).unwrap();

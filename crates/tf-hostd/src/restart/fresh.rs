@@ -48,9 +48,10 @@ use crate::ops::Ctx;
 use crate::ops::agent::{LaunchPane, SessionArg, derive_handle, start_agent};
 use crate::util::now_ms;
 
-/// How long a prompt waits for the restart it started or found: the app's request timeout for
-/// `agent.prompt` is 180 s, and a message must never arrive after the app gave it up.
-const PROMPT_WAIT: Duration = Duration::from_secs(150);
+/// How long a prompt or a suggested reply waits for the restart it started or found: a message must
+/// never arrive after the app gave it up, and apps before 0.10.3 wait 180 s for `agent.prompt` (and
+/// 30 s for `agent.answer`). Public for the app's request timeouts (tf-client `timeout_for`).
+pub const PROMPT_WAIT: Duration = Duration::from_secs(150);
 /// How long the old omp gets to take `/exit` (it exits while the call is open, so its answer may
 /// never come).
 const EXIT_ASK: Duration = Duration::from_secs(5);

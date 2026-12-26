@@ -462,7 +462,6 @@ async function bridgedOmp(hostd: Awaited<ReturnType<typeof startHostd>>, withTas
 		ns.formatTaskResultSummary = (r: Json) => `<task-result status="${r.exitCode === 0 ? "completed" : "failed (exit 1)"}"></task-result>`;
 		ns.extractSessionInit = (entries: Json[]) => entries.find(e => e.type === "session_init") ?? null;
 	}
-	const handlers = new Map<string, Array<(e: Json, c: object) => unknown>>();
 	const ctx: Json = {
 		mode: "rpc",
 		hasUI: false,
@@ -479,26 +478,39 @@ async function bridgedOmp(hostd: Awaited<ReturnType<typeof startHostd>>, withTas
 		hasPendingMessages: () => false,
 		getPendingPlanReview: () => undefined,
 	};
-	const pi = {
-		pi: ns,
-		logger: { debug: () => {} },
-		events: { on: () => () => {}, emit: () => {} },
-		on(name: string, fn: (e: Json, c: object) => unknown) {
-			handlers.set(name, [...(handlers.get(name) ?? []), fn]);
-		},
-		registerCommand() {},
-		getServiceTiers: () => ({}),
-		getThinkingLevel: () => "low",
-		getSessionName: () => undefined,
-		getCommands: () => [],
-		sendUserMessage() {},
+	/** The extension as omp loads it into a session of its own context `own`. */
+	const load = async (own: Json) => {
+		const handlers = new Map<string, Array<(e: Json, c: object) => unknown>>();
+		const pi = {
+			pi: ns,
+			extension: { handlers },
+			logger: { debug: () => {} },
+			events: { on: () => () => {}, emit: () => {} },
+			on(name: string, fn: (e: Json, c: object) => unknown) {
+				handlers.set(name, [...(handlers.get(name) ?? []), fn]);
+			},
+			registerCommand() {},
+			getServiceTiers: () => ({}),
+			getThinkingLevel: () => "low",
+			getSessionName: () => undefined,
+			getCommands: () => [],
+			sendUserMessage() {},
+		};
+		const fire = (name: string, event: Json, c: object = own) => (handlers.get(name) ?? []).map(fn => fn(event, c));
+		await teleflockBridge(pi as never);
+		fire("session_start", { type: "session_start" });
+		cleanups.push(() => fire("session_shutdown", { type: "session_shutdown" }));
+		/** What omp sends the model of `messages`, and whether it had to copy them for a `context` handler. */
+		const request = (messages: Json[]) => {
+			const copied = (handlers.get("context") ?? []).length > 0;
+			const [next] = fire("context", { type: "context", messages }) as Array<Json | undefined>;
+			return { copied, sent: next?.messages ?? messages };
+		};
+		return { fire, request };
 	};
-	const fire = (name: string, event: Json, c: object = ctx) => (handlers.get(name) ?? []).map(fn => fn(event, c));
-	await teleflockBridge(pi as never);
-	fire("session_start", { type: "session_start" });
-	cleanups.push(() => fire("session_shutdown", { type: "session_shutdown" }));
+	const { fire, request } = await load(ctx);
 	await until(() => hostd.lines.some(l => l.t === "hello"), 5_000);
-	return { main, sub, nested, jobs, refs, followUps, fire, ctx };
+	return { main, sub, nested, jobs, refs, followUps, fire, request, ctx, load };
 }
 
 describe("resume ops against a fake hostd", () => {
@@ -611,5 +623,46 @@ describe("resume ops against a fake hostd", () => {
 		expect(await hostd.request("setAutoResume", { on: true })).toMatchObject({ ok: true });
 		const [on] = omp.fire("context", { type: "context", messages }) as Array<Json | undefined>;
 		expect(on).toEqual({ messages: [user("go"), user("again")] });
+	});
+
+	test("omp copies a conversation for the guard only while a limit failure is in it, or on its way from a subagent", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp(hostd, true);
+		const said = [user("go"), ok("fine")];
+		const end = (message: Json) => omp.fire("message_end", { type: "message_end", message });
+		expect(omp.request(said)).toEqual({ copied: false, sent: said });
+		// Auto-resume comes on: one request shows that there is nothing to keep from the model.
+		await hostd.request("setAutoResume", { on: true });
+		expect(omp.request(said)).toEqual({ copied: true, sent: said });
+		end(ok("still fine"));
+		expect(omp.request(said)).toEqual({ copied: false, sent: said });
+		// Its own failure, for as long as it stands in the conversation.
+		end(limitError());
+		for (let i = 0; i < 2; i++) expect(omp.request([...said, limitError()])).toEqual({ copied: true, sent: said });
+		expect(omp.request(said).copied).toBe(true); // compacted away
+		expect(omp.request(said).copied).toBe(false);
+
+		// A subagent's: omp asks the model with its result before extensions hear of that message.
+		const kid = await omp.load({ ...omp.ctx, agent: { kind: "sub", id: "explore", name: "explore", depth: 1, parentId: "Main" } });
+		kid.fire("message_end", { type: "message_end", message: limitError() });
+		expect(omp.request(said)).toEqual({ copied: true, sent: said }); // not there yet
+		const failed = { role: "custom", customType: "async-result", content: failedTask("explore", "429 You have hit your usage limit.") };
+		expect(omp.request([...said, failed])).toEqual({ copied: true, sent: [...said, { ...failed, content: neutralizeTaskResults(failed.content, isLimit) }] });
+		await hostd.request("setAutoResume", { on: false });
+		expect(omp.request([...said, failed]).sent).toEqual([...said, failed]);
+		expect(omp.request(said).copied).toBe(false);
+	});
+
+	test("another conversation is looked through once, and a failed result nobody announced arms the guard", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp(hostd, true);
+		await hostd.request("setAutoResume", { on: true });
+		omp.request([user("hi")]);
+		expect(omp.request([user("hi")]).copied).toBe(false);
+		omp.fire("message_end", { type: "message_end", message: result("t1", failedTask("explore", "429 You have hit your usage limit.")) });
+		expect(omp.request([user("hi")]).copied).toBe(true);
+		omp.fire("session_switch", { type: "session_switch" });
+		const other = [user("go"), limitError(), user("again")];
+		expect(omp.request(other)).toEqual({ copied: true, sent: [user("go"), user("again")] });
 	});
 });

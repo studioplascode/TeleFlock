@@ -5,7 +5,7 @@ import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 // The store persists to localStorage, which bun doesn't provide: an in-memory stand-in, installed
 // before the store module loads (it hydrates at load).
 const mem = memoryLocalStorage();
-const { MAX_MARK_IDS, MAX_MARK_SESSIONS, markBtw, marksOf, markSub, sessionScope, subMarksOf, useInspectorCards, visibleBtw } = await import("./cards");
+const { MAX_MARK_IDS, MAX_MARK_SESSIONS, markBtw, marksOf, markSub, seeBtw, sessionScope, subMarksOf, useInspectorCards, visibleBtw } = await import("./cards");
 const { btwSummary, filesSummary, overviewSummary, subagentsSummary, todosSummary, treeSummary } = await import("./summaries");
 
 describe("btw marks", () => {
@@ -28,6 +28,12 @@ describe("btw marks", () => {
     expect(marksOf(st, "s1").dismissed).toEqual(["a"]);
     st = markBtw(st, "s1", "collapsed", ["b"], false);
     expect(marksOf(st, "s1").collapsed).toEqual([]);
+  });
+
+  test("what was seen stays seen: an older draft doesn't take it back, nor does expanding the last collapsed one", () => {
+    const seen = seeBtw(markBtw({}, "s1", "collapsed", ["a"], true), "s1", 50);
+    expect(seeBtw(seen, "s1", 20)).toBe(seen);
+    expect(marksOf(markBtw(seen, "s1", "collapsed", ["a"], false), "s1")).toEqual({ dismissed: [], collapsed: [], seen: 50 });
   });
 
   test("empty marks leave no entry; old ids and sessions fall out at the caps", () => {

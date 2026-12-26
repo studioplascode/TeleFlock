@@ -12,6 +12,7 @@ import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import { getBrowserStatus, onBrowserStatus } from "@/core";
 import { DEMO_BROWSER_WS, DEMO_SEARCH_URL } from "@/core/demo/browserTabs";
+import { setDraftWorkBusy } from "@/core/draftFlush";
 import type { BrowserStatus, BrowserTabOwner } from "@/core/gen";
 import { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible } from "@/design";
 import { CdpConnection, CdpError, type SocketFactory } from "./cdp/connection";
@@ -355,6 +356,8 @@ export class BrowserController {
       this.syncDomains();
     });
     onObserverAdded((o) => this.snapshotFor(o));
+    // The updater doesn't restart the app by itself while a page's download runs: the browser goes down with it.
+    this.store.subscribe((s) => setDraftWorkBusy("downloads", s.downloads.some((d) => d.state === "inProgress")));
     setCaptureImpl((tabId, opts) => this.capture(tabId, opts));
     setMeasureImpl((tabId, refs) => this.measure(tabId, refs));
   }
@@ -404,13 +407,22 @@ export class BrowserController {
     const prev = this.status;
     this.status = status;
     this.ownersChanged(prev?.tabs, status?.tabs);
+    // A browser that stopped took its downloads with it.
+    if (status?.state !== "running" && this.state.downloads.some((d) => d.state === "inProgress")) {
+      this.set((s) => ({ downloads: s.downloads.map((d) => (d.state === "inProgress" ? { ...d, state: "canceled" } : d)) }));
+    }
     if (prev?.headed !== status?.headed) this.emulated.clear();
     this.syncConnection();
     this.syncDemoDrive();
   }
 
   private wanted(): boolean {
-    return this.surfaces.size > 0 || browserObservers().length > 0 || this.lingering || this.keptTo.size > 0;
+    return this.surfaces.size > 0 || browserObservers().length > 0 || this.lingering || this.keptTo.size > 0 || this.unfinished();
+  }
+
+  /** A download on its way, or a page held by its open dialog: Chrome tells a new connection of neither, so this one stays for the end. */
+  private unfinished(): boolean {
+    return this.state.downloads.some((d) => d.state === "inProgress") || Object.keys(this.state.dialogs).length > 0;
   }
 
   private targetUrl(): string | null {
@@ -585,6 +597,7 @@ export class BrowserController {
         delete dialogs[tabId];
         return { dialogs };
       });
+      queueMicrotask(() => this.syncConnection());
     });
     conn.on("Page.fileChooserOpened", (p, sid) => {
       const tabId = this.tab(sid);
@@ -606,6 +619,7 @@ export class BrowserController {
           return { ...d, total: p.totalBytes, received: p.receivedBytes, state: p.state, path };
         }),
       }));
+      if (p.state !== "inProgress") queueMicrotask(() => this.syncConnection());
     });
     conn.on("Runtime.bindingCalled", (p, sid) => this.storeBinding(p.name, p.payload, sid));
     conn.on("Fetch.requestPaused", (p, sid) => this.guardDocument(conn, p, sid));

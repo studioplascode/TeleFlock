@@ -3,7 +3,8 @@
  * transcript (the user's prompts, compaction summaries), its todo list and its subagents, bounded as the host bounds
  * them.
  */
-import type { DigestPrompt, SessionDigest, SessionMeta, SubagentDigest, ToolStatus, TranscriptItem } from "@/core/gen";
+import { toolLine } from "@/core/exchange";
+import type { DigestPrompt, SessionDigest, SessionMeta, SubagentDigest, TranscriptItem } from "@/core/gen";
 
 const PROMPT_MAX = 4_000;
 const BETWEEN_MAX = 400;
@@ -28,7 +29,7 @@ export function demoDigest(items: readonly TranscriptItem[], meta: Pick<SessionM
   return {
     prompts: [...(first ? [{ n: 1, text: cut(first, PROMPT_MAX) }] : []), ...picked, ...(newest ? [{ n: prompts.length, text: cut(newest, PROMPT_MAX) }] : [])],
     promptCount: prompts.length,
-    summaries: items.flatMap((it) => (it.kind === "compaction" && it.summary.trim() ? [it.summary.trim()] : [])).slice(-SUMMARIES),
+    summaries: items.flatMap((it) => (it.kind === "compaction" && !it.noSummary && it.summary.trim() ? [it.summary.trim()] : [])).slice(-SUMMARIES),
     todos: meta.todos,
     subagents: subagents.slice(-SUBAGENTS),
     subagentCount: subagents.length,
@@ -41,8 +42,6 @@ const STEER_MAX = 300;
 const NOTES = 3;
 const NOTE_MAX = 600;
 const TOOLS = 8;
-const TOOL_MAX = 160;
-const TOOL_END: Record<ToolStatus, string> = { pending: " (running)", running: " (running)", ok: "", error: " (failed)", aborted: " (stopped)", denied: " (denied)" };
 
 /**
  * `session.subagentDigest` for a demo subagent (tf-hostd's `ops/subagent_digest.rs`): from its transcript `items`, its
@@ -55,12 +54,7 @@ export function demoSubagentDigest(items: readonly TranscriptItem[]): SubagentDi
   const later = items.slice(first + 1);
   const steers = later.flatMap((it) => (it.kind === "user" && !it.synthetic && it.text.trim() ? [cut(it.text.replace(/\s+/g, " ").trim(), STEER_MAX)] : []));
   const notes = later.flatMap((it) => (it.kind === "assistant" && it.text.trim() ? [cut(it.text.trim(), NOTE_MAX)] : []));
-  const tools = later.flatMap((it) => {
-    if (it.kind !== "tool") return [];
-    const what = (it.intent?.trim() || it.title.trim()).replace(/\s+/g, " ");
-    const end = TOOL_END[it.status];
-    return [`${cut(what ? `${it.tool}: ${what}` : it.tool, TOOL_MAX - end.length)}${end}`];
-  });
+  const tools = later.flatMap((it) => (it.kind === "tool" ? [toolLine(it)] : []));
   const lastAt = items.findLast((it) => it.kind === "user" || it.kind === "assistant" || it.kind === "thinking" || it.kind === "tool")?.at;
   return {
     ...(assignment ? { assignment } : {}),

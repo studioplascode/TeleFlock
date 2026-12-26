@@ -23,8 +23,9 @@ the user reviews them in TeleFlock and answers with one message, or merges one t
      approved at), the requested changes with the notes, and the standing instructions: merge in this order, wait for
      CI and fix what fails, resolve conflicts as they arise, delete branches. Preview shows the message as the agent
      gets it. It reaches a working agent in its current turn (hosts ≥ 0.10.1; before: after it), an idle one starts a
-     turn with it, a done one is resumed. After changes the agent presents the set again: version 2, the user's order
-     and reviews kept, "changed since you reviewed it" where a head moved.
+     turn with it, a done one is resumed. The instructions and the message stay typed until they are sent (drafts per set).
+     After changes the agent presents the set again: version 2, the user's order and reviews kept, "changed since you
+     reviewed it" where a head moved.
    - **Merge it yourself**: GitHub's merge box through `gh pr merge` (the repository's allowed methods, branch
      protection decides, never `--admin`), "Merge when checks pass" (GitHub's auto-merge), pinned to the commit the
      user saw (`--match-head-commit`).

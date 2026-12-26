@@ -15,6 +15,8 @@ const MOTIFS = [
 ] as const;
 
 export interface AgentGlyphTheme {
+  /** 0–359: the hue `from` starts on. */
+  hue: number;
   from: string;
   to: string;
   angle: number;
@@ -29,6 +31,7 @@ export function agentGlyphTheme(name: string): AgentGlyphTheme {
   const spread = 38 + ((h >>> 9) % 50);
   const motif = MOTIFS[(h >>> 17) % MOTIFS.length] ?? MOTIFS[0];
   return {
+    hue,
     from: `oklch(0.74 0.16 ${hue})`,
     to: `oklch(0.58 0.2 ${(hue + spread) % 360})`,
     angle: 120 + ((h >>> 4) % 6) * 15,

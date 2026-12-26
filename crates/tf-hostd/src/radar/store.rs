@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use tf_proto::{Millis, RadarIgnored, RadarKind, RadarRef};
+use tf_proto::{ApiError, Millis, RadarIgnored, RadarKind, RadarRef};
 
 use super::ignore::{self, Ignore};
 use super::overlap::no_stronger;
@@ -48,13 +48,14 @@ impl Store {
         }
     }
 
-    fn save(&self) {
-        let Ok(bytes) = serde_json::to_vec(&self.data) else {
-            return;
-        };
-        if let Err(e) = crate::paths::write_atomic(&self.file, &bytes) {
-            tracing::warn!(file = %self.file.display(), "radar: saving failed: {e}");
-        }
+    /// Takes `data` over, once it is saved.
+    fn change(&mut self, data: Data) -> Result<(), ApiError> {
+        serde_json::to_vec(&data)
+            .map_err(std::io::Error::other)
+            .and_then(|b| crate::paths::write_atomic(&self.file, &b))
+            .map_err(|e| ApiError::new("io_error", format!("write {}: {e}", self.file.display())))?;
+        self.data = data;
+        Ok(())
     }
 
     pub fn ignore(&self) -> &Ignore {
@@ -72,8 +73,10 @@ impl Store {
         }
     }
 
-    /// A new ignore list (`None`: TeleFlock's defaults); `Err` names a pattern that does not compile.
-    pub fn set_patterns(&mut self, list: Option<Vec<String>>) -> Result<bool, String> {
+    /// A new ignore list (`None`: TeleFlock's defaults); returns whether it changed. An error names a
+    /// pattern that does not compile, or why it could not be saved.
+    pub fn set_patterns(&mut self, list: Option<Vec<String>>) -> Result<bool, ApiError> {
+        let invalid = |e: String| ApiError::new("invalid_params", e);
         let list = list.map(|l| {
             l.into_iter()
                 .map(|p| p.trim().to_string())
@@ -83,18 +86,20 @@ impl Store {
         if let Some(l) = &list
             && l.len() > ignore::MAX_PATTERNS
         {
-            return Err(format!("at most {} patterns", ignore::MAX_PATTERNS));
+            return Err(invalid(format!("at most {} patterns", ignore::MAX_PATTERNS)));
         }
         let compiled = match &list {
-            Some(l) => Ignore::new(l)?,
+            Some(l) => Ignore::new(l).map_err(invalid)?,
             None => Ignore::defaults(),
         };
         if self.data.ignore == list {
             return Ok(false);
         }
-        self.data.ignore = list;
+        self.change(Data {
+            ignore: list,
+            ..self.data.clone()
+        })?;
         self.compiled = compiled;
-        self.save();
         Ok(true)
     }
 
@@ -106,37 +111,38 @@ impl Store {
         kind: RadarKind,
         ignore: bool,
         now: Millis,
-    ) -> bool {
+    ) -> Result<bool, ApiError> {
         let (a, b) = ordered(a, b);
-        let before = self.data.pairs.len();
-        self.data.pairs.retain(|p| !(p.a == a && p.b == b));
-        let mut changed = before != self.data.pairs.len();
+        let mut next = self.data.clone();
+        next.pairs.retain(|p| !(p.a == a && p.b == b));
         if ignore {
-            self.data.pairs.push(RadarIgnored {
+            next.pairs.push(RadarIgnored {
                 a,
                 b,
                 kind,
                 at: now,
             });
-            if self.data.pairs.len() > MAX_IGNORED {
-                self.data.pairs.sort_by_key(|p| std::cmp::Reverse(p.at));
-                self.data.pairs.truncate(MAX_IGNORED);
+            if next.pairs.len() > MAX_IGNORED {
+                next.pairs.sort_by_key(|p| std::cmp::Reverse(p.at));
+                next.pairs.truncate(MAX_IGNORED);
             }
-            changed = true;
         }
-        if changed {
-            self.save();
+        if next == self.data {
+            return Ok(false);
         }
-        changed
+        self.change(next)?;
+        Ok(true)
     }
 
-    pub fn clear_pairs(&mut self) -> bool {
+    pub fn clear_pairs(&mut self) -> Result<bool, ApiError> {
         if self.data.pairs.is_empty() {
-            return false;
+            return Ok(false);
         }
-        self.data.pairs.clear();
-        self.save();
-        true
+        self.change(Data {
+            pairs: Vec::new(),
+            ..self.data.clone()
+        })?;
+        Ok(true)
     }
 
     /// The pair `a`–`b` is ignored at `kind` (an ignore of a weaker overlap no longer holds).
@@ -163,15 +169,19 @@ impl Store {
     /// Forgets pairs past their 30 days, and those with a worktree of `host` that is gone.
     pub fn prune(&mut self, host: &str, now: Millis) -> bool {
         let gone = |r: &RadarRef| r.host == host && !Path::new(&r.path).exists();
-        let before = self.data.pairs.len();
-        self.data
-            .pairs
+        let mut next = self.data.clone();
+        next.pairs
             .retain(|p| now - p.at < IGNORE_FOR_MS && !gone(&p.a) && !gone(&p.b));
-        let changed = before != self.data.pairs.len();
-        if changed {
-            self.save();
+        if next == self.data {
+            return false;
         }
-        changed
+        match self.change(next) {
+            Ok(()) => true,
+            Err(e) => {
+                tracing::warn!("radar: {}", e.message);
+                false
+            }
+        }
     }
 }
 
@@ -202,13 +212,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("radar.json");
         let mut s = Store::load(file.clone());
-        assert!(s.ignore_pair(
+        s.ignore_pair(
             at("h", "/w/b"),
             at("h", "/w/a"),
             RadarKind::Files,
             true,
-            1_000
-        ));
+            1_000,
+        )
+        .unwrap();
         let s = Store::load(file.clone());
         assert!(s.is_ignored(&at("h", "/w/a"), &at("h", "/w/b"), RadarKind::Files, 2_000));
         assert!(s.is_ignored(&at("h", "/w/b"), &at("h", "/w/a"), RadarKind::Files, 2_000));
@@ -223,22 +234,24 @@ mod tests {
             1_000 + IGNORE_FOR_MS
         ));
         let mut s = s;
-        assert!(s.ignore_pair(
+        s.ignore_pair(
             at("h", "/w/a"),
             at("h", "/w/b"),
             RadarKind::Lines,
             true,
-            3_000
-        ));
+            3_000,
+        )
+        .unwrap();
         assert!(s.is_ignored(&at("h", "/w/a"), &at("h", "/w/b"), RadarKind::Lines, 4_000));
         assert_eq!(s.involving("h", 4_000).len(), 1, "one entry per pair");
-        assert!(s.ignore_pair(
+        s.ignore_pair(
             at("h", "/w/a"),
             at("h", "/w/b"),
             RadarKind::Lines,
             false,
-            5_000
-        ));
+            5_000,
+        )
+        .unwrap();
         assert!(!s.is_ignored(&at("h", "/w/a"), &at("h", "/w/b"), RadarKind::Files, 5_000));
     }
 
@@ -256,14 +269,16 @@ mod tests {
             RadarKind::Files,
             true,
             10,
-        );
+        )
+        .unwrap();
         s.ignore_pair(
             at("me", &live),
             at("me", "/gone/wt"),
             RadarKind::Files,
             true,
             10,
-        );
+        )
+        .unwrap();
         assert!(s.prune("me", 20));
         assert_eq!(s.involving("me", 20).len(), 1);
         assert_eq!(s.involving("other", 20)[0].a.host, "me");
@@ -288,5 +303,19 @@ mod tests {
         assert_eq!(s.patterns().0, vec!["docs/".to_string()]);
         assert!(s.set_patterns(None).unwrap());
         assert!(Store::load(file).patterns().1);
+    }
+
+    /// A disk that takes no writes (here: the folder is missing): nothing is confirmed that would
+    /// be undone by a restart.
+    #[test]
+    fn what_cant_be_saved_does_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::load(dir.path().join("gone").join("radar.json"));
+        let pair = || (at("h", "/w/a"), at("h", "/w/b"));
+        let (a, b) = pair();
+        assert_eq!(s.set_patterns(Some(vec!["docs/".into()])).unwrap_err().code, "io_error");
+        assert_eq!(s.ignore_pair(a, b, RadarKind::Files, true, 1).unwrap_err().code, "io_error");
+        let (a, b) = pair();
+        assert!(s.patterns().1 && !s.is_ignored(&a, &b, RadarKind::Files, 2));
     }
 }

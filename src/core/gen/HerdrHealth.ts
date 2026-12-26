@@ -66,4 +66,10 @@ retryAt?: number,
 /**
  * The last failed start or load attempt.
  */
-error?: string, config: HerdrGuardConfig, update?: HerdrUpdate, };
+error?: string, 
+/**
+ * `unresponsive` for want of memory on the host: what takes it up, in words (hosts
+ * ≥ 0.10.3). herdr answers again once there is some; restarting it would end every agent
+ * and change nothing.
+ */
+outOfMemory?: string, config: HerdrGuardConfig, update?: HerdrUpdate, };

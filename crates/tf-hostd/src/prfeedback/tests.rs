@@ -694,6 +694,12 @@ fn labels_name_the_author_and_the_place() {
     let (title, body) = message::notice("ana", &[i.clone()], true, None, None);
     assert_eq!(title, "💬 @coderabbitai · comment on #42");
     assert!(body.starts_with("ana is done · "), "{body}");
+    let mut marked = item("alice", true, "<!-- bot -->\n**nit:** `parse_url` drops the [port](https://x.dev/p)\nmore");
+    let (_, body) = message::notice("ana", &[marked.clone()], false, None, None);
+    assert_eq!(body, "nit: parse_url drops the port");
+    marked.text = "```rust\nlet x = 1;\n```".into();
+    let (_, body) = message::notice("ana", &[marked], false, None, None);
+    assert_eq!(body, "let x = 1;");
     let (title, _) = message::notice("ana", &[i.clone(), i.clone()], false, Some((3, 3, false)), None);
     assert_eq!(
         title,
@@ -1363,6 +1369,7 @@ fn send_answer(agent: &str, request_id: &str) -> AnswerParams {
             skip: false,
             finish: false,
             decline: false,
+            note: None,
         },
     }
 }
@@ -1640,6 +1647,17 @@ fn the_store_stays_small_and_isnt_rewritten_for_nothing() {
     svc.note(|d| d.enabled = false);
     svc.flush();
     assert!(file.exists(), "a change is written");
+}
+
+/// A disk that takes no writes (here: the folder is missing): the app gets the error, and PR
+/// feedback doesn't run until the next restart on a switch nobody kept.
+#[test]
+fn a_switch_that_cant_be_saved_stays_as_it_was() {
+    let td = tempfile::tempdir().unwrap();
+    let svc = Service::open(td.path().join("gone").join(FILE));
+    let e = svc.change(|d| d.configure(Some(true), None)).unwrap_err();
+    assert_eq!(e.code, "io_error");
+    assert!(!svc.read(|d| d.enabled));
 }
 
 #[cfg(unix)]

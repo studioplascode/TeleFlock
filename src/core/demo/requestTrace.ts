@@ -16,9 +16,10 @@ const FIRST_MS = 1.9 * S;
 /** Hidden thinking: an event this often, of so many characters. */
 const EVENT_MS = 1.18 * S;
 const EVENT_CHARS = 209;
-/** A stalling request gets no event past this; the provider's pings go on. */
+/** A stalling request gets no event past this, and three more pings: then its connection is dead. */
 const STALL_MS = 54 * S;
 const PING_MS = 5 * S;
+const LAST_PINGS = 3;
 /** A refused try, from its start: the answer, the first event, the error, the next try. */
 const TRY = { answer: 22 * S, first: 40 * S, refused: 48 * S, next: 60 * S };
 const COUNTS_MS = 900;
@@ -58,7 +59,7 @@ function planned(sent: RequestTrace, plan: RequestPlan, now: number): RequestTra
     const firstAt = startedAt + FIRST_MS;
     const events = beats(firstAt, EVENT_MS, plan === "stalls" ? Math.min(now, startedAt + STALL_MS) : now);
     // One ping with the first event, then only while nothing else comes.
-    const pings = plan === "stalls" ? beats(startedAt + STALL_MS + PING_MS, PING_MS, now) : { n: 0 };
+    const pings = plan === "stalls" ? beats(startedAt + STALL_MS + PING_MS, PING_MS, Math.min(now, startedAt + STALL_MS + LAST_PINGS * PING_MS)) : { n: 0 };
     return {
       ...sent,
       ...reply(startedAt + ANSWER_MS, events, firstAt, now),

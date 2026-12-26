@@ -2,9 +2,10 @@ import { Bot, Braces, ChevronRight, Cpu, Octagon, SquareTerminal } from "lucide-
 import { useEffect, useRef, useState } from "react";
 import { core, parseAgentKey, toApiError, useAgent } from "@/core";
 import type { Job, JobsView } from "@/core/gen";
-import { cn, Elapsed, EmptyState, formatElapsed, Spinner, Tooltip, useWindowActive } from "@/design";
+import { cn, Elapsed, EmptyState, formatElapsed, Spinner, Tooltip, useCalmMotion, useWindowActive } from "@/design";
 import { hostCall, usePending } from "../api";
 import { InspectorCard } from "../inspector/InspectorCard";
+import { useSessionUi } from "../state";
 import { commandSummary, glanceText, inspectIds, jobTitle, jobsPollMs, KIND_LABEL, keepExpanded, STATUS_WORD, summaryKey, waitingText, withoutSubagents } from "./jobsModel";
 
 const KIND_ICON: Record<string, typeof Bot> = { bash: SquareTerminal, eval: Braces, task: Bot };
@@ -20,6 +21,7 @@ const STATUS_CLASS: Record<Job["status"], string> = {
  * themselves are the Subagents panel's): status, run time, omp's widget glance, the output tail of expanded (or the first
  * running) job, and Kill. Reads `jobs.list` every second while a job runs; the card summary
  * (`omp.jobs`) says when to look again otherwise. `always`: show the empty state (mobile tab).
+ * A job a tool card leads to (`shown`) opens and comes into view.
  */
 export function JobsPanel({ agentKey, always = false }: { agentKey: string; always?: boolean }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
@@ -35,6 +37,11 @@ export function JobsPanel({ agentKey, always = false }: { agentKey: string; alwa
   viewRef.current = view;
   const wanted = always || summary !== undefined;
   const key = summaryKey(summary);
+  const shown = useSessionUi((s) => (s.tab[agentKey] === "jobs" ? s.shown[agentKey] : undefined));
+  const asked = shown?.item;
+  useEffect(() => {
+    if (asked !== undefined) setExpanded((e) => new Set([...e, asked]));
+  }, [shown, asked]);
 
   const load = async () => {
     try {
@@ -60,7 +67,8 @@ export function JobsPanel({ agentKey, always = false }: { agentKey: string; alwa
     return () => clearInterval(t);
   }, [poll, hostId, agentId]);
 
-  if (!wanted || (!always && view !== undefined && view.jobs.length === 0)) return null;
+  if (!wanted || (!always && asked === undefined && view !== undefined && view.jobs.length === 0)) return null;
+  const gone = asked !== undefined && view !== undefined && !view.jobs.some((j) => j.id === asked);
   const counted = summary && commandSummary(summary, view);
   const running = counted?.running ?? 0;
   const count = running > 0 ? <span className="text-accent-hi">{running} running</span> : view ? `${view.jobs.length} recent` : null;
@@ -71,6 +79,7 @@ export function JobsPanel({ agentKey, always = false }: { agentKey: string; alwa
           <Spinner size={12} /> {waitingText(counted)}: the agent resumes when a result arrives.
         </p>
       )}
+      {gone && <p className="mb-2 rounded-md bg-ink/5 px-2.5 py-1.5 text-xs font-semibold text-mute">Job {asked} is over, and omp no longer lists it.</p>}
       {error ? (
         <EmptyState compact title={error.title} description={error.hint} />
       ) : !view ? (
@@ -87,6 +96,7 @@ export function JobsPanel({ agentKey, always = false }: { agentKey: string; alwa
               job={job}
               hostId={hostId}
               agentId={agentId}
+              shown={asked === job.id ? shown : undefined}
               open={expanded.has(job.id) || (expanded.size === 0 && inspectIds(expanded, view)[0] === job.id)}
               onToggle={() => setExpanded((e) => (e.has(job.id) ? new Set([...e].filter((id) => id !== job.id)) : new Set([...e, job.id])))}
               onView={(v) => setView(withoutSubagents(v))}
@@ -98,14 +108,22 @@ export function JobsPanel({ agentKey, always = false }: { agentKey: string; alwa
   );
 }
 
-function JobRow({ job, hostId, agentId, open, onToggle, onView }: { job: Job; hostId: string; agentId: string; open: boolean; onToggle(): void; onView(v: JobsView): void }) {
+/** `shown`: a tool card led here, another object each time. */
+function JobRow({ job, hostId, agentId, shown, open, onToggle, onView }: { job: Job; hostId: string; agentId: string; shown?: object; open: boolean; onToggle(): void; onView(v: JobsView): void }) {
   const Icon = KIND_ICON[job.kind] ?? SquareTerminal;
   const [busy, run] = usePending();
   const [armed, setArmed] = useState(false);
   const out = useRef<HTMLPreElement>(null);
+  const row = useRef<HTMLLIElement>(null);
+  const calm = useCalmMotion();
   useEffect(() => {
     if (open && out.current) out.current.scrollTop = out.current.scrollHeight;
   }, [open, job.output]);
+  useEffect(() => {
+    if (!shown) return;
+    row.current?.scrollIntoView({ behavior: calm ? "auto" : "smooth", block: "center" });
+    row.current?.animate([{ boxShadow: "0 0 0 2px color-mix(in srgb, var(--color-accent) 70%, transparent)" }, { boxShadow: "0 0 0 0 transparent" }], { duration: 1100, easing: "ease-out" });
+  }, [shown, calm]);
   useEffect(() => {
     if (!armed) return;
     const t = window.setTimeout(() => setArmed(false), 3_000);
@@ -119,7 +137,7 @@ function JobRow({ job, hostId, agentId, open, onToggle, onView }: { job: Job; ho
   const glance = glanceText(job.widget?.glance);
   const title = jobTitle(job);
   return (
-    <li className="rounded-lg bg-bg-deep/45 px-2.5 py-2 shadow-hairline" data-job={job.id}>
+    <li ref={row} className="rounded-lg bg-bg-deep/45 px-2.5 py-2 shadow-hairline" data-job={job.id}>
       <div className="flex min-w-0 items-center gap-2">
         <button type="button" onClick={onToggle} aria-expanded={open} aria-label={`${open ? "Hide" : "Show"} output of ${title}`} className="focus-ring grid size-5 shrink-0 place-items-center rounded-sm text-mute hover:text-ink">
           <ChevronRight className={cn("size-3.5 transition-transform", open && "rotate-90")} />

@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { pulseBus, termBus } from "./buses";
 import { checkSessionHeal, closeSession, core, flushCoreEvents, onAppEvent, openSession, pushInternal, refreshHost, selectBackend, startCoreWith, watchActivity } from "./client";
 import { ManualClock } from "./demo/clock";
-import type { ActivityEvent, Agent, AppEvent, HostProfile, HostState, StatePatch, ToolStatus, TranscriptItem } from "./gen";
+import type { ActivityEvent, Agent, AppEvent, HostProfile, HostState, SessionEvent, SessionSnapshot, StatePatch, ToolStatus, TranscriptItem } from "./gen";
 import { isMuted, useSettings } from "./hooks";
 import { coreStore } from "./store/store";
 import { createTauriTransport } from "./transport/tauri";
@@ -324,6 +324,83 @@ describe("client pipeline", () => {
     closeSession(key);
   });
 
+  test("omp quit and is resumed in its pane: the open session loads, its rows on show, and never reads as ended again", async () => {
+    const key = "lab::back";
+    patchLab([{ op: "agent", id: "back", value: ompAgent("back", "review") }]);
+    openAnswers.push(Promise.resolve(snapshotOf("back", [user("u1")])));
+    openSession(key);
+    await settle();
+    flushCoreEvents();
+    emit({ type: "session", hostId: "lab", agentId: "back", ev: { k: "ended", reason: "omp exited" } });
+    patchLab([{ op: "agent", id: "back", value: null }]);
+    expect(coreStore.getState().sessions[key]?.status).toBe("ended");
+    openAnswers.push(Promise.resolve(snapshotOf("back", [user("u1"), said("s1")])));
+    patchLab([{ op: "agent", id: "back", value: ompAgent("back", "review") }]);
+    flushCoreEvents();
+    expect(coreStore.getState().sessions[key]).toMatchObject({ status: "loading", itemIds: ["u1"] });
+    await settle();
+    flushCoreEvents();
+    expect(coreStore.getState().sessions[key]).toMatchObject({ status: "live", itemIds: ["u1", "s1"] });
+    closeSession(key);
+  });
+
+  test("a transcript that arrives after its session closed is no session: the next visit opens it again", async () => {
+    const key = "lab::late";
+    patchLab([{ op: "agent", id: "late", value: ompAgent("late", "running") }]);
+    openAnswers.push(Promise.resolve(snapshotOf("late", [user("u1"), tool("t1", "running")])));
+    openSession(key);
+    await settle();
+    flushCoreEvents();
+    closeSession(key);
+    // The app core sent it before it heard of the close (a reconnect re-opens every session).
+    emit({ type: "session", hostId: "lab", agentId: "late", ev: { k: "reset", snapshot: snapshotOf("late", [user("u1"), tool("t1", "running")]) } });
+    flushCoreEvents();
+    expect(coreStore.getState().sessions[key]).toBeUndefined();
+    // 20 minutes later: the agent is done, and what it said since shows.
+    openAnswers.push(Promise.resolve(snapshotOf("late", [user("u1"), tool("t1", "ok"), said("s1")])));
+    openSession(key);
+    await settle();
+    flushCoreEvents();
+    expect(coreStore.getState().sessions[key]?.itemIds).toEqual(["u1", "t1", "s1"]);
+    closeSession(key);
+  });
+
+  test("a streamed open whose answer overtakes its rows still ends on the host's newest", async () => {
+    const key = "lab::first";
+    openAnswers.push(Promise.resolve({ streamed: true }));
+    openSession(key);
+    await settle();
+    // The 0.10.2 freeze: large events are fetched, so the answer came first and the older copy was applied last.
+    const reset = (snapshot: SessionSnapshot) => emit({ type: "session", hostId: "lab", agentId: "first", ev: { k: "reset", snapshot } });
+    reset({ ...snapshotOf("first", [user("u1"), tool("t1", "running")]), cached: true });
+    reset(snapshotOf("first", [user("u1"), tool("t1", "ok"), said("s1")]));
+    flushCoreEvents();
+    const sess = coreStore.getState().sessions[key];
+    expect([sess?.status, sess?.cached, sess?.itemIds]).toEqual(["live", undefined, ["u1", "t1", "s1"]]);
+    closeSession(key);
+  });
+
+  test("a streamed open answers with nothing: the rows are the session events, live ones among them", async () => {
+    const key = "lab::st";
+    let answer: (v: unknown) => void = () => {};
+    // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
+    openAnswers.push(new Promise((r) => (answer = r)));
+    openSession(key);
+    const event = (ev: SessionEvent) => emit({ type: "session", hostId: "lab", agentId: "st", ev });
+    event({ k: "reset", snapshot: { ...snapshotOf("st", [user("u1")]), cached: true } });
+    flushCoreEvents();
+    expect(coreStore.getState().sessions[key]).toMatchObject({ status: "live", cached: true, itemIds: ["u1"] });
+    event({ k: "reset", snapshot: snapshotOf("st", [user("u1"), said("s1")]) });
+    // Came before the answer did: lost while the answer carried the rows.
+    event({ k: "upsert", item: said("s2") });
+    answer({ streamed: true });
+    await settle();
+    flushCoreEvents();
+    const sess = coreStore.getState().sessions[key];
+    expect([sess?.cached, sess?.itemIds]).toEqual([undefined, ["u1", "s1", "s2"]]);
+    closeSession(key);
+  });
+
   test("an activity feed mounted again shows what its host logged while nobody watched", async () => {
     activityLog.push({ id: "e1", at: 1, agentId: "a", agentName: "a", kind: "modelChanged", title: "Model → sonnet" });
     let unwatch = watchActivity("lab", ["lab"]);
@@ -402,7 +479,8 @@ function ompAgent(id: string, column: "running" | "review"): Agent {
   };
 }
 
-const snapshotOf = (agentId: string, items: TranscriptItem[]) => ({ agentId, meta: { fast: false, mode: "normal", todos: [], subagents: [], files: [], queue: { steering: [], followUp: [] }, caps: {} }, items, hasMore: false });
+const snapshotOf = (agentId: string, items: TranscriptItem[]) =>
+  ({ agentId, meta: { fast: false, mode: "normal", todos: [], subagents: [], files: [], queue: { steering: [], followUp: [] }, caps: {} }, items, hasMore: false }) as unknown as SessionSnapshot;
 const user = (id: string): TranscriptItem => ({ kind: "user", id, at: 1, text: "go", images: [], steering: false, synthetic: false });
 const thought = (id: string): TranscriptItem => ({ kind: "thinking", id, at: 2, text: "", streaming: false, redacted: true });
 const said = (id: string): TranscriptItem => ({ kind: "assistant", id, at: 3, text: "Done.", streaming: false });
@@ -422,8 +500,12 @@ describe("backend selection", () => {
     expect(selectBackend({ ...served, search: "?core=ws://127.0.0.1:7420/ws" }, { tauri: false, prod: false })).toMatchObject({ kind: "ws", url: "ws://127.0.0.1:7420/ws" });
   });
 
-  test("the devserver token comes from the meta tag, else ?token=", () => {
-    expect(selectBackend(served, { tauri: false, prod: true, metaToken: "m" })).toMatchObject({ token: "m" });
-    expect(selectBackend({ ...served, search: "?token=q" }, { tauri: false, prod: true, metaToken: "" })).toMatchObject({ token: "q" });
+  test("the devserver token is the page's, else the one saved for that very socket", () => {
+    const savedToken = (ws: string) => (ws === "ws://100.64.0.7:7420/ws" ? "saved" : undefined);
+    expect(selectBackend(served, { tauri: false, prod: true })).toMatchObject({ token: undefined });
+    expect(selectBackend(served, { tauri: false, prod: true, savedToken })).toMatchObject({ token: "saved" });
+    expect(selectBackend({ ...served, search: "?token=q" }, { tauri: false, prod: true, savedToken })).toMatchObject({ token: "q" });
+    // Another socket never gets it.
+    expect(selectBackend({ ...served, search: "?core=ws://evil.example/ws" }, { tauri: false, prod: false, savedToken })).toMatchObject({ url: "ws://evil.example/ws", token: undefined });
   });
 });

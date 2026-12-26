@@ -19,13 +19,11 @@ export function soleRow<A, S>({ agents, shells }: WorkspaceRows<A, S>): { kind: 
 }
 
 /**
- * The pane's name as the muted second part of a folded row, or undefined when the workspace name already says
- * it (an agent called `fix-login` in the worktree `fix-login`, or `feat/fix-login`).
+ * Whether a folded row's workspace and pane are called the same, so that one of the names says it: an agent `fix-login` in
+ * the worktree `fix-login` or `feat/fix-login`, a fan-out's agent `shortcuts-fast` on its branch `fanout/shortcuts/fast`.
  */
-export function foldedPaneLabel(identity: string, paneName: string): string | undefined {
-  const name = paneName.trim();
-  if (!name) return undefined;
-  const id = identity.trim().toLowerCase();
-  const n = name.toLowerCase();
-  return id === n || id.endsWith(`/${n}`) ? undefined : name;
+export function sameName(workspace: string, pane: string): boolean {
+  const parts = workspace.trim().toLowerCase().split("/");
+  const name = pane.trim().toLowerCase();
+  return parts.some((_, i) => parts.slice(i).join("-") === name);
 }

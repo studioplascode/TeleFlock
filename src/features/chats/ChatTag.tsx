@@ -24,7 +24,7 @@ export function ChatTag({ hostId, folder, sunset = false, className }: ChatTagPr
       title={folder ? `Chat · no repository · folder ${tildify(folder, home)}` : "Chat · no repository"}
       className={cn(
         "inline-flex max-w-full shrink-0 items-center gap-1 rounded-xs py-px pr-1.5 pl-1 font-sans text-2xs font-bold",
-        sunset ? "bg-[rgb(40_0_20/0.28)] text-white" : "bg-ink/6 text-ink-2",
+        sunset ? "bg-sun-well/28 text-on-sun" : "bg-ink/6 text-ink-2",
         className,
       )}
     >

@@ -39,7 +39,7 @@ function Strip({ agentKey, requestId, view, decline, compact }: { agentKey: stri
       aria-label="Decide for me"
       aria-busy={pending || undefined}
       data-testid="auto-answer-countdown"
-      className={cn("relative flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[16px] bg-black/20 py-1.5 pr-1.5 pl-3 text-xs font-bold", compact ? "mt-2" : "mt-2.5")}
+      className={cn("relative flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-[16px] bg-sun-well/25 py-1.5 pr-1.5 pl-3 text-xs font-bold", compact ? "mt-2" : "mt-2.5")}
     >
       <Tooltip content={view.detail}>
         {/* as tall as the buttons, so the strip keeps its height when they go */}
@@ -58,7 +58,7 @@ function Strip({ agentKey, requestId, view, decline, compact }: { agentKey: stri
               title={a.title}
               onClick={() => void (a.kind === "cancel" ? cancelCountdown(agentKey, requestId) : postponeCountdown(agentKey, requestId, a.secs))}
               className={cn(
-                "pressable focus-ring relative inline-flex touch-hit items-center rounded-full bg-white/15 px-3 whitespace-nowrap hover:bg-white/25 disabled:opacity-60",
+                "pressable focus-ring relative inline-flex touch-hit items-center rounded-full bg-white/15 px-3 whitespace-nowrap hover:bg-white/20 disabled:opacity-60",
                 compact ? "h-8" : "h-7",
               )}
             >

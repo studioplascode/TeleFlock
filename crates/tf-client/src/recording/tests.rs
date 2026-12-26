@@ -63,6 +63,7 @@ async fn record_stop_and_read_back() {
 
     let e = call::<RecordingInfo>(&rs, "recording.start", json!({})).await.unwrap_err();
     assert_eq!(e.code, "busy");
+    assert!(rs.at_work());
 
     let jpegs = [jpeg(300, 1), jpeg(200, 2), jpeg(250, 3)];
     let out: RecordingAppended = call(
@@ -106,6 +107,7 @@ async fn record_stop_and_read_back() {
     assert_eq!(call::<RecordingAppended>(&rs, "recording.append", json!({ "id": id })).await.unwrap_err().code, "invalid_params");
     let info = settled_rs(&rs, &id).await;
     assert_eq!((info.state, info.video.as_deref()), (RecordingState::Ready, Some("recording.mov")), "{info:?}");
+    assert!(!rs.at_work(), "without a voice nothing follows the video");
     assert!(!rdir.join(store::FRAMES_BIN).exists() && !rdir.join(store::FRAMES_IDX_NEW).exists());
     let mov_bytes = fs::read(rdir.join(store::VIDEO)).unwrap();
     assert_eq!(info.video_bytes, Some(mov_bytes.len() as u64));

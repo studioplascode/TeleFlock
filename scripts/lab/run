@@ -27,7 +27,8 @@ root="/tmp/tf-lab-$name"
 home="$root/home"
 xdg="$root/xdg"
 mkdir -p "$home" "$xdg/config" "$xdg/data" "$xdg/state" "$xdg/cache" "$root/run" "$root/tmp" "$root/teleflock" "$root/omp-agent" "$root/omp-natives"
-chmod 700 "$root/run" "$root/tmp"
+# This user's alone: lab.env and the logs name the lab's tf-devserver token.
+chmod 700 "$root" "$root/run" "$root/tmp"
 
 # Tools live in the caller's HOME (omp, herdr, bun, cargo); the lab sees them through PATH only.
 caller_home="${HOME:-/root}"

@@ -179,6 +179,8 @@ export const WORKSPACES: WorkspaceDef[] = [
   { id: "w9", repo: "marketing-site", branch: "redesign/hero", worktree: true, order: 8 },
   // pricing's (mcpFailures.ts): its last turn failed on two MCP servers.
   { id: "w19", repo: "marketing-site", branch: "feat/pricing-cards", worktree: true, order: 8.2 },
+  // rss's: its pull request #34 is green and merges cleanly (host.ts), so the board's Next up puts it first.
+  { id: "w20", repo: "marketing-site", branch: "feat/rss-feed", worktree: true, order: 8.3 },
   { id: "w14", repo: "marketing-site", branch: "chore/deps", worktree: true, order: 8.5, shellOnly: true },
   { id: "w10", repo: "infra", branch: "main", worktree: false, order: 9 },
   { id: "w11", repo: "infra", branch: "ci/bun-cache", worktree: true, order: 10 },
@@ -320,13 +322,22 @@ export const AGENTS: AgentDef[] = [
     todos: [phase("Linear sync", [["Map todo states to Linear workflow states", "completed"], ["Sync on todo change", "completed"], ["Tests", "completed"], ["Open the merge request", "completed"]])],
   },
   {
+    // Finished: its work is committed and pushed, and pull request #34 is green (host.ts).
+    id: "rss", kind: "omp", workspace: "w20", column: "review", model: "sonnet-5", thinking: "medium", since: 11_200, age: 13_000, ctxPct: 19, cost: 0.41,
+    title: "RSS feed for the blog",
+    line: "✓ 12 tests passed · PR #34",
+    recap: "The feed is at /rss.xml with full posts, linked in every page's head, and passes the W3C validator.",
+    files: [f("src/pages/rss.xml.ts", 58, 0, "added"), f("src/lib/feed.ts", 74, 0, "added"), f("src/lib/feed.test.ts", 66, 0, "added"), f("src/layouts/Base.astro", 3, 0)],
+  },
+  {
     id: "docs", kind: "omp", workspace: "w1", column: "done", model: "sonnet-5", thinking: "low", since: 7200, age: 9000, ctxPct: 33, cost: 0.94,
     title: "README and architecture overview", line: "merged #139 · 2h ago",
     recap: "README, the architecture overview and the migration notes are merged in #139, and the Q3 revenue report is at version 2. Waiting for your picks: the round 2 ideas are in a page to tick the ones to build.",
     files: [],
   },
   {
-    id: "gobump", kind: "omp", workspace: "w13", column: "done", model: "sonnet-5", thinking: "low", since: 2400, age: 6600, ctxPct: 21, cost: 0.38,
+    // Its idle session was compacted (./omp198): little is left in its context.
+    id: "gobump", kind: "omp", workspace: "w13", column: "done", model: "sonnet-5", thinking: "low", since: 2400, age: 6600, ctxPct: 3, cost: 0.38,
     title: "Bump Go to 1.25 and drop deprecated helpers", line: "merged #91 · 40m ago",
     files: [],
   },

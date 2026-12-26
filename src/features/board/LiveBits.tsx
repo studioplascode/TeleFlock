@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { core, useAgent } from "@/core";
-import type { ActiveTool, ContextUsage, Liveness } from "@/core/gen";
+import { type AgentView, core, getBeat, useAgent, useCore, useLastEventAt } from "@/core";
+import type { ActiveTool, ContextUsage } from "@/core/gen";
 import {
   CONTEXT_HOT_PCT,
   Elapsed,
@@ -126,20 +126,19 @@ export function AgentOrb({
 export function AgentHeartbeat({
   agentKey,
   status,
-  lastEventAt,
   height = 22,
   showAge = true,
   className,
 }: {
   agentKey: string;
   status: Status;
-  lastEventAt?: number;
   height?: number;
   showAge?: boolean;
   className?: string;
 }) {
   const live = status === "running" || status === "needs-you";
   const { beat } = useBeat(live ? agentKey : null);
+  const lastEventAt = useLastEventAt(agentKey);
   return (
     <Heartbeat
       beat={beat}
@@ -155,25 +154,39 @@ export function AgentHeartbeat({
   );
 }
 
-/**
- * True once an agent that is `working` has been silent for QUIET_AFTER_MS (`silentSince`). A single timer at the
- * threshold, not a clock subscription: the card using it re-renders when quiet flips, not every second.
- */
-export function useQuiet(working: boolean, agent: Parameters<typeof silentSince>[0]): boolean {
-  const since = working ? silentSince(agent) : undefined;
-  const due = since === undefined ? null : since + QUIET_AFTER_MS;
-  const [passed, setPassed] = useState<number | null>(() => (due !== null && Date.now() >= due ? due : null));
-  useEffect(() => {
-    if (due === null) return;
-    const t = window.setTimeout(() => setPassed(due), Math.max(0, due - Date.now()));
-    return () => clearTimeout(t);
-  }, [due]);
-  return due !== null && passed === due;
+/** How long until the agent counts as quiet (ms), 0 or less once it does; the whole span while its silence is expected. */
+function quietIn(agent: AgentView | undefined): number {
+  const since = silentSince(agent, agent && getBeat(agent.key)?.lastEventAt);
+  return since === undefined ? QUIET_AFTER_MS : since + QUIET_AFTER_MS - Date.now();
 }
 
-/** Amber "quiet 2m" chip: the agent says it's working but nothing has happened since `since` (ms epoch). */
-export function QuietChip({ since, className }: { since: number; className?: string }) {
-  const silentMs = useNow(1000) - since;
+/**
+ * True once an agent that is `working` has been silent for QUIET_AFTER_MS (`silentSince`). A timer looks at its beat
+ * when that may be, instead of following a clock or its every event: the card using it re-renders when quiet flips.
+ */
+export function useQuiet(working: boolean, agent: AgentView | undefined): boolean {
+  const [quiet, setQuiet] = useState(() => working && quietIn(agent) <= 0);
+  useEffect(() => {
+    if (!working) {
+      setQuiet(false);
+      return;
+    }
+    let timer = 0;
+    const look = () => {
+      const left = quietIn(agent);
+      setQuiet(left <= 0);
+      // Quiet already: its next event has to end that soon.
+      timer = window.setTimeout(look, left > 0 ? left : 1000);
+    };
+    look();
+    return () => clearTimeout(timer);
+  }, [working, agent]);
+  return working && quiet;
+}
+
+/** Amber "quiet 2m" chip: the agent says it's working but nothing has happened since its last event. */
+export function QuietChip({ agentKey, className }: { agentKey: string; className?: string }) {
+  const silentMs = useNow(1000) - (useLastEventAt(agentKey) ?? 0);
   return (
     <span
       className={cn(
@@ -215,7 +228,7 @@ export function LiveLine({
   running,
   className,
 }: {
-  live: Liveness;
+  live: AgentView["live"];
   turnStartedAt?: number;
   running: boolean;
   className?: string;
@@ -243,26 +256,27 @@ export function LiveLine({
 const TPS_SAMPLES = 24;
 
 /**
- * Rolling tok/s sparkline, sampled once a second from the agent's `live.tps` on the shared clock
- * (which holds still while the window is inactive, so sampling pauses too). A flat zero line has
- * nothing to scroll: it stops sampling (and re-rendering) until tokens flow again.
+ * Rolling tok/s sparkline, sampled once a second from the agent's beat on the shared clock (which
+ * holds still while the window is inactive, so sampling pauses too). A flat zero line has nothing to
+ * scroll: it stops sampling (and re-rendering) until tokens flow again.
  */
-export function TpsSparkline({ tps, status, className }: { tps: number | undefined; status: Status; className?: string }) {
+export function TpsSparkline({ agentKey, status, className }: { agentKey: string; status: Status; className?: string }) {
   // starts as a flat line (two points draw it), which is also all a never-busy agent ever shows
   const [samples, setSamples] = useState<{ at: number; values: number[] }>(() => ({ at: 0, values: [0, 0] }));
   const values = samples.values;
-  const latest = tps ?? 0;
-  const flat = latest === 0 && values.every((v) => v === 0);
+  const producing = useCore((s) => (s.beats[agentKey]?.tps ?? 0) > 0);
+  const flat = !producing && values.every((v) => v === 0);
   const now = useNow(flat ? null : 1000);
-  // one sample per clock tick (not per tps patch), using the latest rendered value
   useEffect(() => {
     if (flat) return;
-    setSamples((s) => (s.at === now ? s : { at: now, values: s.values.length >= TPS_SAMPLES ? [...s.values.slice(s.values.length - TPS_SAMPLES + 1), latest] : [...s.values, latest] }));
-  }, [now, flat, latest]);
+    const tps = getBeat(agentKey)?.tps ?? 0;
+    setSamples((s) => (s.at === now ? s : { at: now, values: [...s.values.slice(1 - TPS_SAMPLES), tps] }));
+  }, [now, flat, agentKey]);
   return (
-    <div className={cn("flex items-center gap-1.5", className)}>
+    // in a narrow lane the line gives way, not the figure
+    <div className={cn("flex min-w-0 items-center gap-1.5", className)}>
       <Sparkline values={values} status={status} height={18} className="w-14" aria-label="Tokens per second" />
-      <span className="shrink-0 font-mono text-2xs whitespace-nowrap text-mute tabular">{Math.round(latest)} tok/s</span>
+      <span className="shrink-0 font-mono text-2xs whitespace-nowrap text-mute tabular">{Math.round(values.at(-1) ?? 0)} tok/s</span>
     </div>
   );
 }

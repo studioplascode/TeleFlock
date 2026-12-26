@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { projectWindow } from "@/core/limits";
 import type { LimitWindow } from "@/core/gen";
-import { expiredLogin, formatPlan, formatSpanShort, modelAccessLines, paceAlert, paceStatus, tierLabel, windowLabel } from "./limitsUi";
+import { balanceLeft, expiredLogin, formatPlan, formatSpanShort, limitsOwner, modelAccessLines, paceAlert, paceStatus, tierLabel, usedAmount, windowLabel, windowLeft } from "./limitsUi";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -11,6 +11,29 @@ const NOW = 1_800_000_000_000;
 function win(over: Partial<LimitWindow> = {}): LimitWindow {
   return { id: "anthropic:7d", label: "Claude 7 Day", window: "7 Day", durationMs: 7 * DAY, resetsAt: NOW + 6 * DAY, used: 0.1, status: "ok", unit: "percent", notes: [], samples: [], ...over };
 }
+
+test("amounts read in the provider's own unit", () => {
+  expect(usedAmount({ amount: 0.00421, limit: 1, unit: "kwh" })).toBe("0.0042 / 1 kWh");
+  expect(usedAmount({ amount: 3.1, limit: 20, unit: "usd" })).toBe("$3.10 / $20.00");
+  expect(usedAmount({ amount: 5000, limit: 20_000, unit: "tokens" })).toBe("5,000 / 20,000 tokens");
+  expect(usedAmount({ unit: "percent" })).toBeUndefined();
+  expect(balanceLeft({ remaining: 9.2, unit: "usd" })).toBe("$9.20 left");
+  expect(balanceLeft({ remaining: -1.5, unit: "usd" })).toBe("$1.50 overdrawn");
+  expect(balanceLeft({ remaining: 12.345, unit: "credits" })).toBe("12.35 credits left");
+  expect(balanceLeft({ unit: "usd" })).toBeUndefined();
+});
+
+test("a window past its limit says how far", () => {
+  expect(windowLeft({ used: 1.07, remaining: 0 })).toBe("107% used");
+  expect(windowLeft({ used: 1, remaining: 0 })).toBe("0% left");
+  expect(windowLeft({ used: 0.57, remaining: 0.43 })).toBe("43% left");
+  expect(windowLeft({})).toBeUndefined();
+});
+
+test("an API key's limits name nobody instead of the provider's id", () => {
+  expect(limitsOwner({ provider: "neuralwatt", label: "neuralwatt" })).toBeUndefined();
+  expect(limitsOwner({ provider: "anthropic", label: "you@flock.dev" })).toBe("you@flock.dev");
+});
 
 describe("paceAlert", () => {
   test("a window that runs out before its reset says when, briefly and in full", () => {

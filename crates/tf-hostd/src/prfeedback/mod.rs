@@ -225,6 +225,16 @@ impl Service {
         out
     }
 
+    /// Changes the settings, once they are saved.
+    fn change<R>(&self, f: impl FnOnce(&mut StoreData) -> Result<R, ApiError>) -> Result<R, ApiError> {
+        let mut data = self.data.lock().unwrap();
+        let mut next = data.clone();
+        let out = f(&mut next)?;
+        self.write(&next)?;
+        *data = next;
+        Ok(out)
+    }
+
     /// Writes down what was noted, if anything.
     fn flush(&self) {
         if self.dirty.load(Ordering::Relaxed) {
@@ -232,25 +242,28 @@ impl Service {
         }
     }
 
+    /// [`Self::write`]; what can't be written now the end of the next round writes.
+    fn save(&self, data: &StoreData) {
+        match self.write(data) {
+            Ok(()) => self.dirty.store(false, Ordering::Relaxed),
+            Err(e) => {
+                self.dirty.store(true, Ordering::Relaxed);
+                warn!("PR feedback: {}", e.message);
+            }
+        }
+    }
+
     /// Writes `data` (atomically, fsynced), unless the file holds it already: a round that found
     /// nothing new (GitHub's 304s) writes nothing.
-    fn save(&self, data: &StoreData) {
-        self.dirty.store(false, Ordering::Relaxed);
-        let bytes = match serde_json::to_vec(data) {
-            Ok(b) => b,
-            Err(e) => {
-                warn!(path = %self.file.display(), "PR feedback: save failed: {e}");
-                return;
-            }
-        };
+    fn write(&self, data: &StoreData) -> Result<(), ApiError> {
+        let failed = |e: std::io::Error| ApiError::new("io_error", format!("write {}: {e}", self.file.display()));
+        let bytes = serde_json::to_vec(data).map_err(|e| failed(e.into()))?;
         let hash = content_hash(&bytes);
-        if self.saved.load(Ordering::Relaxed) == hash {
-            return;
+        if self.saved.load(Ordering::Relaxed) != hash {
+            crate::paths::write_atomic(&self.file, &bytes).map_err(failed)?;
+            self.saved.store(hash, Ordering::Relaxed);
         }
-        match crate::paths::write_atomic(&self.file, &bytes) {
-            Ok(()) => self.saved.store(hash, Ordering::Relaxed),
-            Err(e) => warn!(path = %self.file.display(), "PR feedback: save failed: {e}"),
-        }
+        Ok(())
     }
 
     async fn run(self: Arc<Self>, every: Duration, cancel: CancellationToken) {
@@ -405,7 +418,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod, client: &ClientHandle) -> Result
     match req {
         M::PrFeedbackConfigReq(_) => to_value(config(ctx, &svc).await),
         M::PrFeedbackConfigSet(p) => {
-            let wake = svc.with(|d| d.configure(p.enabled, p.repo.as_ref()))?;
+            let wake = svc.change(|d| d.configure(p.enabled, p.repo.as_ref()))?;
             info!(enabled = ?p.enabled, repo = ?p.repo.as_ref().map(|r| &r.repo), device = %client.info().device, "PR feedback: settings changed");
             if wake {
                 svc.kick.notify_one();

@@ -12,6 +12,7 @@ import { reduceSafely } from "./store/reduceSafely";
 import type { CoreEvent, Effect } from "./store/state";
 import { coreStore } from "./store/store";
 import { createDemoTransport } from "./transport/demo";
+import { keepToken, savedToken, tokenRefused } from "./transport/devToken";
 import { createTauriTransport, inTauri } from "./transport/tauri";
 import type { Backend, CoreTransport } from "./transport/types";
 import { createWsTransport } from "./transport/ws";
@@ -28,22 +29,22 @@ export interface CoreClient {
   readonly backend: Backend;
 }
 
-type Selection = { kind: "tauri" } | { kind: "demo"; empty: boolean; long: number } | { kind: "ws"; url: string; token?: string; fallback: boolean };
+type WsSelection = { kind: "ws"; url: string; token?: string; fallback: boolean };
+type Selection = { kind: "tauri" } | { kind: "demo"; empty: boolean; long: number } | WsSelection;
 
 /**
- * Backend auto-selection (architecture §6.1). `metaToken` is the devserver's per-launch token from
- * `<meta name="tf-token">`; `?token=` covers a UI served from elsewhere (vite dev).
+ * Backend auto-selection (architecture §6.1). The devserver's token is the page's `?token=`, else the one this tab used
+ * for that socket before (`savedToken`).
  */
 export function selectBackend(
   loc: { search: string; protocol: string; host: string },
-  opts: { tauri: boolean; prod: boolean; envUrl?: string; metaToken?: string },
+  opts: { tauri: boolean; prod: boolean; envUrl?: string; savedToken?: (ws: string) => string | undefined },
 ): Selection {
   const q = new URLSearchParams(loc.search);
   // `?demo&long=2000`: seed forge::pool with N extra transcript rows (long-transcript perf testing).
   const long = Math.max(0, Math.min(50_000, Math.floor(Number(q.get("long")) || 0)));
   if (q.has("demo")) return { kind: "demo", empty: q.get("demo") === "empty", long };
   if (opts.tauri) return { kind: "tauri" };
-  const token = opts.metaToken || q.get("token") || undefined;
   const scheme = loc.protocol === "https:" ? "wss:" : "ws:";
   let queryCore = q.get("core");
   // Production: a crafted `?core=` link must not point the served UI at someone else's socket.
@@ -56,11 +57,10 @@ export function selectBackend(
     }
   }
   const explicit = queryCore ?? opts.envUrl;
-  if (explicit) return { kind: "ws", url: explicit, token, fallback: false };
-  if (opts.prod && (loc.protocol === "http:" || loc.protocol === "https:")) {
-    // Served by tf-devserver: same-origin `/ws`. Unreachable → demo.
-    return { kind: "ws", url: `${scheme}//${loc.host}/ws`, token, fallback: true };
-  }
+  // Served by tf-devserver: same-origin `/ws`. Unreachable → demo.
+  const served = opts.prod && (loc.protocol === "http:" || loc.protocol === "https:");
+  const url = explicit || (served ? `${scheme}//${loc.host}/ws` : undefined);
+  if (url) return { kind: "ws", url, token: q.get("token") || opts.savedToken?.(url), fallback: !explicit };
   return { kind: "demo", empty: false, long };
 }
 
@@ -149,9 +149,13 @@ function ingest(e: AppEvent, source: "transport" | "demo"): void {
     demoTunnels = e.tunnels;
     e = { type: "tunnels", tunnels: [...realTunnels, ...demoTunnels] };
   }
+  // Of a session nobody has open: one that comes late (a `reset` sent just before the close went out) would leave a
+  // transcript here that no event keeps current, and the next visit would take it for the open one.
+  let left = false;
   if (e.type === "session") {
     const key = agentKey(e.hostId, e.agentId);
     if (sessionRefs.has(key)) sessionHeardAt.set(key, Date.now());
+    else left = true;
   }
   // Each listener on its own: one that throws costs neither the others nor the event itself.
   for (const l of rawListeners) {
@@ -163,7 +167,7 @@ function ingest(e: AppEvent, source: "transport" | "demo"): void {
   }
   if (e.type === "pulse") pulseBus.emit(e.hostId, e.at, e.pulses);
   else if (e.type === "term") termBus.emit(e.hostId, e.termId, e.ev);
-  else batcher.push(e);
+  else if (!left) batcher.push(e);
 }
 
 /** Feeds a synthetic event through the ordered pipeline. */
@@ -285,8 +289,9 @@ export function onAppEvent(cb: (e: AppEvent) => void): () => void {
 
 /** `state.get` for one host, applied in order with the event stream. */
 export async function refreshHost(hostId: string): Promise<void> {
+  const asked = coreStore.getState().hosts[hostId]?.rev ?? null;
   const state = await core.host(hostId).call("state.get", {});
-  pushInternal({ type: "$stateGet", hostId, state });
+  pushInternal({ type: "$stateGet", hostId, state, asked });
 }
 
 /** Refreshes every host that is online. */
@@ -317,19 +322,23 @@ const healer = new SessionHealer({
 const REOPEN_AFTER_MS = 3000;
 
 /**
- * `session.open` → reset. A failed open leaves a transcript on show as it was, whoever asked. Without one, a host that
- * was too slow, too busy or gone for now is asked again while the session stays open ("Loading…" stays, and a host that
- * reconnects opens it by itself); anything else shows as the error.
+ * Opens the session at the app core, which sends what the page shows as session events, in one order with the live
+ * ones (`stream`): at once a copy it holds (`SessionSnapshot.cached`), then the host's newest rows, asked for again
+ * until they came. Only a host that is asked without the core (the demo) answers with the rows. An open the core had
+ * nothing to show for can fail: a transcript on show stays as it was; without one, a host that was too slow, too busy
+ * or gone for now is asked again while the session stays open ("Loading…" stays, and a host that reconnects opens it
+ * by itself); anything else shows as the error.
  */
 async function loadSession(key: string): Promise<void> {
   const { hostId, agentId } = parseAgentKey(key);
   const load = Symbol(key);
   sessionLoads.set(key, load);
-  if (!coreStore.getState().sessions[key]) pushInternal({ type: "$sessionLoading", hostId, agentId });
+  // One that ended or failed, asked for again (its omp is back), is no longer over.
+  if (coreStore.getState().sessions[key]?.status !== "live") pushInternal({ type: "$sessionLoading", hostId, agentId });
   try {
-    const snapshot = await core.host(hostId).call("session.open", { agentId, limit: 200 });
+    const snapshot = await core.host(hostId).call("session.open", { agentId, limit: 200, stream: true });
     if (!sessionRefs.has(key) || sessionLoads.get(key) !== load) return;
-    pushInternal({ type: "session", hostId, agentId, ev: { k: "reset", snapshot } });
+    if (!("streamed" in snapshot)) pushInternal({ type: "session", hostId, agentId, ev: { k: "reset", snapshot } });
   } catch (err) {
     if (!sessionRefs.has(key) || sessionLoads.get(key) !== load) return;
     if (coreStore.getState().sessions[key]?.status === "live") {
@@ -355,10 +364,12 @@ export function openSession(key: string): () => void {
   startCore();
   clearTimeout(releaseTimers.get(key));
   releaseTimers.delete(key);
+  // Still open, its close lingering: what shows is current. Anything else asks, whatever the store holds.
+  const lingers = sessionRefs.has(key) && coreStore.getState().sessions[key]?.status === "live";
   const n = sessionRefs.get(key) ?? 0;
   sessionRefs.set(key, n + 1);
   healer.sync();
-  if (n === 0 && coreStore.getState().sessions[key]?.status !== "live") void loadSession(key);
+  if (n === 0 && !lingers) void loadSession(key);
   let released = false;
   return () => {
     if (released) return;
@@ -427,10 +438,11 @@ export async function loadOlder(key: string, limit = 100): Promise<void> {
 /** Loads (or pages, with `older`) the activity feed of one host into the store. */
 export async function loadActivity(hostId: string, older: boolean): Promise<void> {
   const cur = coreStore.getState().activity[hostId];
-  const before = older ? cur?.events[cur.events.length - 1]?.at : undefined;
-  if (older && (!cur?.hasMore || before === undefined)) return;
-  const page = await core.host(hostId).call("host.activity", { limit: 100, ...(before !== undefined ? { before } : {}) });
-  pushInternal({ type: "$activity", hostId, page, append: older || Boolean(cur) });
+  const oldest = older ? cur?.events.at(-1)?.at : undefined;
+  if (older && (!cur?.hasMore || oldest === undefined)) return;
+  // One ms later than the oldest loaded: others of that ms come along (the store drops those it has).
+  const page = await core.host(hostId).call("host.activity", { limit: 100, ...(oldest !== undefined ? { before: oldest + 1 } : {}) });
+  pushInternal({ type: "$activity", hostId, page, older });
 }
 
 /**
@@ -520,23 +532,27 @@ export function startCore(): void {
     tauri: inTauri(),
     prod: import.meta.env?.PROD ?? false,
     envUrl: import.meta.env?.VITE_TF_CORE as string | undefined,
-    metaToken: typeof document === "undefined" ? undefined : (document.querySelector<HTMLMetaElement>('meta[name="tf-token"]')?.content ?? undefined),
+    savedToken,
   });
   if (sel.kind === "tauri") install(createTauriTransport());
   else if (sel.kind === "ws") {
-    install(
-      createWsTransport({
-        url: sel.url,
-        token: sel.token,
-        onFirstFailure: sel.fallback
-          ? () => {
-              console.info("[core] devserver unreachable; using the demo backend");
-              startDemoBackend(false, 0);
-            }
-          : undefined,
-      }),
-    );
+    if (sel.token) keepToken(sel.url, sel.token);
+    install(createWsTransport({ url: sel.url, token: sel.token, onFirstFailure: () => void noFirstLink(sel) }));
   } else startDemoBackend(sel.empty, sel.long);
+}
+
+/**
+ * The page never reached its devserver. When that wants a token the page doesn't have (none, or that of an earlier
+ * start), the page says so; else a page tf-devserver serves runs the demo.
+ */
+async function noFirstLink(sel: WsSelection): Promise<void> {
+  if (await tokenRefused(sel.url, sel.token)) {
+    transport?.close?.();
+    useUi.getState().setNeedsToken();
+  } else if (sel.fallback) {
+    console.info("[core] devserver unreachable; using the demo backend");
+    startDemoBackend(false, 0);
+  }
 }
 
 function startDemoBackend(empty: boolean, long: number): void {

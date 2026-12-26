@@ -100,7 +100,7 @@ export function PreviewSheet(props: { tunnel: TunnelInfo | null; onClose(): void
 // Android app: its own window (plugin open_preview, no IPC); phone-sized layout: sets the sheet's tunnel; desktop: system browser.
 export function showPreview(tunnel: TunnelInfo, mobile: boolean, sheet: (t: TunnelInfo) => void): void;
 
-// @/features/worktree/FolderBrowser       remote folder picker (fs.home / fs.list, git badges, keyboard)
+// @/features/worktree/FolderBrowser       remote folder picker (fs.home / fs.list, git badges, keyboard); its filter goes with it (key it by host)
 export function FolderBrowser(props: { hostId: string; mode: "repo" | "folder"; value?: string; onSelect(p: FolderPick): void; onConfirm?(p: FolderPick): void; initialPath?: string; autoFocus?: boolean; className?: string }): JSX.Element;
 ```
 
@@ -116,6 +116,10 @@ export function FolderBrowser(props: { hostId: string; mode: "repo" | "folder"; 
   host's `defaultBase` (`origin/main`) and sends no `base` (hostd fetches it, forks, drops the upstream); the preview
   shows the fetch and `--base`. Explicit picks (local `main`, HEAD, any branch) are sent. Older hosts without
   `defaultBase` get the shown ref (default branch, else HEAD).
+- Keyboard (`shared/useWizardKey.ts`): Ctrl/⌘+Enter does what the primary button of the step does, from any field, in New
+  worktree, Fan out and New agent; a held key counts once. A step opens with the focus in its first field (New worktree's
+  agent step: in the prompt).
+- Long forms say when they open on text from before, and how to begin again (`shared/KeptNote.tsx`).
 - Launches (`shared/launches.ts`: New agent, New worktree, Fan out, Past sessions). A launch lives in one store, not in its
   dialog: `startLaunch(spec)`; the dialog shows it (`useLaunchForm` / `useShownLaunch`) and can be left at any moment ("Keep
   working", Esc, ✕, the backdrop). While it stays open: progress, then a success burst and the new agent's session as soon as

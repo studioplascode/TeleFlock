@@ -651,7 +651,7 @@ fn store_bounds_and_bad_files() {
     assert!(d.get("default", "s10").is_err(), "dismissed 30 days ago");
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("pulls.json");
-    d.save(&file).unwrap();
+    std::fs::write(&file, serde_json::to_vec(&d).unwrap()).unwrap();
     assert_eq!(
         StoreData::load(&file).list("default").len(),
         d.list("default").len()
@@ -1232,7 +1232,7 @@ mod on_a_host {
             };
             let app = ClientHandle::with_features("c1".into(), info, features);
             ctx.state.attach_client(&app);
-            ctx.notify.client_attached("lab", &app);
+            ctx.notify.client_attached(&ctx.state, "lab", &app);
             Host {
                 svc: service(&ctx.paths.home),
                 ctx,
@@ -1286,10 +1286,12 @@ mod on_a_host {
                 session_id: Some(self.sid.clone()),
                 ..presented(Some("Set"), numbers)
             };
-            self.svc.with(|d| {
-                d.present("lab", p, || "ps1".into(), 10).unwrap();
-                d.noted("lab", "ps1", "n1".into());
-            });
+            self.svc
+                .with(|d| {
+                    d.present("lab", p, || "ps1".into(), 10).unwrap();
+                    d.noted("lab", "ps1", "n1".into());
+                })
+                .await;
             let open: Vec<PullRequest> = numbers
                 .iter()
                 .map(|n| pr(*n, "main", &format!("b{n}"), &[]))
@@ -1355,11 +1357,9 @@ mod on_a_host {
         follow(&host.ctx);
         assert_eq!(of(&host), card("term_new", "ana"));
         assert_eq!(host.published().session_id.as_deref(), Some(sid.as_str()));
-        let written = host.svc.file.metadata().unwrap().modified().unwrap();
         let rev = host.svc.read(|d| d.rev);
         follow(&host.ctx);
-        assert_eq!(host.svc.read(|d| d.rev), rev);
-        assert_eq!(host.svc.file.metadata().unwrap().modified().unwrap(), written, "nothing moved, nothing written");
+        assert_eq!(host.svc.read(|d| d.rev), rev, "nothing moved, nothing to write");
 
         host.ctx.state.park(ParkedRecord {
             agent_id: "term_new".into(),
@@ -1429,10 +1429,12 @@ mod on_a_host {
                 refresh: false,
             })
         };
-        host.svc.with(|d| {
-            let reviews = [1, 2].map(|n| review(n, Some(PullVerdict::Approved), None));
-            d.update("lab", "ps1", None, &reviews, None, 20).unwrap();
-        });
+        host.svc
+            .with(|d| {
+                let reviews = [1, 2].map(|n| review(n, Some(PullVerdict::Approved), None));
+                d.update("lab", "ps1", None, &reviews, None, 20).unwrap();
+            })
+            .await;
 
         host.svc.cache.answered(REPO, &[ended(1, "MERGED", 50)]).await;
         let view = host.call(get()).await.unwrap();
@@ -1450,7 +1452,7 @@ mod on_a_host {
         // The user merges the last one in the app: what `pulls.merge` reads right after.
         let last = [ended(2, "MERGED", 60)];
         host.svc.cache.answered(REPO, &last).await;
-        note(&host.ctx, &host.svc, REPO, &last, "Pixel");
+        note(&host.ctx, &host.svc, REPO, &last, "Pixel").await;
         let done = host.published();
         assert_ne!(done.status, PullSetStatus::Review);
         assert_eq!(done.finished.map(|f| f.merged), Some(2));
@@ -1458,7 +1460,8 @@ mod on_a_host {
         assert_eq!(host.call(send("again")).await.unwrap_err().code, "invalid_params");
     }
 
-    /// Putting a set aside deals with it: its notification goes from every device.
+    /// Putting a set aside deals with it: its notification goes from every device, and the file has
+    /// it by the time the app is answered.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_set_put_aside_is_read_everywhere() {
         let host = Host::start("s-aside").await;
@@ -1472,5 +1475,7 @@ mod on_a_host {
         });
         host.call(aside).await.unwrap();
         assert_eq!(host.read_everywhere(), [(vec!["n1".to_string()], Some("Pixel".to_string()))]);
+        let kept = StoreData::load(&host.ctx.paths.home.join("pulls.json"));
+        assert_eq!(kept.get("lab", "ps1").unwrap().status, PullSetStatus::Dismissed);
     }
 }

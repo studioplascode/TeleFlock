@@ -32,11 +32,12 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 zstd = "0.14"
 async-compression = { version = "0.4", features = ["tokio", "zstd"] }
 # The TeleFlock Browser (browser/): DevTools WebSockets to the browser and from agents (its
-# proxy), the base64 frames of agents' connections, their HTTP requests.
+# proxy), the base64 frames of agents' connections, their HTTP requests, the addresses in both.
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 base64 = "0.22"
 httparse = "1"
+url = "2"
 tf-dictation = { path = "../tf-dictation", optional = true }
 
 [target.'cfg(not(target_os = "android"))'.dependencies]

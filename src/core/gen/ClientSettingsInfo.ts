@@ -4,4 +4,9 @@ import type { ClientSettingsRev } from "./ClientSettingsRev";
 /**
  * What a host keeps now (`HostInfo.clientSettings`); a kind is absent while nothing is saved for it.
  */
-export type ClientSettingsInfo = { desktop?: ClientSettingsRev, mobile?: ClientSettingsRev, };
+export type ClientSettingsInfo = { desktop?: ClientSettingsRev, mobile?: ClientSettingsRev, shared?: ClientSettingsRev, 
+/**
+ * `true` on hosts that can keep a `shared` set, saved or not (≥ 0.10.3). Absent from older
+ * ones, so apps leave those settings in the set of their kind there.
+ */
+keepsShared?: boolean, };

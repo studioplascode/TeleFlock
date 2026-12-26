@@ -1,4 +1,5 @@
 import { type PointerEvent, type ReactNode, type RefObject, useRef } from "react";
+import { cn } from "@/design";
 import { useMirrorBox } from "@/features/refs/ComposerRefs";
 import type { Replacement } from "./replacements";
 
@@ -37,8 +38,8 @@ function markTitle(m: Replacement, learning: boolean): string {
   return learning ? `Heard “${m.said}”. Click to put it back: Rambler keeps it as said next time` : `Heard “${m.said}”. Click to put it back`;
 }
 
-/** `marks` (in `text`, in order) of a text area; nothing for another kind of field, or none to show. */
-export function useReplacementMarks(ta: RefObject<HTMLTextAreaElement | null>, text: string, marks: readonly Replacement[], revert: (i: number) => void, learning = false): ReplacementMarks {
+/** `marks` (in `text`, in order) of a text area; nothing for another kind of field, or none to show. `tone`: on the ask card's sunset background. */
+export function useReplacementMarks(ta: RefObject<HTMLTextAreaElement | null>, text: string, marks: readonly Replacement[], revert: (i: number) => void, learning = false, tone?: "sun"): ReplacementMarks {
   const mirror = useRef<HTMLDivElement>(null);
   const box = useMirrorBox(ta, mirror, text);
   const hovered = useRef<number | null>(null);
@@ -50,7 +51,11 @@ export function useReplacementMarks(ta: RefObject<HTMLTextAreaElement | null>, t
     marks.forEach((m, i) => {
       if (m.start > at) parts.push(text.slice(at, m.start));
       parts.push(
-        <span key={`${m.start}:${m.term}`} data-mark={i} className="underline decoration-accent/60 decoration-dotted decoration-[1.5px] underline-offset-[3px] [text-decoration-skip-ink:none]">
+        <span
+          key={`${m.start}:${m.term}`}
+          data-mark={i}
+          className={cn("underline decoration-dotted decoration-[1.5px] underline-offset-[3px] [text-decoration-skip-ink:none]", tone === "sun" ? "decoration-on-sun/80" : "decoration-accent/60")}
+        >
           {text.slice(m.start, m.end)}
         </span>,
       );

@@ -42,7 +42,7 @@ fn subagent_refused(category: Option<&str>) -> TurnError {
 
 fn models() -> ModelCatalog {
     let model = |id: &str, label: &str| ModelInfo { provider: "anthropic".into(), id: id.into(), label: Some(label.into()), thinking: vec![], context_window: None };
-    ModelCatalog { models: vec![model("claude-opus-5-5", "Claude Opus 5.5"), model("claude-sonnet-5-5", "Claude Sonnet 5.5")], roles: vec![], preset: None }
+    ModelCatalog { models: vec![model("claude-opus-5-5", "Claude Opus 5.5"), model("claude-sonnet-5-5", "Claude Sonnet 5.5")], roles: vec![], preset: None, refreshing: false }
 }
 
 fn with_rules(rules: Vec<RefusalRule>) -> (tempfile::TempDir, Refusals) {

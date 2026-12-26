@@ -25,4 +25,15 @@ refusalRetry: boolean,
  * `agent.shell` works: omp's quick commands (`!`, `!!`, `$`, `$$`) run in the session
  * (TeleFlock's bridge ≥ 2.5.0 in omp's TUI).
  */
-shell: boolean, };
+shell: boolean, 
+/**
+ * `agent.btwInject` works: the message a side answer drafted goes to the agent as omp sends
+ * it (hosts ≥ 0.10.3, bridge ≥ 2.13.0, omp ≥ 19.8.2).
+ */
+btwInject?: boolean, 
+/**
+ * omp has a side conversation of its own for what is asked while the agent works
+ * (`agent.btw` with `aside`; hosts ≥ 0.10.3, bridge ≥ 2.13.0, omp ≥ 19.8.2): a question
+ * asked while another is answered waits for it.
+ */
+btwAside?: boolean, };

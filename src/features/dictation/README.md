@@ -44,7 +44,8 @@ again once refused, and WebView2 (the Windows window's speech recognition) remem
 - `MicBlocked.tsx`: the notice above a text box (`useRamblerDictation`'s `panel`, so the session composer, Dispatch,
   the ask card and Quick answer all show it), with the button and Hide.
 
-Rambler (the logic in `@/core/rambler`, `rambler.test.ts`, and `@/core/ai`: `suggestRamble`, `ramblePrompt`,
+Rambler (the logic in `@/core/rambler`, `rambler.test.ts`; the call, `suggestRamble`, and its system prompt in
+`@/core/ai`; the user message and what is taken from the answer in `@/core/ramblePrompt`: `ramblePrompt`,
 `parseRamble`, and `parseRambleFixes`: the speech-recognition slips the model says it fixed, a `<fixes>` block after
 the prompt, which the result carries as `fixes`, unchecked):
 - `useRamblerDictation.tsx`: the hook every text box uses instead of `useDictation`. With Rambler off (Settings →
@@ -54,6 +55,15 @@ the prompt, which the result carries as `fixes`, unchecked):
   call over the whole transcript and waits as long as the model works on it; the box is filled once (one undoable
   edit), and the hook returns the `panel` to render above the box. **Use as dictated** / **Cancel** stop the call
   meanwhile (the words go in now, or nowhere until "Use as dictated" on the strip); the late rewrite is dropped.
+- `rambleContext.ts`: what the model is told besides the transcript (docs/architecture.md §6.10 "What it is told"), for
+  the box's target (`VocabTarget`): from the host the newest exchange of the agent's session or subagent, or Dispatch's
+  repository in short (`session.dictationContext`, hosts ≥ 0.10.3; else the rows the app holds, a subagent's
+  `session.subagentDigest`), a `/btw` conversation's own turns; from the app the agent's work, the question or plan that
+  waits, the replies and follow-ups on offer, the vocabulary with fresh host words, the person's corrections and keeps,
+  and what the box holds. Fetched when the mic goes on and off (`primeContext`), waited for 3 s at most; a box without a
+  target gets the person's words and its draft (`wordsContext`). `ramblePrompt` bounds it: 10 000 characters in all.
+- `DictatedField.tsx`: a field with the microphone for whatever isn't a composer, and `useFieldText`, whose send waits
+  for the words still on their way.
 - `RamblerCard.tsx`: the card while dictating (the transcript as heard, the words being heard in italics) and
   tidying (who tidies, what the call does, the time it has taken; **Use as dictated**, **Cancel**), the strip after
   the fill (**Use raw transcript** / **Undo**, or why the words were kept as dictated) and the one after a cancel;
@@ -63,14 +73,13 @@ the prompt, which the result carries as `fixes`, unchecked):
 - `edit.ts`: `replaceRange` (an `insertText` edit on a focused box so Ctrl+Z works, else a draft write).
 
 Flock vocabulary (docs/architecture.md §6.16 "Hotwords", §3.47):
-- `vocabulary.ts`: the ranked words of a text box's target (`VocabTarget`: an agent, or Dispatch's repository on its
-  host): the person's own words first (Your words, below), the target's names, the host's files and identifiers
+- `vocabulary.ts`: the ranked words of a text box's target (`VocabTarget`: an agent, with the subagent, side
+  conversation or question the words go to, or Dispatch's repository on its host): the person's own words first (Your words, below), the target's names, the host's files and identifiers
   (`session.vocabulary`, fetched while the box shows and kept 20 s; hosts before 0.10.0 are skipped for 10 min),
   terms typed lately on this device (`rememberTerms` on send), the flock's agent and host names and slash commands,
   by turns, at most 300 (`buildVocabulary`). The desktop engine gets `hotwordsOf` at `dictation.start` (Parakeet
-  hotwords), Android `biasingOf` (`EXTRA_BIASING_STRINGS`, spoken words), Rambler `rambleContext` (target, the
-  agent's work from the board, the vocabulary with fresh host words, the person's corrections and keeps); a box
-  without a target gets the person's words alone (`wordsVocabulary`, `wordsContext`).
+  hotwords), Android `biasingOf` (`EXTRA_BIASING_STRINGS`, spoken words), Rambler all of it (`rambleContext.ts`,
+  above); a box without a target gets the person's words alone (`wordsVocabulary`).
 - `replacements.ts`: finds the vocabulary terms a Rambler rewrite holds where the transcript had other words, and the
   words that were said (`findReplacements` with the call's own vocabulary, `rambleTerms`), the slips it says it fixed
   that check out (`findFixes`: the transcript has the heard words, the rewrite the written term outside the
@@ -86,13 +95,14 @@ Flock vocabulary (docs/architecture.md §6.16 "Hotwords", §3.47):
   when the box is sent. A tap only places the caret (no hover on a phone to say what it would do; "Use raw transcript"
   swaps the whole fill).
   The fill with replacements is two edits, the words as said and then the terms over them, so one Ctrl+Z puts back
-  what was said and a second one empties the fill. The ask card's and Quick answer's Other fields are inputs: they
-  get the vocabulary and the two-step fill (Ctrl+Z), no underline.
+  what was said and a second one empties the fill. One-line fields (`DictatedField` without `multiline`, such as
+  "Other…") are inputs: they get the vocabulary and the two-step fill (Ctrl+Z), no underline. On the ask card's sunset
+  the underline is light (`tone`).
 
 Your words (docs/architecture.md §6.16 "Your words"): the person's own dictionary on this device, learned from their
 corrections of dictated text and from Rambler's replacements they sent as written, and added in Settings; every
-source and Rambler on or off. Settings sync (§6.44), where it is on, shares it with their other devices.
-- `dictionary.ts`: the list (`tf.dictation.words` v1 in localStorage, checked on every read, at most 300 entries,
+source and Rambler on or off. Settings sync (§6.44), where it is on, shares it with all their other devices.
+- `dictionary.ts`: the list (`tf.dictation.words` v1 in localStorage, checked on every read, at most 1 000 entries,
   `?demo` keeps its own) of words ("Rambla → Rambler", or a word alone; `rambler` on one Rambler alone taught, until
   the person's own correction or a save by hand makes it theirs) and keeps ("draft slots dot ts" stays as said,
   not `@src/core/draftSlots.ts`; a Rambler fix against one teaches nothing); when a word replaces by itself (`isAuto`:
@@ -108,7 +118,7 @@ source and Rambler on or off. Settings sync (§6.44), where it is on, shares it 
   Rambler reports, may teach: within the bounds, not a change of case alone, no file reference with a path
   (`@src/x.ts`: the repository's vocabulary brings it back there), and a mishearing by `judge`.
 - `dictionaryLedger.ts`: what dictation put into each box (by draft key, in memory, bounded) and `lessonFor`, which
-  the session composer, Dispatch and the Other fields of the ask card and Quick answer call when they send: learned
+  the session composer, Dispatch and the answers of questions (`inbox/given.ts` `giveAnswer`) call when they send: learned
   once the send was delivered (the person's corrections, and Rambler's replacements sent as written, each pair once,
   none of a pair put back by typing or by its mark), one toast with Undo for a correction that now replaces by itself
   and for Rambler's new words.
@@ -118,9 +128,20 @@ source and Rambler on or off. Settings sync (§6.44), where it is on, shares it 
   confirm, a find field past 8 entries, and the "Learn from corrections" switch (the person's and Rambler's).
 
 Surfaces: session `Composer`, `DispatchComposer` (Rambler's context: the thread's repository, none for a chat),
-`AskCard`'s Other field (the hook lives in the field, so closing it ends the session), `QuickAnswer`'s Other field
-(the hook lives in the card: closing the field, by Esc, an answer or the question going, stops a running mic as Stop
-would, and what was said lands in the field's draft).
+and `DictatedField` for every other field: an answer in one's own words (`inbox/AnswerFields.tsx`: "Other…", a text
+question, a card's note, in `AskCard` and `QuickAnswer`; `autoAnswer/DecidedForYou.tsx`, `beforeYouGo/AskSection.tsx`),
+the box that messages a subagent (`SubagentViewer`) and the btw card's question and follow-up (`BtwPanel`); Rambler is
+told that subagent's exchange, the session's, or the side conversation's own turns.
+- `DictatedField.tsx`: a `Textarea` (`multiline`) or an `Input` with the mic beside the text (`mute`: none), Rambler's
+  card or strip above and a recognizer's error with Open settings under it. The words being heard show after the text
+  until they are in it, and typing meanwhile never takes them for typed. Esc stops the mic before it does anything else,
+  a dialog around the field included. The hook lives in the field: one that closes, or whose question goes (keyed by its
+  draft), ends the session, and what was said lands in its draft. `sent` stops the mic when an answer is on its way.
+- `useFieldText` (same file): its card's send. `take(by, send)` stops the mic, waits for the words (`settle()`) and sends
+  once, the last control pressed if several were (`held` is the one that spins); nothing goes when some words won't come,
+  and `drop()` calls it off (another answer, the field closed). A tidying the person walked away from still goes.
+- `voice.ts` (`createVoiceGate`, tested): who waits for whom. `settled(stop)` is true once the last word is in, false
+  after Cancel, a recognizer that gave up, or a field that went away in the middle of a word.
 
 Demo: `src/core/demo/dictation.ts` (`?demo`): the real catalog, downloads of a few seconds (progress, cancel, resume),
 sessions that hear a canned English or German ramble; an Android user agent gets the Android app's answers
@@ -131,16 +152,18 @@ demo worktree's names as words ("draft slots dot ts", "dispatch composer"); the 
 `<vocabulary>` (`@src/core/draftSlots.ts`, `DispatchComposer`), so the fill shows both underlined. The ramble's
 "Rambla" the demo model writes as Rambler and reports in `<fixes>` (unless a keep says otherwise), so it is underlined
 too, and sending the fill adds "Rambla → Rambler" and "dispatch composer → DispatchComposer" to the demo's Your words
-as Rambler's (the file path stays out). studio-pc plays a host before 0.10.0 (`unknown_method`). `?demo&mic=denied`:
+as Rambler's (the file path stays out). The forge host answers `session.dictationContext` too (its sessions, subagents
+and waiting plans; a repository from `src/core/demo/repoDigest.ts`). studio-pc plays a host before 0.10.0
+(`unknown_method`). `?demo&mic=denied`:
 Windows blocks the microphone (macOS on a Mac user agent), with Parakeet chosen so a composer's mic is there: a tap
 shows the notice, Settings shows the row, and Open Windows settings stands for turning the switch on there.
 `?demo&mic=webview`: the window's own Block, lifted by Allow the microphone.
 
 Lab: `scripts/lab/dictation/context.ts <lab>`, on a lab started with `scripts/lab/rambler/slow.sh <lab>`: a scratch
 repository with an omp agent in it, then one Rambler call as the session composer makes it (through tf-devserver,
-tf-hostd and omp to the Rambler lab's mock). It checks the host's vocabulary, the prompt's `<context>`, `<target>`,
-`<vocabulary>` and transcript, that the mock got the whole prompt, and the `@path` rule on the result; the report is
+tf-hostd and omp to the Rambler lab's mock). It checks the host's vocabulary and newest exchange, the prompt's
+`<target>`, `<conversation>`, `<vocabulary>` and transcript, that the mock got the whole prompt, and the `@path` rule on the result; the report is
 `/tmp/tf-lab-<lab>/logs/context.json`. The mock (`scripts/lab/rambler/mock.ts`) writes the slips it knows ("Rambla",
 "tea of host") as meant and lists them in a `<fixes>` block.
 
-Tests: `bun test src/features/dictation src/core/demo/dictation.test.ts src/core/demo/vocabulary.test.ts src/features/session/composer/useDictation.test.ts src/core/rambler.test.ts src/core/ai.test.ts src/core/ramblePrompt.test.ts` (Your words: `dictionary.test.ts`, `dictionaryLearn.test.ts`, `dictionaryLedger.test.ts`).
+Tests: `bun test src/features/dictation src/core/demo/dictation.test.ts src/core/demo/vocabulary.test.ts src/features/session/composer/useDictation.test.ts src/core/rambler.test.ts src/core/ai.test.ts src/core/ramblePrompt.test.ts src/core/exchange.test.ts` (Your words: `dictionary.test.ts`, `dictionaryLearn.test.ts`, `dictionaryLedger.test.ts`).

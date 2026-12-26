@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use serde_json::Value;
 use tf_proto::{Millis, Refusal};
 
-use super::util::{arr, clip, non_empty, s, ts, u};
+use super::util::{arr, b, clip, non_empty, s, ts, u};
 
 /// omp's `errorMessage` of an abort that carried no reason of its own (`GENERIC_ABORT_SENTINEL`).
 const GENERIC_ABORT: &str = "Request was aborted";
@@ -79,9 +79,20 @@ pub(crate) fn cap(text: &str, max: usize) -> String {
     if text.chars().count() <= max { text.to_owned() } else { clip(text, max) }
 }
 
-/// A text block a row shows: one with more than whitespace.
+/// What a block says to the user: a text block's text, or Claude's narration, which it writes
+/// between its tool calls and the API sends as a thought. omp marks that (`narration`) once the
+/// thought is over, and shows it as part of the answer.
+pub(crate) fn prose(block: &Value) -> Option<&str> {
+    match s(block, "type") {
+        Some("text") => Some(s(block, "text").unwrap_or("")),
+        Some("thinking") if b(block, "narration") => Some(s(block, "thinking").unwrap_or("")),
+        _ => None,
+    }
+}
+
+/// A block of the answer a row shows: one with more than whitespace.
 pub(crate) fn visible_text(block: &Value) -> bool {
-    s(block, "type") == Some("text") && s(block, "text").is_some_and(|t| !t.trim().is_empty())
+    prose(block).is_some_and(|t| !t.trim().is_empty())
 }
 
 /// The row of a message that failed without any text to carry its error.

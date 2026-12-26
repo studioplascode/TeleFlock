@@ -1,7 +1,8 @@
-import { type RefObject, startTransition, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type RefObject, startTransition, useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { flushSync } from "react-dom";
-import { MOBILE_MAX_WIDTH } from "../tokens";
+import { PHONE_LAYOUT, PHONE_SIDEWAYS } from "../tokens";
 import { FIT_START, type FitState, fitStep } from "./fit";
+import { watchNear } from "./inView";
 
 /** One MediaQueryList per query: `matchMedia` is a native call worth avoiding on every snapshot read. */
 const queries = new Map<string, MediaQueryList>();
@@ -28,9 +29,30 @@ export function useMediaQuery(query: string): boolean {
   );
 }
 
-/** Phone layout (narrow viewport). Use for layout decisions; use `useFinePointer` for hover/tilt affordances. */
+/** Phone layout (`PHONE_LAYOUT`). Use for layout decisions; use `useFinePointer` for hover/tilt affordances. */
 export function useIsMobile(): boolean {
-  return useMediaQuery(`(max-width: ${MOBILE_MAX_WIDTH}px)`);
+  return useMediaQuery(PHONE_LAYOUT);
+}
+
+/** A phone turned sideways (`PHONE_SIDEWAYS`), for what stands elsewhere then; what only leaves has `sideways:`. */
+export function useSideways(): boolean {
+  return useMediaQuery(PHONE_SIDEWAYS);
+}
+
+/**
+ * Listens on the window while the component is mounted and `on`; `handler` is always the newest render's. The listener
+ * is this component's own function, never `handler` itself: the React Compiler moves a handler that uses nothing of its
+ * component out of it, so a page leaving and the page coming in would add one and the same function. The browser takes
+ * that as a duplicate, and the page that leaves removes the only listener there is.
+ */
+export function useWindowEvent<K extends keyof WindowEventMap>(type: K, handler: (e: WindowEventMap[K]) => void, { on = true, capture = false }: { on?: boolean; capture?: boolean } = {}): void {
+  const onEvent = useEffectEvent(handler);
+  useEffect(() => {
+    if (!on) return;
+    const listener = (e: WindowEventMap[K]) => onEvent(e);
+    window.addEventListener(type, listener, capture);
+    return () => window.removeEventListener(type, listener, capture);
+  }, [type, on, capture]);
 }
 
 /** Mouse/trackpad-class pointer with hover (desktop). False on touch devices. */
@@ -43,13 +65,7 @@ export function useInView(ref: RefObject<Element | null>, rootMargin = "64px"): 
   const [inView, setInView] = useState(true);
   useEffect(() => {
     const el = ref.current;
-    if (!el || typeof IntersectionObserver === "undefined") return;
-    const io = new IntersectionObserver((entries) => {
-      const entry = entries[entries.length - 1];
-      if (entry) setInView(entry.isIntersecting);
-    }, { rootMargin });
-    io.observe(el);
-    return () => io.disconnect();
+    if (el) return watchNear(el, rootMargin, setInView);
   }, [ref, rootMargin]);
   return inView;
 }

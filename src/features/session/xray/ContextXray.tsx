@@ -8,6 +8,7 @@ import { confirmAction } from "@/features/workspace/shared/overlays";
 import { hostCall, usePending } from "../api";
 import { compactSession } from "../compaction";
 import { useSessionUi } from "../state";
+import { compactionWords } from "../transcript/compactionWords";
 import { biggestOutputs, roomText, sharePct, suggestFocus, toolRowOf, XRAY_COLOR, xraySegments } from "./xray";
 
 const int = new Intl.NumberFormat("en-US");
@@ -115,7 +116,7 @@ function XrayView({ agentKey }: { agentKey: string }) {
       <Button variant="primary" icon={<Layers />} loading={busy || compacting !== undefined} disabled={meta ? !meta.caps.compact : false} onClick={() => void compact()}>
         {compacting ? (
           <>
-            {compacting.mode === "handoff" ? "Handing off…" : "Compacting…"} <Elapsed since={compacting.since} />
+            {compactionWords(compacting.mode).running}… <Elapsed since={compacting.since} />
           </>
         ) : focus.trim() ? (
           "Compact with focus"
@@ -133,13 +134,13 @@ function XrayView({ agentKey }: { agentKey: string }) {
   const description = `What fills ${agent?.name ?? "this agent"}'s context window`;
   if (mobile)
     return (
-      <BottomSheet open onOpenChange={(o) => !o && close()} title="Context X-ray" description={description} maxHeight="92dvh" autoFocus={false} footer={actions}>
+      <BottomSheet open onOpenChange={(o) => !o && close()} title="Context X-ray" description={description} maxHeight="92dvh" footer={actions}>
         {body}
       </BottomSheet>
     );
   return (
     <Dialog open onOpenChange={(o) => !o && close()}>
-      <DialogContent icon={<ScanSearch />} title="Context X-ray" description={description} width={780} footer={actions} onOpenAutoFocus={(e) => e.preventDefault()}>
+      <DialogContent icon={<ScanSearch />} title="Context X-ray" description={description} width={780} footer={actions}>
         {body}
       </DialogContent>
     </Dialog>

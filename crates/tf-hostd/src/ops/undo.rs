@@ -230,6 +230,9 @@ mod tests {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         })
     }
 

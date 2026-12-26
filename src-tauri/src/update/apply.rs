@@ -1,17 +1,20 @@
 //! When a downloaded desktop update (Windows, AppImage, `.deb`) is applied. Applying restarts the
 //! app (Windows: the passive installer relaunches it) and the `.deb` also asks for the
-//! administrator password, so an update the user didn't ask for must not do that while they are
-//! working in the window.
+//! administrator password, so an update the user didn't ask for waits until nobody is at the
+//! computer and nothing uses the app.
 //!
-//! The decision ([`decide`]) is pure; `Updater` asks it after a download, whenever the main
-//! window leaves the front and on quit. [`install_and_restart`] is the order applying runs in,
-//! with the pages' unsent drafts written out at the last moment the process surely still runs.
+//! The decision ([`held_up_by`]) is pure; `Updater` asks it every [`LOOK_EVERY`] while an update
+//! waits, and [`AWAY_GRACE`] after the download and after a window left the front.
+//! [`install_and_restart`] is the order applying runs in, with what has to be done at the last
+//! moment the process surely still runs.
 
 // The desktop updater (Windows, Linux) is the only caller; Android and macOS compile it unused.
 #![cfg_attr(not(desktop), allow(dead_code))]
 
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use tf_client::SystemPresence;
 
 use super::release::Target;
 
@@ -24,18 +27,28 @@ pub enum Origin {
     Automatic,
 }
 
-/// What to do with a downloaded update.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Apply {
-    /// Install and restart now.
-    Now,
-    /// Keep it ready (`UpdatePhase::Ready`) and ask again when the window leaves the front.
-    Wait,
-}
+/// How long nobody may have touched keyboard or pointer, anywhere on the computer, before an
+/// automatic update restarts the app.
+pub const IDLE: Duration = Duration::from_secs(5 * 60);
 
-/// How long the window must stay out of the front before an automatic update restarts the app:
-/// a quick alt-tab or a click on a notification is not "away".
+/// How long a locked computer must have gone untouched for that, or the app's windows been left
+/// alone on a system that tells nothing about its user: a quick alt-tab or a click on a
+/// notification is not "away".
 pub const AWAY_GRACE: Duration = Duration::from_secs(20);
+
+/// How often a waiting update is looked at: nothing says when a computer has been idle for long
+/// enough, or when an agent is done with the browser.
+pub const LOOK_EVERY: Duration = Duration::from_secs(60);
+
+/// How late a timer rings on a busy computer, at most.
+const LATE: Duration = Duration::from_secs(10);
+
+/// A timer set at `from` for `wait` that rings only at `now` (wall clock, ms): the computer slept in
+/// between. Whoever woke it may be about to sign in while the system still counts it as locked and
+/// idle for hours, so the next look decides.
+pub fn slept(from: i64, now: i64, wait: Duration) -> bool {
+    now - from > (wait + LATE).as_millis() as i64
+}
 
 /// The main window is what the user is looking at: shown, not minimized, focused.
 pub fn in_front(visible: bool, minimized: bool, focused: bool) -> bool {
@@ -45,58 +58,81 @@ pub fn in_front(visible: bool, minimized: bool, focused: bool) -> bool {
 /// Quick capture is what the user is working in: it has the focus, it shows with a task in it
 /// (`typing`: text or images, both kept across restarts), or it holds what a restart would lose
 /// (`unsaved`: a request waiting for the main window's answer), even if it was put away.
-pub fn capture_in_front(visible: bool, focused: bool, typing: bool, unsaved: bool) -> bool {
+pub fn capture_in_use(visible: bool, focused: bool, typing: bool, unsaved: bool) -> bool {
     unsaved || (visible && (focused || typing))
 }
 
-/// Which departures from the front an installation may follow. Every return to the front (the main
-/// window or Quick capture getting the focus, a capture opening or being typed in) and every
-/// departure bumps one counter; a timer started for a departure is only good while the counter
-/// still has the value it took, so the absence it measures is uninterrupted: alt-tab away at 0 s,
-/// back at 5 s and away again at 19 s installs at 39 s, never at 20 s.
-#[derive(Debug, Default)]
-pub struct Away {
-    events: AtomicU64,
-}
+/// Since when the app's windows have been left alone: the main window or Quick capture getting or
+/// losing the focus, a capture opening or being typed in, all start it over. Alt-tab away at 0 s,
+/// back at 5 s and away again at 19 s has been away since 19 s.
+#[derive(Debug)]
+pub struct Away(Mutex<Instant>);
 
-/// What [`Away::left`] hands out: the count of events at the departure.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Departure(u64);
+impl Default for Away {
+    fn default() -> Self {
+        Self(Mutex::new(Instant::now()))
+    }
+}
 
 impl Away {
-    /// The user is back (or at work in a window of the app): any pending departure is void.
-    pub fn returned(&self) {
-        self.events.fetch_add(1, Ordering::SeqCst);
+    pub fn start_over(&self, now: Instant) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = now;
     }
 
-    /// A window left the front now. Also voids an earlier departure's timer: it may have been
-    /// started while the user was still in front of another window, and must not shorten this one.
-    pub fn left(&self) -> Departure {
-        Departure(self.events.fetch_add(1, Ordering::SeqCst) + 1)
-    }
-
-    /// Whether nothing happened since `since`: no return to the front and no later departure.
-    pub fn unchanged(&self, since: Departure) -> bool {
-        self.events.load(Ordering::SeqCst) == since.0
-    }
-
-    /// Waits `grace`, then says whether the absence went on without a break ([`Self::unchanged`]).
-    pub async fn stayed_away(&self, since: Departure, grace: Duration) -> bool {
-        tokio::time::sleep(grace).await;
-        self.unchanged(since)
+    pub fn lasts(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(*self.0.lock().unwrap_or_else(|e| e.into_inner()))
     }
 }
 
-/// A manual install always runs at once. An automatic one never runs the `.deb`'s `pkexec` password
-/// prompt unattended (the user clicks **Install**), and otherwise waits while the user is in front.
-/// Android and macOS never get here (the system installer / the browser take over).
-pub fn decide(origin: Origin, target: Target, in_front: bool) -> Apply {
-    match (origin, target) {
-        (Origin::Manual, _) => Apply::Now,
-        (Origin::Automatic, Target::Deb) => Apply::Wait,
-        (Origin::Automatic, Target::Windows | Target::AppImage) if in_front => Apply::Wait,
-        (Origin::Automatic, _) => Apply::Now,
+/// What an automatic install is decided by.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Scene {
+    /// What the system says about its user, as presence reads it (`idle.rs`).
+    pub system: SystemPresence,
+    /// This system has told its idle time before: none now is a service that doesn't answer.
+    pub tells_idle: bool,
+    /// The main window is in front ([`in_front`]).
+    pub in_front: bool,
+    /// How long the app's windows have been left alone ([`Away`]).
+    pub away: Duration,
+    /// What a restart would cut off or lose, as the log names it.
+    pub in_use: Option<&'static str>,
+    /// The main window would come back in front of those it is behind (`comeback::intrudes`).
+    pub intrudes: bool,
+    /// The installer of this version did not start last time (`comeback::Failed`).
+    pub refused: bool,
+}
+
+/// Nobody is at the computer: it is locked, or untouched for [`IDLE`]. A system that tells neither
+/// has only the app's own window to go by.
+fn nobody_there(now: &Scene) -> bool {
+    match now.system {
+        // Whoever unlocks a computer types, and Windows reads as locked while a UAC prompt is up.
+        SystemPresence { locked: Some(true), idle } => idle.unwrap_or(now.away) >= AWAY_GRACE,
+        SystemPresence { idle: Some(idle), .. } => idle >= IDLE,
+        _ => !now.tells_idle && !now.in_front && now.away >= AWAY_GRACE,
     }
+}
+
+/// What holds up an update the user didn't ask for, as the log names it; `None`: it installs now.
+/// The `.deb`'s `pkexec` password prompt never comes up unattended (the user clicks **Install**).
+/// Android and macOS never ask (the system installer / the browser take over).
+pub fn held_up_by(target: Target, now: &Scene) -> Option<&'static str> {
+    if !unattended(target) {
+        return Some("the password it needs");
+    }
+    // It would end the app for nothing again, whenever nobody is there.
+    if now.refused {
+        return Some("its installer, which did not start last time");
+    }
+    now.in_use
+        .or((!nobody_there(now)).then_some("someone at the computer"))
+        .or(now.intrudes.then_some("its window, which would come back in front of the others"))
+}
+
+/// An update of this package may install without the user.
+pub fn unattended(target: Target) -> bool {
+    matches!(target, Target::Windows | Target::AppImage)
 }
 
 /// Installing asks the user for a password (`pkexec dpkg -i`): the UI offers **Install**, not
@@ -112,23 +148,24 @@ pub fn applies_on_quit(target: Target) -> bool {
     target == Target::AppImage
 }
 
-/// Installs a downloaded update and restarts into it. The pages write out their unsent drafts
-/// (`flush`, `crate::drafts`) at the last moment the process surely still runs: where the
-/// installer ends the process itself (Windows: it exits, and relaunches the app once done) right
-/// before it starts; elsewhere after the install (the `.deb`'s password prompt can take minutes,
-/// and the user may type meanwhile), right before the restart. A failed install restarts nothing.
+/// Installs a downloaded update and restarts into it. `leave` runs at the last moment the process
+/// surely still does: the pages write out their unsent drafts (`crate::drafts`) and the next start
+/// is told how the window was (`crate::comeback`). Where the installer ends the process itself
+/// (Windows: it exits, and relaunches the app once done) that is right before it starts; elsewhere
+/// after the install (the `.deb`'s password prompt can take minutes, and the user may type
+/// meanwhile), right before the restart. A failed install restarts nothing.
 pub async fn install_and_restart(
     installer_exits: bool,
-    flush: impl AsyncFnOnce(),
+    leave: impl AsyncFnOnce(),
     install: impl AsyncFnOnce() -> Result<(), String>,
     restart: impl FnOnce(),
 ) -> Result<(), String> {
     if installer_exits {
-        flush().await;
+        leave().await;
         return install().await;
     }
     install().await?;
-    flush().await;
+    leave().await;
     restart();
     Ok(())
 }
@@ -138,33 +175,113 @@ mod tests {
     use super::*;
 
     const ALL: [Target; 5] = [Target::Windows, Target::AppImage, Target::Deb, Target::Android, Target::MacOs];
+    const UNATTENDED: [Target; 2] = [Target::Windows, Target::AppImage];
 
+    const SECOND: Duration = Duration::from_secs(1);
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// A computer whose system says `idle` and `locked`, nothing using the app.
+    fn system(idle: Option<Duration>, locked: Option<bool>) -> Scene {
+        Scene { system: SystemPresence { idle, locked }, tells_idle: idle.is_some(), away: HOUR, ..Scene::default() }
+    }
+
+    fn installs(now: &Scene) -> bool {
+        let out = UNATTENDED.map(|t| held_up_by(t, now).is_none());
+        assert_eq!(out[0], out[1], "Windows and the AppImage alike: {now:?}");
+        out[0]
+    }
+
+    /// Whichever window is in front: someone reading in another app is at the computer, and
+    /// TeleFlock left open in front overnight is not in use.
     #[test]
-    fn a_manual_install_runs_at_once_everywhere() {
-        for t in ALL {
-            for front in [true, false] {
-                assert_eq!(decide(Origin::Manual, t, front), Apply::Now, "{t:?} front={front}");
+    fn installs_once_the_computer_is_idle_for_five_minutes() {
+        for in_front in [false, true] {
+            for (idle, expected) in [(Duration::ZERO, false), (IDLE - SECOND, false), (IDLE, true), (HOUR, true)] {
+                for locked in [None, Some(false)] {
+                    let now = Scene { in_front, ..system(Some(idle), locked) };
+                    assert_eq!(installs(&now), expected, "{now:?}");
+                }
             }
         }
     }
 
+    /// Not at the moment it locks, nor while someone types the password to unlock it.
     #[test]
-    fn an_automatic_install_waits_while_the_user_is_in_front() {
-        for t in [Target::Windows, Target::AppImage] {
-            assert_eq!(decide(Origin::Automatic, t, true), Apply::Wait, "{t:?}");
-            assert_eq!(decide(Origin::Automatic, t, false), Apply::Now, "{t:?}");
+    fn installs_on_a_locked_computer_left_alone_for_a_moment() {
+        for (idle, expected) in [(SECOND, false), (AWAY_GRACE - SECOND, false), (AWAY_GRACE, true)] {
+            assert_eq!(installs(&system(Some(idle), Some(true))), expected, "{idle:?}");
+            // A system that knows the lock only: the app's windows have been left alone that long.
+            assert_eq!(installs(&Scene { away: idle, ..system(None, Some(true)) }), expected, "{idle:?}");
+        }
+    }
+
+    #[test]
+    fn a_system_that_tells_nothing_leaves_the_apps_own_window_to_go_by() {
+        for locked in [None, Some(false)] {
+            let away = |in_front: bool, away: Duration| installs(&Scene { in_front, away, ..system(None, locked) });
+            assert!(away(false, AWAY_GRACE));
+            assert!(!away(false, AWAY_GRACE - SECOND), "a quick alt-tab");
+            assert!(!away(true, HOUR));
+            // It told its idle time before: the service hangs, which says nothing about the user.
+            assert!(!installs(&Scene { tells_idle: true, ..system(None, locked) }));
+        }
+    }
+
+    #[test]
+    fn never_while_the_app_is_in_use() {
+        for nobody in [system(Some(HOUR), Some(true)), system(Some(HOUR), None), system(None, None)] {
+            assert!(installs(&nobody));
+            let now = Scene { in_use: Some("a recording"), ..nobody };
+            assert_eq!(UNATTENDED.map(|t| held_up_by(t, &now)), [Some("a recording"); 2]);
+        }
+    }
+
+    /// Wayland, the window left open behind another: it waits for the tray, the quit or a click,
+    /// also where only the window tells whether anyone is there.
+    #[test]
+    fn a_window_that_would_come_back_in_front_waits() {
+        for nobody in [system(Some(HOUR), None), system(None, None)] {
+            assert!(!installs(&Scene { intrudes: true, ..nobody }));
         }
     }
 
     #[test]
     fn the_deb_password_prompt_never_appears_unattended() {
-        for front in [true, false] {
-            assert_eq!(decide(Origin::Automatic, Target::Deb, front), Apply::Wait, "front={front}");
+        assert!(held_up_by(Target::Deb, &system(Some(HOUR), Some(true))).is_some());
+        for t in ALL {
+            assert_eq!(needs_password(t), t == Target::Deb, "{t:?}");
         }
-        assert!(needs_password(Target::Deb));
-        for t in [Target::Windows, Target::AppImage, Target::Android, Target::MacOs] {
-            assert!(!needs_password(t), "{t:?}");
+    }
+
+    /// Alt-tab away, back, away again: the look that follows the first departure finds an absence
+    /// of a second; only a whole grace after the last one counts.
+    #[test]
+    fn alt_tab_away_back_away_only_counts_the_last_absence() {
+        let away = Away::default();
+        let start = Instant::now();
+        for at in [0, 5, 19] {
+            away.start_over(start + at * SECOND);
         }
+        assert_eq!(away.lasts(start + 20 * SECOND), SECOND);
+        assert_eq!(away.lasts(start + 39 * SECOND), AWAY_GRACE);
+    }
+
+    /// Neither the look of every minute nor the one that follows a lid closed on the app: that one
+    /// rings as the computer wakes up, locked and idle all night.
+    #[test]
+    fn a_timer_the_computer_slept_through_decides_nothing() {
+        for wait in [LOOK_EVERY, AWAY_GRACE] {
+            let ms = wait.as_millis() as i64;
+            assert!(!slept(0, ms, wait));
+            assert!(!slept(0, ms + 5_000, wait), "a busy computer is late");
+            assert!(slept(0, ms + 60_000, wait) && slept(0, 8 * 3_600_000, wait));
+            assert!(!slept(ms, 0, wait), "the clock was set back");
+        }
+    }
+
+    #[test]
+    fn a_version_whose_installer_did_not_start_waits_for_the_user() {
+        assert!(!installs(&Scene { refused: true, ..system(Some(HOUR), Some(true)) }));
     }
 
     #[test]
@@ -185,129 +302,19 @@ mod tests {
     #[test]
     fn quick_capture_counts_while_it_is_being_used() {
         // (visible, focused, typing, unsaved)
-        assert!(capture_in_front(true, true, false, false), "focused, empty");
-        assert!(capture_in_front(true, false, true, false), "shown with a task in it, focus elsewhere");
-        assert!(!capture_in_front(true, false, false, false), "shown but empty and unfocused");
-        assert!(!capture_in_front(false, false, true, false), "put away with a task: its text and images are kept across restarts");
-        assert!(capture_in_front(false, false, false, true), "put away with a send waiting for the main window: a restart would lose it");
-        assert!(capture_in_front(true, false, false, true), "a send waiting for the main window");
+        assert!(capture_in_use(true, true, false, false), "focused, empty");
+        assert!(capture_in_use(true, false, true, false), "shown with a task in it, focus elsewhere");
+        assert!(!capture_in_use(true, false, false, false), "shown but empty and unfocused");
+        assert!(!capture_in_use(false, false, true, false), "put away with a task: its text and images are kept across restarts");
+        assert!(capture_in_use(false, false, false, true), "put away with a send waiting for the main window: a restart would lose it");
+        assert!(capture_in_use(true, false, false, true), "a send waiting for the main window");
     }
 
-    /// The main window hidden or unfocused and Quick capture in use is not "away": `decide` waits.
-    #[test]
-    fn capture_in_use_keeps_an_automatic_install_waiting() {
-        let main = in_front(false, false, false);
-        for t in [Target::Windows, Target::AppImage] {
-            assert_eq!(decide(Origin::Automatic, t, main || capture_in_front(true, true, false, false)), Apply::Wait, "{t:?}");
-            assert_eq!(decide(Origin::Automatic, t, main || capture_in_front(true, false, false, false)), Apply::Now, "{t:?}");
-        }
-    }
-
-    /// Quitting is the user's own act and installing the AppImage restarts nothing: an open
-    /// capture box (with images) neither delays nor changes it. Other targets never install then.
-    #[test]
-    fn a_capture_box_open_at_quit_does_not_change_what_quitting_installs() {
-        let capture_open = capture_in_front(true, true, true, true);
-        assert!(capture_open);
-        for t in ALL {
-            assert_eq!(applies_on_quit(t), t == Target::AppImage, "{t:?}");
-        }
-    }
-
+    /// How long the page that never answers may hold a restart up in these tests.
     const GRACE: Duration = Duration::from_millis(90);
-    const STEP: Duration = Duration::from_millis(30);
 
     fn run<F: Future>(f: F) -> F::Output {
         tauri::async_runtime::block_on(f)
-    }
-
-    #[test]
-    fn an_uninterrupted_absence_installs() {
-        let away = Away::default();
-        let started = std::time::Instant::now();
-        let ticket = away.left();
-        assert!(run(away.stayed_away(ticket, GRACE)));
-        assert!(started.elapsed() >= GRACE, "never earlier than the grace");
-    }
-
-    /// Alt-tab away, back, away again: the first timer must not install after the second, shorter
-    /// absence; only the latest departure's does, a whole grace after it.
-    #[test]
-    fn alt_tab_away_back_away_only_counts_the_last_absence() {
-        let away = Away::default();
-        let first = away.left();
-        let (first_ok, (second_ok, second_absent)) = run(async {
-            tokio::join!(away.stayed_away(first, GRACE), async {
-                tokio::time::sleep(STEP).await;
-                away.returned();
-                tokio::time::sleep(STEP).await;
-                let second = away.left();
-                let at = std::time::Instant::now();
-                let ok = away.stayed_away(second, GRACE).await;
-                (ok, at.elapsed())
-            })
-        });
-        assert!(!first_ok, "the absence it timed was interrupted by the return");
-        assert!(second_ok, "the last absence went on for the whole grace");
-        assert!(second_absent >= GRACE);
-    }
-
-    /// The main window loses the focus and Quick capture takes it: the departure's timer is void
-    /// even though the main window stays hidden; once capture goes away a new full grace is needed.
-    #[test]
-    fn capture_focus_while_the_main_window_is_hidden_voids_the_pending_install() {
-        let away = Away::default();
-        let main_left = away.left();
-        let (first_ok, (second_ok, absent)) = run(async {
-            tokio::join!(away.stayed_away(main_left, GRACE), async {
-                tokio::time::sleep(STEP).await;
-                away.returned(); // capture shown and focused
-                tokio::time::sleep(STEP).await;
-                let capture_left = away.left(); // capture lost the focus / was hidden
-                let at = std::time::Instant::now();
-                let ok = away.stayed_away(capture_left, GRACE).await;
-                (ok, at.elapsed())
-            })
-        });
-        assert!(!first_ok);
-        assert!(second_ok);
-        assert!(absent >= GRACE);
-    }
-
-    /// A departure reported while the user was still in front of another window (capture hidden
-    /// with the main window focused) must not make a later alt-tab install early.
-    #[test]
-    fn an_earlier_departure_never_shortens_a_later_one() {
-        let away = Away::default();
-        let capture_hidden_while_main_in_front = away.left();
-        let (early_ok, (late_ok, absent)) = run(async {
-            tokio::join!(away.stayed_away(capture_hidden_while_main_in_front, GRACE), async {
-                tokio::time::sleep(STEP * 2).await;
-                let alt_tab = away.left();
-                let at = std::time::Instant::now();
-                let ok = away.stayed_away(alt_tab, GRACE).await;
-                (ok, at.elapsed())
-            })
-        });
-        assert!(!early_ok, "its timer ends while the alt-tab absence is only 2/3 old");
-        assert!(late_ok);
-        assert!(absent >= GRACE);
-    }
-
-    /// Typing in the capture box counts as being back: pending timers die, and the install
-    /// needs a new departure.
-    #[test]
-    fn activity_in_capture_voids_the_pending_install() {
-        let away = Away::default();
-        let left = away.left();
-        let ok = run(async {
-            tokio::join!(away.stayed_away(left, GRACE), async {
-                tokio::time::sleep(STEP).await;
-                away.returned();
-            })
-            .0
-        });
-        assert!(!ok);
     }
 
     type Log = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;

@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { core } from "@/core";
-import type { RambleWords } from "@/core/ai";
+import type { RambleWords } from "@/core/ramblePrompt";
 import { deviceStorage } from "@/core/deviceStorage";
 import { commonWordsOnly } from "./dictionaryCommon";
 
@@ -18,10 +18,11 @@ import { commonWordsOnly } from "./dictionaryCommon";
  *   the same replacement goes.
  * In localStorage (`tf.dictation.words`, version 1, checked on every read; the demo keeps its own key), at most
  * `WORDS_MAX` entries. It leaves the device only inside the hotwords and Rambler's context, and, where the person turned
- * settings sync on, to their own host and other devices (`mergeShared`).
+ * settings sync on, to their own host and other devices (`mergeShared`), which may have more of them than one device.
  */
 
-export const WORDS_MAX = 300;
+/** Room for the words of several devices; each recognised text is looked through for all of them (0.5 ms at this many). */
+export const WORDS_MAX = 1_000;
 /** The best this many written words lead the vocabulary (hotwords, biasing strings, Rambler's names). */
 export const WORDS_IN_VOCABULARY = 50;
 
@@ -75,6 +76,8 @@ export interface Words {
   /** Settings' "Learn from corrections" (on by default; the person's and Rambler's): off, only the person's own changes in Settings change the list. */
   learn: boolean;
   entries: readonly WordsEntry[];
+  /** Entries that made room for others here (`sharedKey`, the last ones first): nobody deleted them, and the person's other devices may have them. */
+  letGo?: readonly string[];
 }
 
 export interface Correction {
@@ -275,6 +278,15 @@ export function capWords(entries: readonly WordsEntry[]): WordsEntry[] {
   return entries.filter((_, i) => !drop.has(i));
 }
 
+/** `entries` within the cap, and what isn't here for that reason, `before` or now. */
+function capped(entries: readonly WordsEntry[], before: readonly string[] = []): Pick<Words, "entries" | "letGo"> {
+  const kept = capWords(entries);
+  if (kept.length === entries.length && before.length === 0) return { entries: kept };
+  const here = new Set(kept.map(sharedKey));
+  const letGo = [...new Set([...entries.map(sharedKey), ...before])].filter((key) => !here.has(key)).slice(0, WORDS_MAX);
+  return { entries: kept, ...(letGo.length > 0 ? { letGo } : {}) };
+}
+
 // ───────────────────────────── stored form ─────────────────────────────
 
 /** An entry as stored: every field is checked before it is used. */
@@ -314,7 +326,7 @@ function entryOf(x: StoredEntry): WordsEntry | null {
 /** The list as stored, checked: anything else (another version, a broken entry, a corrupt string) is left out. */
 export function parseWords(raw: string | null): Words {
   if (!raw) return EMPTY;
-  let data: { v?: unknown; learn?: unknown; entries?: unknown } | null;
+  let data: { v?: unknown; learn?: unknown; entries?: unknown; letGo?: unknown } | null;
   try {
     data = JSON.parse(raw) as typeof data;
   } catch {
@@ -329,11 +341,12 @@ export function parseWords(raw: string | null): Words {
     seen.add(entryKey(e));
     entries.push(e);
   }
-  return { learn: typeof data.learn === "boolean" ? data.learn : true, entries: capWords(entries) };
+  const letGo = Array.isArray(data.letGo) ? data.letGo.filter((key) => typeof key === "string") : [];
+  return { learn: typeof data.learn === "boolean" ? data.learn : true, ...capped(entries, letGo) };
 }
 
-export function serializeWords(w: Words): string {
-  return JSON.stringify({ v: 1, learn: w.learn, entries: w.entries });
+export function serializeWords({ learn, entries, letGo }: Words): string {
+  return JSON.stringify({ v: 1, learn, entries, letGo });
 }
 
 // ───────────────────────────── the replacement step ─────────────────────────────
@@ -517,7 +530,7 @@ function update(f: (w: Words, now: number) => Words): Words {
   const stored = io.read(key);
   const cur = stored === null && cache?.key === key ? cache.words : parseWords(stored);
   const next = f(cur, io.now());
-  const words: Words = { learn: next.learn, entries: capWords(next.entries) };
+  const words: Words = { learn: next.learn, ...capped(next.entries, cur.letGo) };
   io.write(key, serializeWords(words));
   cache = { key, words };
   notify();
@@ -633,25 +646,35 @@ export function sharedKey(e: WordsEntry): string {
 }
 
 /**
- * Takes entries as another device has them (checked like stored ones; how often they were used here stays), and drops the
- * ones named `gone` (`sharedKey`). A full list takes no new one: it would push out one of this device's.
+ * Takes entries as another device has them (checked like stored ones; how often they were used here stays), with when
+ * they were changed last, and drops the ones named `gone` (`sharedKey`). A full list keeps what was used or changed last,
+ * wherever that was.
  */
-export function mergeShared(shared: readonly unknown[], gone: readonly string[]): void {
+export function mergeShared(shared: readonly { entry: unknown; at: number }[], gone: readonly string[]): void {
   update((w, now) => {
-    let entries = w.entries.filter((e) => !gone.includes(sharedKey(e)));
-    for (const x of shared) {
-      const e = typeof x === "object" && x !== null ? entryOf({ ...x, at: now }) : null;
+    const removed = new Set(gone);
+    const known = new Map(w.entries.flatMap((e) => (removed.size > 0 && removed.has(sharedKey(e)) ? [] : [[entryKey(e), e] as const])));
+    const added: WordsEntry[] = [];
+    for (const { entry, at } of shared) {
+      const e = typeof entry === "object" && entry !== null ? entryOf({ ...entry, at: Math.min(at, now) }) : null;
       if (!e) continue;
-      const known = entries.find((y) => entryKey(y) === entryKey(e));
-      if (!known) {
-        if (entries.length < WORDS_MAX) entries = [e, ...entries];
-        continue;
-      }
-      const next = { ...e, at: known.at, ...(isWord(known) ? { used: known.used } : {}) };
-      entries = entries.map((y) => (y === known ? next : y));
+      const mine = known.get(entryKey(e));
+      if (mine) known.set(entryKey(e), { ...e, at: Math.max(e.at, mine.at), ...(isWord(mine) ? { used: mine.used } : {}) });
+      else added.push(e);
     }
-    return { ...w, entries };
+    return { ...w, entries: [...added, ...known.values()] };
   });
+}
+
+/**
+ * A word that two devices learned apart from each other (`SharedEntry`): as sure as the surer of the two, put back as
+ * often as on either, and the person's own if it is on one. Null when one of them is no word.
+ */
+export function surerWord(a: unknown, b: unknown): SharedEntry | null {
+  const [x, y] = [a, b].map((e) => (typeof e === "object" && e !== null ? entryOf(e) : null));
+  if (x?.kind !== "word" || y?.kind !== "word") return null;
+  const by = x.manual || y.manual ? { manual: true as const } : x.rambler && y.rambler ? { rambler: true as const } : {};
+  return { kind: "word", written: y.written, ...(y.heard ? { heard: y.heard } : {}), ...by, learned: Math.max(x.learned, y.learned), reverted: Math.max(x.reverted, y.reverted) };
 }
 
 /** Clear all: every entry goes; the switch stays as it is. */

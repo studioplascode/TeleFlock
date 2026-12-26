@@ -209,12 +209,12 @@ describe("hosts add up", () => {
       lines: "435 | +410 −25 · 3 commits",
       prs: "2 | Latest: Fix the relay",
       overnight: `6 h | ${formatMoment(at(2026, 10, 27, 23))} → ${formatMoment(at(2026, 10, 28, 5))}`,
-      fastest: "claude-haiku-4-5 | 130 tok/s · anthropic",
+      fastest: "claude-haiku-4-5 | 130 tok/s · Claude",
       crew: "Explore | 45 steps · 1.5M tokens",
     });
     expect(card.footer).toBe("2 hosts · 25 agents");
     expect(card.summary).toContain("Flock Wrapped, Oct 19 – 25, 2026: 32 h of unattended work");
-    expect(card.summary).toContain("Fastest model: claude-haiku-4-5 (130 tok/s · anthropic)");
+    expect(card.summary).toContain("Fastest model: claude-haiku-4-5 (130 tok/s · Claude)");
   });
 
   test("an empty week reads as one", () => {

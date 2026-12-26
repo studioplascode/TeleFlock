@@ -35,7 +35,15 @@ pub fn visit(item: &TranscriptItem, f: &mut dyn FnMut(&str)) {
                 f(s);
             }
         }
-        TranscriptItem::Compaction(c) => f(&c.summary),
+        TranscriptItem::Compaction(c) => {
+            f(&c.summary);
+            if let Some(w) = &c.warning {
+                f(w);
+            }
+            for path in c.files.iter().flat_map(|files| files.changed.iter().chain(&files.read)) {
+                f(path);
+            }
+        }
         TranscriptItem::Mode(m) => f(&m.text),
         TranscriptItem::Irc(i) => {
             f(&i.message.peer);
@@ -51,6 +59,14 @@ fn tool(t: &ToolItem, f: &mut dyn FnMut(&str)) {
     }
     if let Some(i) = &t.intent {
         f(i);
+    }
+    // A change of omp's settings: the values, whichever its card can name.
+    if let Some(c) = &t.setting {
+        f(&c.value);
+        for s in [&c.previous, &c.effective, &c.preset, &t.error].into_iter().flatten() {
+            f(s);
+        }
+        return;
     }
     let cells = eval_cells(t);
     match &t.view {
@@ -184,6 +200,9 @@ fn tool(t: &ToolItem, f: &mut dyn FnMut(&str)) {
                 if let Some(ans) = &q.answer {
                     f(ans);
                 }
+                for n in &q.notes {
+                    f(&n.text);
+                }
             }
         }
         Some(ToolView::Markdown(m)) => f(&m.text),
@@ -307,7 +326,21 @@ mod tests {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         })
+    }
+
+    #[test]
+    fn a_compaction_and_a_setting_count_what_their_cards_name() {
+        let of = |v: Value, word: &str| count(&serde_json::from_value::<TranscriptItem>(v).unwrap(), &Needle::new(word, false).unwrap());
+        let compaction = json!({ "kind": "compaction", "id": "c1", "at": 1, "summary": "Moved login to SQLite.", "method": "soft", "warning": "Freed too little: login stays large.",
+            "files": { "changed": ["src/login.ts"], "changedCount": 1, "read": ["docs/login.md", "src/db.ts"], "readCount": 2 } });
+        assert_eq!((of(compaction.clone(), "login"), of(compaction.clone(), "db.ts"), of(compaction, "soft")), (4, 1, 0));
+        let setting = json!({ "kind": "tool", "id": "t:1", "at": 1, "callId": "1", "tool": "write", "title": "task.perCallModel", "args": { "path": "cfg://task/perCallModel", "content": "off" }, "status": "ok", "truncated": false,
+            "output": "cfg://task/perCallModel: on -> off", "setting": { "path": "task.perCallModel", "previous": "on", "value": "off", "outcome": "applied", "saved": true, "effective": "on" } });
+        assert_eq!((of(setting.clone(), "on"), of(setting.clone(), "off"), of(setting, "perCallModel")), (2, 1, 1));
     }
 
     #[test]
@@ -336,9 +369,9 @@ mod tests {
         assert_eq!(count(&generic, &n), 2);
         assert_eq!(count(&generic, &Needle::new("bash", false).unwrap()), 0);
         assert_eq!(count(&generic, &Needle::new("\"path\": \"src\"", false).unwrap()), 1, "arguments as the card prints them");
-        let think = TranscriptItem::Thinking(ThinkingItem { id: "a1.0".into(), at: 1, text: "maybe a panic".into(), streaming: false, duration_ms: None, since: None, redacted: false });
+        let think = TranscriptItem::Thinking(ThinkingItem { id: "a1.0".into(), at: 1, text: "maybe a panic".into(), streaming: false, duration_ms: None, since: None, redacted: false, title: None });
         assert_eq!(count(&think, &n), 1);
-        let redacted = TranscriptItem::Thinking(ThinkingItem { id: "a1.1".into(), at: 1, text: "panic".into(), streaming: false, duration_ms: None, since: None, redacted: true });
+        let redacted = TranscriptItem::Thinking(ThinkingItem { id: "a1.1".into(), at: 1, text: "panic".into(), streaming: false, duration_ms: None, since: None, redacted: true, title: None });
         assert_eq!(count(&redacted, &n), 0);
         let refused = TranscriptItem::Assistant(AssistantItem {
             id: "a2.e".into(),
@@ -479,6 +512,7 @@ mod tests {
                     author: None,
                     steering: false,
                     synthetic: false,
+                    from_btw: false,
                 })
             })
             .collect();

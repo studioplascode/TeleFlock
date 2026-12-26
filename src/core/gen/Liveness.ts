@@ -38,4 +38,9 @@ tpsSplit?: TpsSplit,
 /**
  * One-line summary of current activity (tool label, last assistant sentence, …).
  */
-line?: string, };
+line?: string, 
+/**
+ * The transcript's newest row, by which an app sees that an open transcript lost messages
+ * (hosts ≥ 0.10.3).
+ */
+lastRow?: string, };

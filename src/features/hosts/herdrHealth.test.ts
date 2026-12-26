@@ -94,6 +94,14 @@ describe("herdrStatus", () => {
   test("unresponsive says nothing ended and that TeleFlock does not restart it", () => {
     expect(herdrStatus(health({ state: "unresponsive" }), NOW)).toContain("keep running");
   });
+  test("a host out of memory says so and what takes it up, and nobody is told to restart herdr", () => {
+    const h = health({ state: "unresponsive", cause: "notAnswering", outOfMemory: "98% of its 88.0 GB of memory is in use, 45.0 GB of it by agents, most of all by build (31.0 GB)." });
+    expect(herdrHeadline(h)).toBe("out of memory");
+    const status = herdrStatus(h, NOW);
+    expect(status).toContain("keep running");
+    expect(status).toContain("build (31.0 GB)");
+    expect(status).not.toMatch(/restart/i);
+  });
 });
 
 describe("back up", () => {

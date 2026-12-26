@@ -34,11 +34,13 @@
 mod access;
 mod ask_context;
 pub mod branch;
+mod compaction;
 mod failure;
 mod irc;
 mod live_rows;
 mod mcp_failure;
 pub mod retry;
+mod settings;
 mod spend;
 mod thinking;
 mod tools;
@@ -64,8 +66,11 @@ use crate::guest::{EndReason, GuestEvent, Snapshot};
 use util::{arr, b, clip, content_images, content_text, f, first_line, non_empty, s, shown_sha256, ts, u};
 
 pub use access::{refused_model, CredentialUse, TranscriptTail};
+pub use ask_context::end_within;
+pub use compaction::{is_shake_entry, readable_summary, MARKER as COMPACTION_MARKER};
 pub use irc::{may_hold_irc, IrcFileScan, IrcRecord, IRC_USER};
 pub use live_rows::{LiveRow, MAX_LIVE_ROWS};
+pub use settings::setting_write;
 pub use spend::{ArtifactCall, ArtifactKind, ArtifactLedger, ModelKey, Spend};
 pub use ui::UiReply;
 pub use util::is_session_internal;
@@ -84,12 +89,19 @@ const ENTRY_MEMORY: usize = 256;
 const IMAGE_ATTACHMENT: &str = "image-attachment";
 /// `customType` of a skill's prompt (`/skill:…`), the user's own when its `attribution` is `user`.
 const SKILL_PROMPT: &str = "skill-prompt";
-/// omp's name for the compaction that writes a handoff summary.
-const HANDOFF: &str = "handoff";
+/// `customType` of the message a `/btw` side answer drafted and the user sent on (omp ≥ 19.8.2).
+pub const BTW_INJECT: &str = "btw-inject";
+/// omp's name for the compaction that writes a handoff summary, and the `customType` of the message
+/// omps before 19 put that summary into.
+pub const HANDOFF: &str = "handoff";
 /// A bash or eval call that changed more files than this outside the edit tools (a checkout, a
 /// worktree added or removed, a copy, a generator: omp lists every file, each with up to 64 KiB of
 /// it) shows them in one card instead of one card each ([`Replica::change_cards`]).
 const MAX_CHANGE_CARDS: usize = 20;
+/// How much of a subagent's assignment the session's list of them carries, in characters: the list
+/// goes out again with every step of any of them, and an assignment is often 14 KB long (the first
+/// message of the subagent's transcript has it whole).
+const TASK_SHOWN: usize = 300;
 /// Diff text that one card keeps in all; a later file, or one whose diff is larger than
 /// [`CHANGES_FILE_DIFF_MAX`], is listed without it (`FileDiff.omitted`).
 const CHANGES_DIFF_BUDGET: usize = 256 * 1024;
@@ -213,7 +225,7 @@ pub enum Signal {
     /// The run ended: `error` is how its last message failed (omp's words, see
     /// `failure::Ending`), `refusal` when the provider refused it.
     TurnEnded { aborted: bool, error: Option<String>, refusal: Option<Refusal> },
-    /// A user (or guest, or synthetic) message entered the conversation.
+    /// A message of the user, a guest or another agent entered the conversation.
     Prompted { text: String, author: Option<String> },
     Asked { request_id: String },
     UiSettled { request_id: String },
@@ -225,7 +237,8 @@ pub enum Signal {
     Presented { artifact: tf_proto::PresentedArtifact },
     ModelChanged { model: ModelRef },
     ThinkingChanged { level: ThinkingLevel },
-    Compacted { tokens_before: Option<u64> },
+    /// omp made room in the model's context just now (never from a snapshot).
+    Compacted { item: CompactionItem },
     Retry { attempt: u32, max: u32, error: String },
     Ended { reason: String },
     /// A user row's images got originals tf-hostd kept ([`Replica::expect_originals`]), one slot
@@ -333,6 +346,7 @@ struct SubState {
     snapshot: Option<AgentSnapshot>,
     progress: Option<Value>,
     lifecycle: Option<String>,
+    /// What it was given to do ([`TASK_SHOWN`]).
     description: Option<String>,
     /// Transcript file named by omp's lifecycle frames (`sessionFile`).
     session_file: Option<String>,
@@ -461,11 +475,21 @@ pub struct Replica {
     emit: bool,
     now: Millis,
     running: bool,
+    /// The run is only what a `state` frame said: nothing of it was seen yet.
+    said_running: bool,
     phase: Phase,
     request: thinking::Request,
+    /// The first and the newest event of the newest reply ([`Self::heard`]).
+    heard: Option<(Millis, Millis)>,
     /// omp compacts the session, by the events around it, and when the last one ended.
     compaction: Option<CompactionRun>,
     compacted_at: Option<Millis>,
+    /// When the newest marker of a shake or a spotlight came ([`compaction::marker_row`]).
+    marked_at: Option<Millis>,
+    /// The newest `compaction` entry, if a snapcompact wrote it.
+    snapcompact: Option<compaction::Snapcompact>,
+    /// The title of the thought that arrives ([`thinking::title`]).
+    thinks_about: Option<String>,
     turn_output: bool,
     /// How the last assistant message ended (its `message_end`), for `Signal::TurnEnded`.
     last_ending: Ending,
@@ -601,10 +625,15 @@ impl Replica {
             emit: true,
             now: 0,
             running: false,
+            said_running: false,
             phase: Phase::Waiting,
             request: thinking::Request::Answered,
+            heard: None,
             compaction: None,
             compacted_at: None,
+            marked_at: None,
+            snapcompact: None,
+            thinks_about: None,
             turn_output: false,
             last_ending: Ending::default(),
             last_failed: None,
@@ -825,6 +854,7 @@ impl Replica {
             items,
             ui: self.ui.current().cloned(),
             sync: None,
+            cached: None,
         }
     }
 
@@ -944,6 +974,12 @@ impl Replica {
         self.running && matches!(self.request, thinking::Request::Sent(_))
     }
 
+    /// When the first and the newest event of the newest reply came, its first one before it had
+    /// anything to show.
+    pub fn heard(&self) -> Option<(Millis, Millis)> {
+        self.heard
+    }
+
     /// omp's error text when the last run ended in a failure, until a new run starts. omp's
     /// provider errors (HTTP 429, overload, usage limits) end a run this way once its retries are
     /// over.
@@ -965,7 +1001,7 @@ impl Replica {
         for item in self.order.iter().rev().filter_map(|id| self.items.get(id)) {
             match item {
                 TranscriptItem::User(u) if !u.synthetic || self.skills_run.contains(&u.id) => return Some(u),
-                TranscriptItem::Compaction(_) => return None,
+                TranscriptItem::Compaction(c) if !matches!(c.method.as_deref(), Some("shake" | "spotlight")) => return None,
                 _ => {}
             }
         }
@@ -1109,6 +1145,7 @@ impl Replica {
             tps: (total > 0.0).then_some(total),
             tps_split: (total > 0.0).then_some(split),
             line: k.line,
+            last_row: self.order.last().cloned(),
         }
     }
 
@@ -1161,6 +1198,7 @@ impl Replica {
         } else if running {
             self.status_line.clone().or_else(|| match phase {
                 Phase::Text => self.last_line.clone(),
+                _ if self.thinks_about.is_some() => self.thinks_about.clone(),
                 Phase::Thinking => Some("Thinking…".into()),
                 Phase::ToolArgs => self.last_line.clone().or_else(|| Some("Preparing tool call…".into())),
                 Phase::Waiting => self.last_line.clone().or_else(|| Some("Working…".into())),
@@ -1457,9 +1495,16 @@ impl Replica {
                 let quiet = self.turn_ended_at.is_none_or(|t| self.now - t > 2000);
                 if state.is_streaming && !self.running && quiet {
                     self.running = true;
+                    self.said_running = true;
                     self.phase = Phase::Waiting;
                     self.request = thinking::Request::Sent(None);
                     self.turn_started_at.get_or_insert(self.now);
+                } else if !state.is_streaming && self.running && self.said_running {
+                    // No event of it came, so none will end it: there was no turn, or its end came first.
+                    self.running = false;
+                    self.said_running = false;
+                    self.turn_started_at = None;
+                    self.request = thinking::Request::Answered;
                 }
                 self.state = state.clone();
                 self.compacting_by_state();
@@ -1505,13 +1550,17 @@ impl Replica {
 
     fn event(&mut self, ev: &Value, out: &mut Update) {
         let ty = s(ev, "type").unwrap_or("");
+        let only_said = self.said_running;
+        if ["agent_", "turn_", "message_", "tool_execution_"].iter().any(|run| ty.starts_with(run)) {
+            self.said_running = false;
+        }
         match ty {
             "agent_start" => {
                 // omp's delayed continue (once the retry is due) or a new run: nothing is waited for.
                 if self.retry_wait.as_ref().is_some_and(|w| !self.running || retry::over_at_agent_start(w, self.now)) {
                     self.retry_wait = None;
                 }
-                if !self.running {
+                if !self.running || only_said {
                     out.signals.push(Signal::TurnStarted);
                     self.turn_started_at = Some(self.now);
                     self.turn_chars = 0;
@@ -1563,7 +1612,9 @@ impl Replica {
                         if ty == "message_start" {
                             let t = self.msg_ts(msg);
                             self.msgs.entry(t).or_default().whole = true;
+                            self.heard = None;
                         }
+                        self.heard = Some((self.heard.map_or(self.now, |(first, _)| first), self.now));
                         self.assistant(msg, fin, closed, out);
                         if fin {
                             self.request = thinking::Request::Answered;
@@ -1629,9 +1680,10 @@ impl Replica {
                 // A handoff somebody asked for works beside the turns; omp's own upkeep never does.
                 let background = !auto && mode.as_deref() == Some(HANDOFF);
                 if !background {
-                    self.status_line = Some("Compacting context…".into());
+                    self.status_line = Some(format!("{}…", tf_proto::compaction_words(mode.as_deref()).running));
                 }
-                self.compaction = Some(CompactionRun { since: self.now, mode, auto, background, cancel: false });
+                let trigger = (s(ev, "reason") == Some("idle")).then(|| "idle-timer".to_owned());
+                self.compaction = Some(CompactionRun { since: self.now, mode, auto, background, cancel: false, trigger });
                 out.pulse(PulseKind::Event, 1);
             }
             "auto_compaction_end" | "manual_compaction_end" => self.compaction_end(&CompactionEnd::of(ev), ty == "auto_compaction_end", out),
@@ -1647,8 +1699,8 @@ impl Replica {
         }
     }
 
-    /// omp's compaction is over. One that went well shows as the entry it leaves; how any other
-    /// ended goes into the transcript, in omp's words.
+    /// omp's compaction is over. One that went well shows as the entry or the marker it leaves; how
+    /// any other ended goes into the transcript, in omp's words.
     fn compaction_end(&mut self, end: &CompactionEnd, auto: bool, out: &mut Update) {
         let run = self.compaction.take();
         self.compacted_at = Some(self.now);
@@ -1659,7 +1711,7 @@ impl Replica {
                 self.request = thinking::Request::Sent(Some(self.now));
             }
         }
-        let what = if run.and_then(|r| r.mode).as_deref() == Some(HANDOFF) { "Handoff" } else { "Compaction" };
+        let what = tf_proto::compaction_words(run.as_ref().and_then(|r| r.mode.as_deref())).name;
         let error = end.error.as_deref();
         let (level, text) = if end.cancelled {
             let why = error.filter(|e| !e.starts_with("Compaction cancelled"));
@@ -1672,7 +1724,7 @@ impl Replica {
                 _ if end.skipped || end.done || err.contains("trying the next preferred") => (NoticeLevel::Warn, err.to_owned()),
                 _ => (NoticeLevel::Error, format!("{what} failed: {err}")),
             }
-        } else if let Some(summary) = &end.summary {
+        } else if let Some(summary) = end.summary.as_ref().filter(|_| !self.marked_at.is_some_and(|t| run.as_ref().is_some_and(|r| r.since <= t))) {
             (NoticeLevel::Info, summary.clone())
         } else {
             return;
@@ -1685,7 +1737,7 @@ impl Replica {
     fn compacting_by_state(&mut self) {
         match (self.state.is_compacting, &self.compaction) {
             (Some(true), None) if self.compacted_at.is_none_or(|t| self.now - t > 2_000) => {
-                self.compaction = Some(CompactionRun { since: self.now, mode: None, auto: true, background: false, cancel: false });
+                self.compaction = Some(CompactionRun { since: self.now, mode: None, auto: true, background: false, cancel: false, trigger: None });
             }
             (Some(false), Some(run)) if !run.background => self.compaction = None,
             _ => {}
@@ -1878,7 +1930,7 @@ impl Replica {
         let completed_at = u(msg, "completedAt").map(|c| c as Millis);
         let last_live = content.len().saturating_sub(1);
         for (i, blk) in content.iter().enumerate() {
-            let kind = s(blk, "type").unwrap_or("");
+            let kind = if failure::prose(blk).is_some() { "text" } else { s(blk, "type").unwrap_or("") };
             let part = &mut state.parts[i];
             let newly_done = !part.done && (fin || i < last_live || closed == Some(i));
             if newly_done && (part.seen || state.whole) {
@@ -1890,11 +1942,7 @@ impl Replica {
             match kind {
                 "text" | "thinking" | "redactedThinking" => {
                     let id = format!("a{t}.{i}");
-                    let text = match kind {
-                        "text" => s(blk, "text").unwrap_or(""),
-                        "thinking" => s(blk, "thinking").unwrap_or(""),
-                        _ => "",
-                    };
+                    let text = failure::prose(blk).or_else(|| s(blk, "thinking")).unwrap_or("");
                     // Providers open empty text blocks; a row appears with the first character
                     // that shows.
                     if kind == "text" && text.trim().is_empty() && !self.items.contains_key(&id) {
@@ -1938,6 +1986,7 @@ impl Replica {
                             since: if streaming { thinking::began(msg, t, &state.parts, i) } else { None },
                             redacted: kind == "redactedThinking"
                                 || (text.is_empty() && blk.get("thinkingSignature").is_some() && !streaming),
+                            title: thinking::title(blk),
                         })
                     };
                     self.stream_text(item, newly_done, out);
@@ -1953,6 +2002,7 @@ impl Replica {
                 _ => {}
             }
         }
+        self.thinks_about = content.last().filter(|_| !fin).and_then(thinking::title);
         if fin {
             self.message_ended(t, ending, last_text, model, usage, out);
         } else {
@@ -2013,9 +2063,11 @@ impl Replica {
             Some(TranscriptItem::Thinking(t)) => Some(t.text.as_str()),
             _ => None,
         };
+        // A new title goes with the whole row: an append is its text alone.
+        let titled = matches!(&item, TranscriptItem::Thinking(t) if t.title.is_some());
         let pulse_kind = if matches!(item, TranscriptItem::Thinking(_)) { PulseKind::Thinking } else { PulseKind::Token };
         match shown {
-            Some(shown) if !newly_done && new_text.len() > shown.len() && new_text.starts_with(shown) => {
+            Some(shown) if !newly_done && !titled && new_text.len() > shown.len() && new_text.starts_with(shown) => {
                 let delta = new_text[shown.len()..].to_owned();
                 let n = delta.chars().count() as u32;
                 self.rate.push_back((self.now, n));
@@ -2056,8 +2108,9 @@ impl Replica {
             self.learn_outcomes(msg.get("details"), "");
         }
         let t = entry_ts.or_else(|| ts(msg)).unwrap_or(self.now);
+        let from_btw = custom_type == Some(BTW_INJECT);
         // A prompt after the turn: omp runs that next, not the turn again.
-        if role == "user" && self.tail_stop.is_some_and(|(f, _)| t >= f) {
+        if (role == "user" || from_btw) && self.tail_stop.is_some_and(|(f, _)| t >= f) {
             self.tail_stop = None;
         }
         let id = format!("u{t}");
@@ -2076,6 +2129,23 @@ impl Replica {
                 out.signals.push(Signal::Prompted { text, author: Some(format!("{peer} via IRC")) });
             }
             return;
+        }
+        match custom_type {
+            // Live, omp's word that a shake or a spotlight cut the context: its cuts are in the
+            // session file's entry, which the row may stand for already.
+            Some(compaction::MARKER) => {
+                if let Some(marker) = compaction::marker(msg.get("details"))
+                    && !self.items.contains_key(&id)
+                {
+                    self.marked(marker, &[], id, t, out);
+                }
+                return;
+            }
+            Some(HANDOFF) => {
+                let row = compaction::handoff_row(&content_text(msg.get("content")), id, t);
+                return self.compacted(row, out);
+            }
+            _ => {}
         }
         let text = match custom_type {
             Some("advisor") => advisor_text(msg).unwrap_or_else(|| content_text(msg.get("content"))),
@@ -2103,6 +2173,7 @@ impl Replica {
         }
         let (mut author, synthetic) = match (role, custom_type) {
             (_, Some("collab-prompt")) => (msg.get("details").and_then(|d| non_empty(d, "from")).map(str::to_owned), false),
+            (_, Some(BTW_INJECT)) => (None, false),
             (_, Some(other)) => (Some(other.to_owned()), true),
             ("developer", _) => (None, true),
             _ => (None, b(msg, "synthetic")),
@@ -2127,10 +2198,47 @@ impl Replica {
             self.skills_run.insert(id.clone());
         }
         let steering = b(msg, "steering") || self.notes.get(&id).is_some_and(|n| n.steering);
-        let item = TranscriptItem::User(UserItem { id, at: t, text: text.clone(), images, author: author.clone(), steering, synthetic });
+        let item = TranscriptItem::User(UserItem { id, at: t, text: text.clone(), images, author: author.clone(), steering, synthetic, from_btw });
         self.upsert(item, out);
-        if is_new && self.emit {
+        // omp's own notices (a background job's result, an advisor's note) are no prompts.
+        if is_new && self.emit && !synthetic {
             out.signals.push(Signal::Prompted { text, author });
+        }
+    }
+
+    /// omp made room in the model's context: its row, and live, that the context is as small as omp
+    /// says until its next `state` counts it.
+    fn compacted(&mut self, row: CompactionItem, out: &mut Update) {
+        let is_new = !self.items.contains_key(&row.id);
+        self.upsert(TranscriptItem::Compaction(row.clone()), out);
+        if !self.emit || !is_new || row.branch {
+            return;
+        }
+        if let (Some(after), Some(used)) = (row.tokens_after, &mut self.state.context_usage) {
+            used.tokens = Some(after as f64);
+            used.percent = None;
+        }
+        out.signals.push(Signal::Compacted { item: row });
+    }
+
+    /// omp's marker of a pass that wrote no summary, or, from an older omp, what it adds to the
+    /// compaction right before it.
+    fn marked(&mut self, marker: &Value, ops: &[Value], id: String, at: Millis, out: &mut Update) {
+        if let Some(TranscriptItem::Compaction(last)) = self.order.last().and_then(|last| self.items.get(last))
+            && let Some(row) = compaction::adds_to(last, marker)
+        {
+            return self.upsert(TranscriptItem::Compaction(row), out);
+        }
+        if self.emit {
+            self.marked_at = Some(self.now);
+        }
+        let row = compaction::marker_row(marker, ops, id, at);
+        // Without its bridge, tf-hostd hears of it this once (collab mirrors no `custom` entries).
+        if self.emit && ops.is_empty() {
+            self.compacted(row.clone(), out);
+            self.keep_row(TranscriptItem::Compaction(row), out);
+        } else {
+            self.compacted(row, out);
         }
     }
 
@@ -2211,6 +2319,8 @@ impl Replica {
                     at,
                     call_id: call_id.to_owned(),
                     title: tools::title(&name, &args),
+                    label: tools::call_label(&name, &args, None),
+                    setting: settings::change(&name, &args, None),
                     tool: name,
                     intent,
                     args,
@@ -2223,6 +2333,7 @@ impl Replica {
                     artifact: None,
                     user_run: None,
                     mcp: None,
+                    jobs: None,
                 };
                 self.upsert(TranscriptItem::Tool(item), out);
             }
@@ -2233,6 +2344,13 @@ impl Replica {
                 }
                 t.at = at;
                 t.title = tools::title(&t.tool, &args);
+                if t.label.is_none() {
+                    t.label = tools::call_label(&t.tool, &args, None);
+                }
+                // What omp said of it stands: a result can be there before the call's entry.
+                if t.setting.as_ref().is_none_or(|s| s.outcome.is_none()) {
+                    t.setting = settings::change(&t.tool, &args, None);
+                }
                 t.args = args;
                 t.intent = intent;
                 self.upsert(TranscriptItem::Tool(t), out);
@@ -2252,6 +2370,8 @@ impl Replica {
                     at: self.now,
                     call_id: call_id.to_owned(),
                     title: tools::title(name, &args),
+                    label: tools::call_label(name, &args, None),
+                    setting: settings::change(name, &args, None),
                     tool: name.to_owned(),
                     intent: intent.map(str::to_owned),
                     args,
@@ -2264,6 +2384,7 @@ impl Replica {
                     artifact: None,
                     user_run: None,
                     mcp: None,
+                    jobs: None,
                 }
             }
         }
@@ -2314,6 +2435,8 @@ impl Replica {
             if let Some(a) = args {
                 t.args = tool_args(a);
                 t.title = tools::title(&name, &t.args);
+                t.label = tools::call_label(&name, &t.args, None);
+                t.setting = settings::change(&name, &t.args, None);
             }
             if let Some(i) = intent {
                 t.intent = Some(i.to_owned());
@@ -2363,8 +2486,9 @@ impl Replica {
         let shown = current.output.clone().unwrap_or_default();
         let mut new_view = self.tool_view(&name, &current.args, Some(partial), None);
         keep_script(&mut new_view, current.view.as_ref());
+        let jobs = tools::jobs(&name, partial.get("details"));
         // A bash view changes with its script; its output streams as appends.
-        let view_changed = new_view.is_some() && new_view != current.view && (name == "bash" || !tools::streams_output(&name));
+        let view_changed = jobs != current.jobs || new_view.is_some() && new_view != current.view && (name == "bash" || !tools::streams_output(&name));
         if !view_changed && text.len() > shown.len() && text.starts_with(&shown) && text.len() <= OUTPUT_CAP {
             let delta = text[shown.len()..].to_owned();
             if let Some(TranscriptItem::Tool(t)) = self.items.get_mut(&id) {
@@ -2381,6 +2505,7 @@ impl Replica {
             if new_view.is_some() {
                 t.view = new_view;
             }
+            t.jobs = jobs;
             self.upsert(TranscriptItem::Tool(t), out);
         }
     }
@@ -2422,7 +2547,14 @@ impl Replica {
                 self.remember_script(call_id, &script);
             }
         }
-        t.mcp = if is_error { mcp_failure::failure(&name, details, &text) } else { None };
+        t.mcp = match name.as_str() {
+            _ if !is_error => None,
+            "eval" => mcp_failure::in_eval(details, &text),
+            _ => mcp_failure::failure(&name, details, &text),
+        };
+        t.label = tools::call_label(&name, &t.args, details);
+        t.jobs = tools::jobs(&name, details);
+        t.setting = settings::change(&name, &t.args, details.filter(|_| !is_error));
         // omp's diagnostic block starts `MCP failure`: its message says what failed (the call's, or
         // that of the first tool command of a bash call that failed).
         let commands = match &t.view {
@@ -2445,7 +2577,7 @@ impl Replica {
             .or(measured)
             .or(t.duration_ms);
         if effects {
-            if let Some(phases) = tools::todo_phases(&name, details) {
+            if let Some(phases) = tools::todo_change(&name, details, is_error) {
                 self.meta.todos = phases;
                 if self.emit {
                     self.journal.todo_edit = None;
@@ -2656,6 +2788,9 @@ impl Replica {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         };
         self.upsert(TranscriptItem::Tool(item), out);
         id
@@ -2709,6 +2844,9 @@ impl Replica {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         };
         self.upsert(TranscriptItem::Tool(item), out);
         id
@@ -2848,19 +2986,23 @@ impl Replica {
                 self.upsert(TranscriptItem::Mode(ModeItem { id: format!("m{entry_id}"), at, text: format!("Thinking: {level}") }), out);
             }
             "compaction" => {
-                let tokens_before = u(entry, "tokensBefore");
-                let summary = non_empty(entry, "shortSummary").or_else(|| s(entry, "summary")).unwrap_or("").to_owned();
-                self.upsert(TranscriptItem::Compaction(CompactionItem { id: format!("c{entry_id}"), at, summary, tokens_before }), out);
-                if self.emit {
-                    out.signals.push(Signal::Compacted { tokens_before });
+                if let Some(replaced) = self.snapcompact.as_ref().and_then(|last| last.replaced_by(entry)) {
+                    let id = format!("c{replaced}");
+                    self.remove(&id, out);
                 }
+                self.snapcompact = compaction::Snapcompact::of(entry);
+                self.compacted(compaction::entry_row(entry, format!("c{entry_id}"), at), out);
             }
-            "branch_summary" => {
-                let summary = s(entry, "summary").unwrap_or("").to_owned();
-                self.upsert(TranscriptItem::Compaction(CompactionItem { id: format!("c{entry_id}"), at, summary, tokens_before: None }), out);
-            }
+            "branch_summary" => self.compacted(compaction::branch_row(entry, format!("c{entry_id}"), at), out),
             "mode_change" | "custom" => {
                 self.journal_entry(entry);
+                if let Some(todos) = &self.journal.todo_edit {
+                    self.meta.todos = todos.clone();
+                }
+                if let Some((marker, ops)) = compaction::shake(entry) {
+                    // The id its live message has.
+                    self.marked(marker, ops, format!("u{at}"), at, out);
+                }
             }
             _ => {}
         }
@@ -2915,12 +3057,23 @@ impl Replica {
                 }
                 Some("custom_message") => self.journal_images(entry, ts(entry), &mut out),
                 Some("message") => {
-                    if let Some(msg) = entry.get("message").filter(|m| !matches!(s(m, "role"), Some("assistant" | "toolResult"))) {
-                        self.journal_images(msg, None, &mut out);
+                    let Some(msg) = entry.get("message") else { continue };
+                    match s(msg, "role") {
+                        // The list as the `todo` tool left it: an edit made before it is part of it.
+                        Some("toolResult") => {
+                            if tools::todo_change(s(msg, "toolName").unwrap_or(""), msg.get("details"), b(msg, "isError")).is_some() {
+                                self.journal.todo_edit = None;
+                            }
+                        }
+                        Some("assistant") => {}
+                        _ => self.journal_images(msg, None, &mut out),
                     }
                 }
                 _ => {}
             }
+        }
+        if let Some(todos) = &self.journal.todo_edit {
+            self.meta.todos = todos.clone();
         }
         self.journal.offset = new_size;
         self.meta.cost = self.usage();
@@ -3018,9 +3171,6 @@ impl Replica {
         self.meta.goal = self.journal.goal.clone();
         self.meta.mode = self.journal.mode;
         self.meta.precise = self.journal.precise.then_some(true);
-        if let Some(t) = &self.journal.todo_edit {
-            self.meta.todos = t.clone();
-        }
     }
 
     /// A journal user row: remember its blobs and fill in a transcript row whose payloads collab cut.
@@ -3087,7 +3237,7 @@ impl Replica {
                     sub.restarted();
                 }
                 sub.progress = Some(progress.clone());
-                sub.description = non_empty(data, "assignment").or_else(|| non_empty(progress, "description")).map(str::to_owned);
+                sub.description = non_empty(data, "assignment").or_else(|| non_empty(progress, "description")).map(|d| clip(d, TASK_SHOWN));
             }
             "task:subagent:lifecycle" => {
                 let Some(id) = s(data, "id") else { return };
@@ -3098,7 +3248,7 @@ impl Replica {
                 }
                 sub.lifecycle = status.map(str::to_owned);
                 if sub.description.is_none() {
-                    sub.description = non_empty(data, "description").map(str::to_owned);
+                    sub.description = non_empty(data, "description").map(|d| clip(d, TASK_SHOWN));
                 }
                 if let Some(file) = non_empty(data, "sessionFile") {
                     sub.session_file = Some(file.to_owned());
@@ -3181,6 +3331,8 @@ impl Replica {
             subagent_retry: false,
             refusal_retry: false,
             shell: false,
+            btw_inject: false,
+            btw_aside: false,
         };
         // omp idle with nothing queued: what we listed was delivered, aborted or dropped.
         if self.ended || (!self.running && !st.is_streaming && st.queued_message_count == 0) {
@@ -3417,13 +3569,7 @@ fn subagent_view(id: &str, st: &SubState, outcome: Option<subagents::Outcome>, i
     let p = st.progress.as_ref();
     let snap = st.snapshot.as_ref();
     let status = subagents::status(st, outcome.map(|o| o.status), interrupted);
-    let line = p.and_then(|p| {
-        non_empty(p, "currentToolIntent")
-            .or_else(|| non_empty(p, "lastIntent"))
-            .map(str::to_owned)
-            .or_else(|| non_empty(p, "currentTool").map(|t| format!("{t} {}", s(p, "currentToolArgs").unwrap_or("")).trim().to_owned()))
-            .or_else(|| arr(p, "recentOutput").last().and_then(Value::as_str).map(|o| clip(o, 120)))
-    });
+    let line = p.and_then(tools::activity);
     let started = snap.map(|a| a.created_at).filter(|t| *t > 0);
     // A finished run ends where omp's own measure of it says (`durationMs`, final with its last
     // progress; omp's TUI shows the same): the roster's `lastActivity` moves when omp parks the
@@ -3527,6 +3673,8 @@ fn empty_meta() -> SessionMeta {
             subagent_retry: false,
             refusal_retry: false,
             shell: false,
+            btw_inject: false,
+            btw_aside: false,
         },
         started_at: None,
         agent_chat: None,
@@ -3601,8 +3749,12 @@ mod thinking_time;
 mod compaction_state;
 
 #[cfg(test)]
+mod run_state;
+
+#[cfg(test)]
 mod last_sent_tests {
     use serde_json::{Value, json};
+    use tf_proto::session::TranscriptItem;
 
     use super::Replica;
     use crate::frame::HostFrame;
@@ -3625,11 +3777,34 @@ mod last_sent_tests {
         assert_eq!(r.rows_after(&format!("u{T0}")).count(), 2, "the answer and the job's result");
         lands(&mut r, json!({ "role": "custom", "customType": "skill-prompt", "attribution": "user", "display": true, "content": "Review the diff.", "timestamp": T0 + 3 }));
         assert_eq!(newest(&r).as_deref(), Some("Review the diff."));
+        lands(&mut r, json!({ "role": "custom", "customType": "btw-inject", "attribution": "user", "display": true, "content": "Also fix the logout.", "timestamp": T0 + 4 }));
+        assert_eq!(newest(&r).as_deref(), Some("Also fix the logout."));
         apply(
             &mut r,
             HostFrame::Entry { entry: json!({ "type": "compaction", "id": "c1", "parentId": null, "timestamp": "2026-12-22T10:00:00.000Z", "summary": "They fixed the login.", "tokensBefore": 100 }) },
         );
         assert_eq!(newest(&r), None);
+    }
+
+    /// What a `/btw` side answer drafted and the user sent on is their message, marked where it came
+    /// from: as it lands in a running turn, and read again from the session file.
+    #[test]
+    fn a_message_from_a_side_answer_is_the_users() {
+        const T0: i64 = 1_797_840_000_000;
+        let mut r = Replica::new("a");
+        let event = |event: Value| GuestEvent::Frame(HostFrame::Event { event });
+        let row = |r: &Replica| match r.rows().find(|i| i.id() == format!("u{}", T0 + 2)) {
+            Some(TranscriptItem::User(u)) => (u.text.clone(), u.author.clone(), u.steering, u.synthetic, u.from_btw),
+            other => panic!("{other:?}"),
+        };
+        let theirs = ("Also fix the logout.".to_owned(), None, true, false, true);
+        r.apply(&event(json!({ "type": "agent_start" })), T0);
+        r.apply(&event(json!({ "type": "message_end", "message": { "role": "assistant", "content": [{ "type": "text", "text": "Looking." }], "stopReason": "toolUse", "timestamp": T0 + 1 } })), T0 + 1);
+        r.apply(&event(json!({ "type": "message_end", "message": { "role": "custom", "customType": "btw-inject", "attribution": "user", "display": true, "content": "Also fix the logout.", "timestamp": T0 + 2 } })), T0 + 2);
+        assert_eq!(row(&r), theirs);
+        let entry = json!({ "type": "custom_message", "id": "e5", "parentId": null, "customType": "btw-inject", "content": "Also fix the logout.", "display": true, "attribution": "user", "timestamp": "2026-12-21T08:00:00.002Z" });
+        r.apply(&GuestEvent::Frame(HostFrame::Entry { entry }), T0 + 3);
+        assert_eq!(row(&r), theirs);
     }
 }
 

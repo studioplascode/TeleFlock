@@ -39,7 +39,7 @@ export function installLine(s: UpdateStatus): string {
     case "ready":
       return s.needsPassword
         ? "Downloaded. Install it when you're ready; it asks for your password."
-        : "Downloaded. TeleFlock installs it when you leave the window, or restart now.";
+        : "Downloaded. TeleFlock installs it while you're away, or restart now.";
     default:
       return "";
   }

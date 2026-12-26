@@ -335,6 +335,8 @@ impl Registry {
     async fn run_cli(&self, args: &[&str]) -> Result<Value, RegistryError> {
         let mut cmd = tokio::process::Command::new(&self.omp_bin);
         cmd.args(args).stdin(std::process::Stdio::null()).kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         let out = tokio::time::timeout(CLI_TIMEOUT, cmd.output())
             .await
             .map_err(|_| RegistryError::Cli(format!("omp {} timed out", args.join(" "))))?

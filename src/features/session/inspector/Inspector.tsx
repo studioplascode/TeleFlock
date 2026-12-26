@@ -1,20 +1,22 @@
-import { ArrowUpRight, Bot, ChevronRight, Cpu, FileCode2, FileText, GitBranch, GitFork, GitMerge, Gauge, ListTodo, MessageCircleQuestion, MessagesSquare, Navigation, Reply, Send, Square, Workflow, X } from "lucide-react";
+import { ArrowUpRight, Bot, Cpu, FileCode2, FileText, GitBranch, GitFork, GitMerge, Gauge, ListTodo, MessageCircleQuestion, MessagesSquare, Navigation, Workflow } from "lucide-react";
 import { JobsPanel } from "../jobs/JobsPanel";
 import { SecretsPanel } from "../secrets/SecretsPanel";
 import { ArtifactsPanel, ArtifactsTab } from "../artifacts/ArtifactsPanel";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
-import { type BtwEntry, type BtwTurnView, core, draftKey, drafts, navigate, parseAgentKey, useAgent, useBtw, useCore, useDraft, useSession } from "@/core";
+import { getBeat, navigate, parseAgentKey, useAgent, useCore, useSession, useTps, useTpsSplit } from "@/core";
 import { isChat } from "@/core/chats";
 import { SessionCtx } from "../context";
-import type { BtwThread, BtwTurn, TreeInfo, TreeNode } from "@/core/gen";
-import { Button, cn, contextHint, contextLabel, contextPct, EmptyState, formatCompact, IconButton, Input, Shimmer, Skeleton, Sparkline, Spinner, useIdleReady, useIsMobile, useMediaQuery, useNow } from "@/design";
+import type { TreeInfo, TreeNode } from "@/core/gen";
+import { cn, contextHint, contextLabel, contextPct, EmptyState, formatCompact, IconButton, Skeleton, Sparkline, useIdleReady, useIsMobile, useMediaQuery, useNow } from "@/design";
+import { NotePanel } from "@/features/notes/NotePanel";
 import { Term } from "@/features/shell/Term";
 import { ACTIONS } from "@/features/shell/vocab";
-import { errorText, hostCall, usePending } from "../api";
+import { hostCall, usePending } from "../api";
+import { BtwPanel } from "../btw/BtwPanel";
+import { useNewDraft } from "../btw/store";
 import { openBoard } from "../irc/boardUi";
 import { ChatSummary } from "../irc/ChatCard";
 import { CARD_POLL_MS, useAgentChat, useChatUnread } from "../irc/store";
-import { Markdown } from "../markdown/Markdown";
 import { type InspectorTab, useSessionUi } from "../state";
 import { tallySubagents } from "../subagents/grouping";
 import { SubagentList } from "../subagents/SubagentList";
@@ -22,48 +24,87 @@ import { DiffStatText } from "../tools/DiffBody";
 import { TodoPhases, todoCounts } from "../tools/TodoList";
 import { formatTps, sharesOf, SPENDERS, SpenderRow, SpendTile } from "../spend";
 import { changedFileOnHost, repoFiles } from "./changedFiles";
-import { type CardId, marksOf, sessionScope, useInspectorCards, visibleBtw } from "./cards";
+import type { CardId } from "./cards";
 import { CollapsibleTile, InspectorCard } from "./InspectorCard";
 import { LimitsMeter, Meter, useSessionLimits } from "./LimitsTile";
 import { ProgressSummary, ProgressTile } from "./ProgressTile";
 import { ResourcesTile } from "./ResourcesTile";
-import { btwSummary, filesSummary, overviewSummary, subagentsSummary, todosSummary, treeSummary } from "./summaries";
+import { filesSummary, subagentsSummary, todosSummary, treeSummary } from "./summaries";
 import { sameTree } from "./tree";
+import { useTreeWatch } from "./treeWatch";
 
-function Pane({ id, ...rest }: { id: CardId; title: ReactNode; label?: string; aside?: ReactNode; summary?: ReactNode; children: ReactNode; className?: string }) {
+function Pane({ id, ...rest }: { id: CardId; title: ReactNode; label?: string; aside?: ReactNode; summary?: ReactNode; children: ReactNode; className?: string; bodyRef?: (el: HTMLElement | null) => void }) {
   return <InspectorCard id={id} {...rest} />;
 }
 
 /** Tile chrome inside the Session pane. */
 const TILE = "rounded-lg bg-bg-deep/45 px-3 py-2.5 shadow-hairline";
 
-/** Rolling tok/s history: one sample per second of the latest value, 60 s (only while mounted; the clock pauses while the window is inactive). */
-function useTpsHistory(value: number | undefined): number[] {
+/** Rolling tok/s history: one sample per second, 60 s (only while mounted; the clock pauses while the window is inactive). */
+function useTpsHistory(agentKey: string): number[] {
   const now = useNow(1000);
   const [hist, setHist] = useState<{ at: number; values: number[] }>({ at: 0, values: [] });
-  const latest = value ?? 0;
-  // one sample per clock tick (not per tps patch), so the history always spans 60 s
   useEffect(() => {
-    setHist((h) => (h.at === now ? h : { at: now, values: [...h.values.slice(-59), latest] }));
-  }, [now, latest]);
+    const tps = getBeat(agentKey)?.tps ?? 0;
+    setHist((h) => (h.at === now ? h : { at: now, values: [...h.values.slice(-59), tps] }));
+  }, [now, agentKey]);
   return hist.values;
+}
+
+/**
+ * Every spender's live output (main + subagents + advisor), as tf-hostd sums it: now, by source, and over the last
+ * minute (`hist`). A component of its own, since the rate moves several times a second.
+ */
+function ThroughputTile({ agentKey, hist, lastTurn }: { agentKey: string; hist: number[]; lastTurn?: number }) {
+  const tps = useTps(agentKey) ?? 0;
+  const split = useTpsSplit(agentKey);
+  const producing = tps > 0;
+  const peak = Math.max(0, ...hist);
+  return (
+    <CollapsibleTile
+      id="throughput"
+      title="Throughput · 60s"
+      className={cn(TILE, "pt-2 pb-1.5")}
+      aside={
+        <span className="text-mute-2 tabular">
+          {producing ? <span className="text-accent-hi">now {Math.round(tps)} tok/s</span> : lastTurn != null ? `last turn ${Math.round(lastTurn)} tok/s` : "now 0"}
+          {peak > 0 && ` · peak ${Math.round(peak)}`}
+        </span>
+      }
+    >
+      <div className="relative">
+        <Sparkline values={hist.length > 1 ? hist : [0, 0]} height={34} live={producing} status={producing ? "running" : "idle"} />
+        {!producing && peak === 0 && <span className="absolute inset-0 grid place-items-center text-[10.5px] font-semibold text-mute-2">idle · no tokens in the last minute</span>}
+      </div>
+      {split && (
+        // Wrapped on a touch screen, a row is its items' 32 px hit areas apart: none reaches into the row below.
+        <div className="flex flex-wrap gap-x-3 text-[10.5px] font-semibold text-mute-2 tabular [@media(hover:none)]:gap-y-[max(0px,calc(32px-1lh))]" aria-label="Throughput by source">
+          {SPENDERS.map((s) => {
+            const shares = sharesOf(split.models, s.key);
+            return (
+              <SpenderRow key={s.key} spender={s} shares={shares} figure={split[s.key]} format={formatTps} side="bottom" className="relative flex touch-hit-tight items-center gap-1">
+                <span className={cn("size-1.5 rounded-full", s.dot)} />
+                {shares.length ? s.label : s.term}
+                <span className={split[s.key] > 0 ? "text-accent-hi" : undefined}>{split[s.key] > 0 ? Math.round(split[s.key]) : "—"}</span>
+              </SpenderRow>
+            );
+          })}
+        </div>
+      )}
+    </CollapsibleTile>
+  );
 }
 
 export function OverviewPanel({ agentKey }: { agentKey: string }) {
   const agent = useAgent(agentKey);
   const { meta } = useSession(agentKey);
-  // Every spender's live output (main + subagents + advisor), as tf-hostd sums it.
-  const tps = agent?.live.tps;
-  const split = agent?.live.tpsSplit;
-  const hist = useTpsHistory(tps);
+  const hist = useTpsHistory(agentKey);
   const ctx = meta?.context ?? agent?.omp?.context;
   const pct = ctx && contextPct(ctx);
   const cost = meta?.cost ?? agent?.omp?.cost;
-  const producing = tps != null && tps > 0;
-  const peak = Math.max(0, ...hist);
   const limitLeft = useSessionLimits(agentKey).tight?.pace.remaining;
   return (
-    <Pane id="overview" title="Session" summary={<ProgressSummary agentKey={agentKey} rest={overviewSummary({ ctx, limitLeft, usd: cost?.usd, tps })} />}>
+    <Pane id="overview" title="Session" summary={<ProgressSummary agentKey={agentKey} rest={{ ctx, limitLeft, usd: cost?.usd }} />}>
       <div className="flex flex-col gap-2">
         <ProgressTile agentKey={agentKey} className={TILE} />
         {/* Can it keep going: context used and subscription left, as bars that say which way they count. */}
@@ -100,40 +141,10 @@ export function OverviewPanel({ agentKey }: { agentKey: string }) {
               className="focus-ring absolute inset-0 rounded-sm"
             />
           </div>
-          <LimitsMeter agentKey={agentKey} tps={tps ?? undefined} />
+          <LimitsMeter agentKey={agentKey} />
         </div>
         <SpendTile cost={cost} />
-        <CollapsibleTile
-          id="throughput"
-          title="Throughput · 60s"
-          className={cn(TILE, "pt-2 pb-1.5")}
-          aside={
-            <span className="text-mute-2 tabular">
-              {producing ? <span className="text-accent-hi">now {Math.round(tps)} tok/s</span> : meta?.tps != null ? `last turn ${Math.round(meta.tps)} tok/s` : "now 0"}
-              {peak > 0 && ` · peak ${Math.round(peak)}`}
-            </span>
-          }
-        >
-          <div className="relative">
-            <Sparkline values={hist.length > 1 ? hist : [0, 0]} height={34} live={producing} status={producing ? "running" : "idle"} />
-            {!producing && peak === 0 && <span className="absolute inset-0 grid place-items-center text-[10.5px] font-semibold text-mute-2">idle · no tokens in the last minute</span>}
-          </div>
-          {split && (
-            // Wrapped on a touch screen, a row is its items' 32 px hit areas apart: none reaches into the row below.
-            <div className="flex flex-wrap gap-x-3 text-[10.5px] font-semibold text-mute-2 tabular [@media(hover:none)]:gap-y-[max(0px,calc(32px-1lh))]" aria-label="Throughput by source">
-              {SPENDERS.map((s) => {
-                const shares = sharesOf(split.models, s.key);
-                return (
-                  <SpenderRow key={s.key} spender={s} shares={shares} figure={split[s.key]} format={formatTps} side="bottom" className="relative flex touch-hit-tight items-center gap-1">
-                    <span className={cn("size-1.5 rounded-full", s.dot)} />
-                    {shares.length ? s.label : s.term}
-                    <span className={split[s.key] > 0 ? "text-accent-hi" : undefined}>{split[s.key] > 0 ? Math.round(split[s.key]) : "—"}</span>
-                  </SpenderRow>
-                );
-              })}
-            </div>
-          )}
-        </CollapsibleTile>
+        <ThroughputTile agentKey={agentKey} hist={hist} lastTurn={meta?.tps} />
         <ResourcesTile agentKey={agentKey} />
       </div>
     </Pane>
@@ -312,6 +323,8 @@ export function TreePanel({ agentKey }: { agentKey: string }) {
   const canFork = useCore((s) => s.sessions[agentKey]?.meta?.caps.fork ?? false);
   const [busy, run] = usePending();
   const scrollRef = useRef<HTMLDivElement>(null);
+  const [body, setBody] = useState<HTMLElement | null>(null);
+  const watch = useTreeWatch(agentKey, canTree ? body : null);
   const { rows, forks, leafIndex } = useMemo(() => (tree ? layoutTree(tree) : NO_TREE), [tree]);
   const rowPx = useMediaQuery("(pointer: coarse)") ? TREE_ROW_TOUCH_PX : TREE_ROW_PX;
   const [top, setTop] = useState(0);
@@ -324,8 +337,12 @@ export function TreePanel({ agentKey }: { agentKey: string }) {
   }, [tree?.leafId]);
   if (!canTree && !tree) return null;
   return (
-    <Pane id="tree" title="Session tree" aside={forks ? `${forks} branch${forks === 1 ? "" : "es"}` : undefined} summary={tree ? treeSummary(rows.length, forks) : undefined}>
-      {!tree || rows.length === 0 ? (
+    <Pane id="tree" title="Session tree" aside={forks ? `${forks} branch${forks === 1 ? "" : "es"}` : undefined} summary={tree ? treeSummary(rows.length, forks) : undefined} bodyRef={setBody}>
+      {!tree && watch.loading ? (
+        <Skeleton className="h-24" />
+      ) : !tree && watch.error ? (
+        <EmptyState compact title="Couldn't load the session tree" description={watch.error} />
+      ) : !tree || rows.length === 0 ? (
         <EmptyState compact title="No tree yet" description="Branch or fork from any message once the session has turns." />
       ) : (
         <div ref={scrollRef} onScroll={(e) => setTop(Math.floor(e.currentTarget.scrollTop / rowPx))} className="relative -mx-1 overflow-y-auto px-1" style={{ maxHeight: TREE_VIEW_PX }}>
@@ -388,263 +405,6 @@ export function TreePanel({ agentKey }: { agentKey: string }) {
   );
 }
 
-/** One side conversation as shown: omp's `/btw` history overlaid by what streamed live, oldest turn first. */
-interface BtwRow {
-  id: string;
-  turns: BtwTurnView[];
-}
-
-function historyTurn(t: BtwTurn): BtwTurnView {
-  // Same wording as a live turn that ended badly (hostd appends `⚠ <error>`).
-  const trouble = t.status === "complete" || t.status === "running" ? "" : `⚠ ${t.error ?? t.status}`;
-  return { question: t.question, text: trouble ? `${t.answer}${t.answer ? "\n\n" : ""}${trouble}` : t.answer, done: t.status !== "running" };
-}
-
-/** History conversations (oldest first), then ones seen only live (newer); returned newest first. */
-function btwRows(history: BtwThread[], live: Record<string, BtwEntry>): BtwRow[] {
-  const rows: BtwRow[] = [];
-  const known = new Set<string>();
-  for (const th of history) {
-    known.add(th.btwId);
-    const streamed = live[th.btwId]?.turns ?? [];
-    const turns: BtwTurnView[] = [];
-    for (let i = 0; i < Math.max(th.turns.length, streamed.length); i++) {
-      const s = streamed[i];
-      const h = th.turns[i];
-      const t = s ? { ...s, question: s.question ?? h?.question } : h && historyTurn(h);
-      if (t) turns.push(t);
-    }
-    rows.push({ id: th.btwId, turns });
-  }
-  for (const [id, e] of Object.entries(live)) {
-    if (!known.has(id)) rows.push({ id, turns: e.turns.filter((t): t is BtwTurnView => t !== undefined) });
-  }
-  return rows.reverse();
-}
-
-/** The btw card: a side question's input, then the side questions with follow-ups; dismissing them, one or all, leaves the card and its input. */
-export function BtwPanel({ agentKey }: { agentKey: string }) {
-  const { hostId, agentId } = parseAgentKey(agentKey);
-  const { meta } = useSession(agentKey);
-  const live = useBtw(agentKey);
-  const key = draftKey("btw.question", agentKey);
-  const [q, setQ] = useDraft(key);
-  const [busy, run] = usePending();
-  const enabled = meta?.caps.btw ?? false;
-  const sessionId = meta?.sessionId;
-  // omp's /btw history: earlier conversations, asked here or in the terminal.
-  const [history, setHistory] = useState<{ sessionId?: string; threads: BtwThread[]; error?: string }>({ threads: [] });
-  useEffect(() => {
-    if (!enabled) return;
-    let alive = true;
-    core
-      .host(hostId)
-      .call("agent.btwHistory", { agentId })
-      .then(
-        (h) => alive && setHistory({ sessionId, threads: h.threads }),
-        (e: unknown) => alive && setHistory({ sessionId, threads: [], error: errorText(e).title }),
-      );
-    return () => {
-      alive = false;
-    };
-  }, [hostId, agentId, enabled, sessionId]);
-  const all = btwRows(history.sessionId === sessionId ? history.threads : [], live);
-  // Dismissed side questions stay gone for this session on this device (also after a reload).
-  const scope = sessionScope(hostId, agentId, sessionId);
-  const marks = useInspectorCards((st) => marksOf(st.btw, scope));
-  const mark = useInspectorCards((st) => st.markBtw);
-  const rows = visibleBtw(all, marks);
-  // omp answers one side question at a time.
-  const running = all.some((r) => r.turns.some((t) => !t.done));
-  const settled = rows.filter((r) => r.turns.every((t) => t.done)).map((r) => r.id);
-  const collapsed = new Set(marks.collapsed);
-  const allCollapsed = settled.length > 0 && settled.every((id) => collapsed.has(id));
-  const ask = async () => {
-    const question = q.trim();
-    if (!question) return;
-    const res = await run(hostCall(hostId, "agent.btw", { agentId, question }, { failure: "btw failed" }));
-    if (res.ok) {
-      // Only what was asked: anything typed while asking stays in the draft.
-      const cur = drafts.get(key);
-      drafts.set(key, cur.startsWith(q) ? cur.slice(q.length).trimStart() : cur);
-    }
-  };
-  return (
-    <Pane
-      id="btw"
-      title={
-        <>
-          <Term id="btw" className="[text-transform:inherit]">
-            btw
-          </Term>{" "}
-          · side question
-        </>
-      }
-      label="btw · side question"
-      summary={btwSummary(rows.length, running)}
-      aside={<MessageCircleQuestion className="size-3.5" aria-label="Answered from the session's context without adding to it; also in omp's /btw" />}
-    >
-      <div className="flex flex-col gap-2.5">
-        <Input
-          value={q}
-          onChange={(e) => setQ(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              if (!running) void ask();
-            }
-          }}
-          disabled={!enabled}
-          placeholder={!enabled ? "btw unavailable for this session" : "Ask without interrupting…"}
-          aria-label="Side question"
-          trailing={
-            <IconButton label={running ? "Wait for the side question that is answering" : "Ask"} size="sm" onClick={() => void ask()} disabled={!enabled || !q.trim() || busy || running}>
-              {busy ? <Spinner size={13} /> : <Send />}
-            </IconButton>
-          }
-        />
-        {rows.length > 1 && (
-          <div className="-my-1 flex items-center justify-between gap-2 text-[10.5px] font-bold text-mute">
-            <span className="tabular">{rows.length} side questions</span>
-            <span className="flex items-center gap-1">
-              <Button size="sm" variant="ghost" disabled={settled.length === 0} onClick={() => mark(scope, "collapsed", settled, !allCollapsed)}>
-                {allCollapsed ? "Expand all" : "Collapse all"}
-              </Button>
-              <Button size="sm" variant="ghost" icon={<X />} disabled={settled.length === 0} onClick={() => mark(scope, "dismissed", settled, true)}>
-                Dismiss all
-              </Button>
-            </span>
-          </div>
-        )}
-        {rows.map((row) => (
-          <BtwConversation
-            key={row.id}
-            row={row}
-            hostId={hostId}
-            agentId={agentId}
-            canFollowUp={enabled && !running}
-            collapsed={collapsed.has(row.id)}
-            onCollapsed={(on) => mark(scope, "collapsed", [row.id], on)}
-            onDismiss={() => mark(scope, "dismissed", [row.id], true)}
-          />
-        ))}
-        {history.error && history.sessionId === sessionId && <div className="text-[11px] text-mute-2">Earlier side questions unavailable: {history.error}</div>}
-      </div>
-    </Pane>
-  );
-}
-
-/** One side conversation: its turns, then Cancel while answering or a follow-up box (omp's `f`). */
-function BtwConversation({
-  row,
-  hostId,
-  agentId,
-  canFollowUp,
-  collapsed,
-  onCollapsed,
-  onDismiss,
-}: {
-  row: BtwRow;
-  hostId: string;
-  agentId: string;
-  canFollowUp: boolean;
-  collapsed: boolean;
-  onCollapsed(on: boolean): void;
-  onDismiss(): void;
-}) {
-  const [reply, setReply] = useState<string | null>(null);
-  const [busy, run] = usePending();
-  const answering = row.turns.some((t) => !t.done);
-  const send = async () => {
-    const question = reply?.trim();
-    if (!question) return;
-    const res = await run(hostCall(hostId, "agent.btw", { agentId, question, btwId: row.id }, { failure: "Follow-up failed" }));
-    if (res.ok) setReply(null);
-  };
-  const first = row.turns[0]?.question ?? "…";
-  const name = `side question: ${first}`;
-  return (
-    <div className="rounded-lg bg-bg-deep/45 px-3 py-2 shadow-hairline" data-btw={row.id} data-collapsed={collapsed || undefined}>
-      <div className={cn("flex items-center gap-1", !collapsed && "mb-1.5")}>
-        <button
-          type="button"
-          aria-expanded={!collapsed}
-          aria-label={`${collapsed ? "Expand" : "Collapse"} ${name}`}
-          onClick={() => onCollapsed(!collapsed)}
-          className="focus-ring flex min-w-0 flex-1 items-center gap-1 rounded-sm text-left"
-        >
-          <ChevronRight className={cn("size-3.5 shrink-0 text-mute transition-transform", !collapsed && "rotate-90")} aria-hidden />
-          {collapsed ? (
-            <span className="min-w-0 flex-1 truncate text-xs font-bold text-ink">{first}</span>
-          ) : (
-            <span className="text-[10.5px] font-bold text-mute">
-              side question{row.turns.length > 1 ? ` · ${row.turns.length} turns` : ""}
-            </span>
-          )}
-          {collapsed && row.turns.length > 1 && <span className="shrink-0 text-[10.5px] font-bold text-mute tabular">{row.turns.length} turns</span>}
-          {answering && collapsed && <span className="shrink-0 text-[10.5px] font-bold text-accent-hi">answering…</span>}
-        </button>
-        {!answering && (
-          <IconButton label={`Dismiss ${name}`} size="sm" className="-my-1 -mr-1.5 size-6 [@media(pointer:coarse)]:size-9" onClick={onDismiss}>
-            <X />
-          </IconButton>
-        )}
-      </div>
-      {!collapsed && row.turns.map((t, i) => (
-        <div key={i} className={cn(i > 0 && "mt-2 border-t border-ink/6 pt-2")}>
-          <div className="text-xs font-bold text-ink">
-            {i > 0 && <span className="text-mute">↳ </span>}
-            {t.question ?? "…"}
-          </div>
-          <div className="mt-1">
-            {t.text ? (
-              <Markdown text={t.text} streaming={!t.done} className="text-[12.5px]" />
-            ) : (
-              <Shimmer className="text-xs">{t.done ? "No answer" : "Thinking…"}</Shimmer>
-            )}
-          </div>
-        </div>
-      ))}
-      {collapsed ? null : answering ? (
-        <div className="mt-1 flex justify-end">
-          <Button size="sm" variant="ghost" icon={<Square />} loading={busy} onClick={() => void run(hostCall(hostId, "agent.btwCancel", { agentId, btwId: row.id }, { failure: "Cancel failed" }))}>
-            Cancel
-          </Button>
-        </div>
-      ) : reply === null ? (
-        <div className="mt-1 flex justify-end">
-          <Button size="sm" variant="ghost" icon={<Reply />} disabled={!canFollowUp} onClick={() => setReply("")}>
-            Follow up
-          </Button>
-        </div>
-      ) : (
-        <Input
-          autoFocus
-          className="mt-2"
-          value={reply}
-          onChange={(e) => setReply(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              void send();
-            } else if (e.key === "Escape") {
-              e.stopPropagation();
-              setReply(null);
-            }
-          }}
-          placeholder="Follow up on this answer…"
-          aria-label="Follow-up question"
-          trailing={
-            <IconButton label="Send follow-up" size="sm" onClick={() => void send()} disabled={!canFollowUp || !reply.trim() || busy}>
-              {busy ? <Spinner size={13} /> : <Send />}
-            </IconButton>
-          }
-        />
-      )}
-    </div>
-  );
-}
-
 /** The agent chat of the session's whole agent tree: the newest messages and the way into the message board (hidden until there is any). */
 export function ChatPanel({ agentKey }: { agentKey: string }) {
   const chat = useAgentChat(agentKey, CARD_POLL_MS);
@@ -677,19 +437,23 @@ export function ChatPanel({ agentKey }: { agentKey: string }) {
  */
 export function Inspector({ agentKey, className }: { agentKey: string; className?: string }) {
   const tab = useSessionUi((s) => s.tab[agentKey]);
+  const shown = useSessionUi((s) => s.shown[agentKey]);
   const ready = useIdleReady(0);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!tab || !ready) return;
     const el = ref.current?.querySelector<HTMLElement>(`[data-panel="${tab}"]`);
     if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
     el.animate([{ boxShadow: "0 0 0 2px color-mix(in srgb, var(--color-accent) 70%, transparent), 0 0 30px color-mix(in srgb, var(--color-accent) 40%, transparent)" }, { boxShadow: "0 0 0 0 transparent" }], { duration: 1100, easing: "ease-out" });
-    el.querySelector<HTMLInputElement>("input")?.focus();
-  }, [tab, ready]);
+    // A row asked for comes into view itself.
+    if (shown?.item !== undefined) return;
+    el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    el.querySelector<HTMLInputElement>("input")?.focus({ preventScroll: true });
+  }, [tab, shown, ready]);
   return (
     <SessionCtx.Provider value={{ ...parseAgentKey(agentKey), key: agentKey }}>
     <aside ref={ref} aria-label="Inspector" aria-busy={!ready} className={cn("flex min-h-0 flex-col gap-3 overflow-y-auto pb-4 no-scrollbar", className)}>
+      <NotePanel agentKey={agentKey} />
       <OverviewPanel agentKey={agentKey} />
       {ready ? (
         <>
@@ -733,6 +497,7 @@ export function InspectorTabs({ agentKey }: { agentKey: string }) {
   const chat = useAgentChat(agentKey);
   const chats = chat.messages.length;
   const unread = useChatUnread(agentKey, chat.messages);
+  const draft = useNewDraft(agentKey) !== undefined;
   const empty =
     (tab === "todos" && !meta?.todos.length) ||
     (tab === "agents" && !meta?.subagents.length) ||
@@ -741,7 +506,8 @@ export function InspectorTabs({ agentKey }: { agentKey: string }) {
   return (
     <SessionCtx.Provider value={{ ...parseAgentKey(agentKey), key: agentKey }}>
     <div className="flex flex-col gap-3 pb-2">
-      <div role="tablist" aria-label="Inspector" className="grid gap-0.5 rounded-md well p-1" style={{ gridTemplateColumns: `repeat(${TABS.length}, minmax(0, 1fr))` }}>
+      {/* As wide as their words: in equal parts "Session" doesn't fit a phone, "Tree" has room to spare. */}
+      <div role="tablist" aria-label="Inspector" className="grid gap-0.5 rounded-md well p-1" style={{ gridTemplateColumns: `repeat(${TABS.length}, minmax(0, auto))` }}>
         {TABS.map((t) => {
           const on = t.value === tab;
           return (
@@ -758,13 +524,17 @@ export function InspectorTabs({ agentKey }: { agentKey: string }) {
             >
               {t.icon}
               <span className="max-w-full truncate">{t.label}</span>
-              {t.value === "chat" && unread > 0 && (
-                <span className="absolute top-1 right-1.5 size-2 rounded-full bg-accent shadow-[0_0_6px_color-mix(in_srgb,var(--color-accent)_90%,transparent)]" aria-label={`${unread} unread`} />
+              {((t.value === "chat" && unread > 0) || (t.value === "btw" && draft)) && (
+                <span
+                  className="absolute top-1 right-1.5 size-2 rounded-full bg-accent shadow-[0_0_6px_color-mix(in_srgb,var(--color-accent)_90%,transparent)]"
+                  aria-label={t.value === "btw" ? "a message for the agent" : `${unread} unread`}
+                />
               )}
             </button>
           );
         })}
       </div>
+      {tab === "overview" && <NotePanel agentKey={agentKey} />}
       {tab === "overview" && <OverviewPanel agentKey={agentKey} />}
       {tab === "overview" && <SecretsPanel agentKey={agentKey} />}
       {tab === "todos" && <TodosPanel agentKey={agentKey} />}

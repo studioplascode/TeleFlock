@@ -90,7 +90,6 @@ sink_tcp_port=18775
 dev_port=7453
 vite_port=1453
 relay=47773
-token="artifacts-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -99,6 +98,7 @@ for p in "$mock_port" "$sink_port" "$sink_tcp_port" "$dev_port" "$vite_port" "$r
 done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 # The lab runs copies: another agent's build can replace a shared target's binaries at any moment.
 mkdir -p "$root/bin"
 for bin in "$hostd" "$devserver"; do [ "$(dirname "$bin")" = "$root/bin" ] || cp "$bin" "$root/bin/"; done
@@ -146,7 +146,7 @@ wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 wait_for "sink (127.0.0.1:$sink_port)" 10 port_busy "$sink_port"
 
 start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" \
-  --token "$token" --allow-origin "http://127.0.0.1:$vite_port"
+  --token-file "$root/devserver.token" --allow-origin "http://127.0.0.1:$vite_port"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --config "$here/vite.config.ts" --host 127.0.0.1 --port "$vite_port" --strictPort

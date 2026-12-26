@@ -84,7 +84,10 @@ export function describeCron(expr: string): string | null;
   next 5 runs in this device's time (plus host time when the zones differ), or the error.
   Save → `automation.save`; `invalid_params` messages (hostd's `store::validate`) show inline, under the field they are
   about (`errorField`), and a save that didn't go through scrolls its first message into view. Closed while it saves, the
-  save goes on: a toast shows it, and one that fails offers to open the editor again.
+  save goes on: a toast shows it, and one that fails offers to open the editor again. What is typed is a draft per host and
+  automation (`useFormDraft`: the changed fields only, so a field left alone shows what another device saved) until it is
+  saved: Esc, Cancel, the backdrop and a restart keep it, and the form then opens with "What you typed before" and Start
+  over (`workspace/shared/KeptNote.tsx`).
 - Triggers (hosts listing `AutomationList.triggerKinds`, tf-hostd ≥ 0.10.0; `TriggersField.tsx`, `triggers.ts`): a
   "Triggers" section in place of "Schedule", one card per trigger with a trash button and "+ Add trigger" offering the
   kinds the host lists (one API trigger at most); none: only Run now starts it. Schedule: the preset picker with its own

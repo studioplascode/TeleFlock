@@ -36,7 +36,7 @@ export function sourceText(r: OmpRecommendation): string {
 /** The decline button: the host keeps omp's default, the user's own setting, or (several, mixed) as it is. */
 export function keepLabel(items: OmpRecommendation[]): string {
   const own = items.filter((r) => r.source === "own").length;
-  if (own === 0) return "Keep omp's default";
+  if (own === 0) return items.length === 1 ? "Keep omp's default" : "Keep omp's defaults";
   if (own === items.length) return own === 1 ? "Keep my setting" : "Keep my settings";
   return "Keep as is";
 }
@@ -44,6 +44,13 @@ export function keepLabel(items: OmpRecommendation[]): string {
 /** A value the user set themselves is offered softly: keeping it is the primary action, applying the secondary one. */
 export function keepFirst(items: OmpRecommendation[]): boolean {
   return items.length > 0 && items.every((r) => r.source === "own");
+}
+
+/** What the settings give, short enough for a notice: up to three by name, of more the first two and how many others. */
+export function givesText(items: OmpRecommendation[]): string {
+  const named = items.length > 3 ? items.slice(0, 2) : items;
+  const rest = items.length - named.length;
+  return named.map((r) => r.title).join("; ") + (rest > 0 ? `; and ${rest} more` : "");
 }
 
 /** The board notice's sentence: `TeleFlock recommends 1 omp setting on forge`. */

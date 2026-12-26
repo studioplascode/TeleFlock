@@ -308,7 +308,7 @@ function SetView({ hostId, setId, pr: picked }: { hostId: string; setId: string;
             </Button>
           )}
         </div>
-        <BottomSheet open={telling && !finished} onOpenChange={setTelling} title={`Tell ${set.agentName}`} description={`One message: the approved ${w.noun}s in this order, the changes you asked for, and how to go about it.`} autoFocus={false}>
+        <BottomSheet open={telling && !finished} onOpenChange={setTelling} title={`Tell ${set.agentName}`} description={`One message: the approved ${w.noun}s in this order, the changes you asked for, and how to go about it.`}>
           {tell}
         </BottomSheet>
       </div>

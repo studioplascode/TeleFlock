@@ -6,7 +6,7 @@ import type { CoreTransport } from "@/core/transport/types";
 import { memoryLocalStorage } from "@/core/test/memoryLocalStorage";
 import { coreStore } from "@/core/store/store";
 import { initialCoreState } from "@/core/store/state";
-import { inLane, retrySend, sendMessage, withdrawSend } from "./outbox";
+import { goingOut, inLane, retrySend, sendMessage, withdrawSend } from "./outbox";
 import { useOutbox } from "./queue";
 
 memoryLocalStorage();
@@ -119,6 +119,32 @@ describe("messages on their way", () => {
     show("online");
     await settle();
     expect(said()).toEqual(["later"]);
+  });
+
+  /** What holds back an update that installs by itself, so it has to end while the host stays away. */
+  test("waits half an hour for a host that is away, then it is the user's, and so is what was written behind it", async () => {
+    expect(goingOut()).toBe(false);
+    show("reconnecting");
+    void sendMessage(KEY, { text: "one" });
+    clock += 60_000;
+    void sendMessage(KEY, { text: "two" });
+    expect(goingOut()).toBe(true);
+    clock += 28 * 60_000;
+    show("reconnecting");
+    await settle();
+    expect(goingOut()).toBe(true);
+    clock += 2 * 60_000;
+    show("reconnecting");
+    await settle();
+    expect(sends().map((p) => p.state)).toEqual(["failed", "waiting"]);
+    expect(goingOut()).toBe(false);
+    // The host is back: nothing goes until the user says so.
+    show("online");
+    await settle();
+    expect(asks).toHaveLength(0);
+    retrySend(sends()[0]!.id);
+    expect(goingOut()).toBe(true);
+    expect(said()).toEqual(["one"]);
   });
 
   test("a refusal is the user's to settle: what was written before it failed waits behind it, what came after goes", async () => {

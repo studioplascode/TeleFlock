@@ -9,7 +9,7 @@ import { createJSONStorage, persist } from "zustand/middleware";
 import { deviceStorage } from "@/core/deviceStorage";
 
 /** Card ids: the inspector tabs plus the Session card's own tiles. */
-export type CardId = "overview" | "spend" | "throughput" | "resources" | "btw" | "todos" | "agents" | "jobs" | "artifacts" | "files" | "chat" | "tree" | "secrets";
+export type CardId = "note" | "overview" | "spend" | "throughput" | "resources" | "btw" | "todos" | "agents" | "jobs" | "artifacts" | "files" | "chat" | "tree" | "secrets";
 
 /** Groups inside a card that start collapsed (the Artifacts card's Logs and Subagent outputs); only the ones the user opened are stored. */
 export type GroupId = "outputs" | "logs";
@@ -22,6 +22,8 @@ export const MAX_MARK_SESSIONS = 40;
 export interface BtwMarks {
   dismissed: string[];
   collapsed: string[];
+  /** Up to when they have seen the messages side answers hold for the agent (host time of the questions). */
+  seen?: number;
 }
 
 export type BtwState = Record<string, BtwMarks>;
@@ -61,13 +63,19 @@ function withScope<M>(state: Record<string, M>, scope: string, next: M | null): 
 }
 
 /** Sets (or clears) `field` for `ids` in `scope`; the scope becomes the newest, the oldest scopes beyond the cap go. */
-export function markBtw(state: BtwState, scope: string, field: keyof BtwMarks, ids: readonly string[], on: boolean): BtwState {
+export function markBtw(state: BtwState, scope: string, field: "dismissed" | "collapsed", ids: readonly string[], on: boolean): BtwState {
   if (ids.length === 0) return state;
   const cur = marksOf(state, scope);
   const next: BtwMarks = { ...cur, [field]: merge(cur[field], ids, on) };
   // dismissing makes "collapsed" moot
   if (field === "dismissed" && on) next.collapsed = merge(next.collapsed, ids, false);
-  return withScope(state, scope, next.dismissed.length === 0 && next.collapsed.length === 0 ? null : next);
+  return withScope(state, scope, next.dismissed.length === 0 && next.collapsed.length === 0 && !next.seen ? null : next);
+}
+
+/** Remembers that the user has seen what side answers asked up to `at` hold for the agent; the scope becomes the newest. */
+export function seeBtw(state: BtwState, scope: string, at: number): BtwState {
+  const cur = marksOf(state, scope);
+  return at > (cur.seen ?? 0) ? withScope<BtwMarks>(state, scope, { ...cur, seen: at }) : state;
 }
 
 /** The rows still shown: dismissed ones are gone. */
@@ -106,7 +114,8 @@ interface CardsState {
   subs: SubsState;
   setCollapsed(id: CardId, collapsed: boolean): void;
   toggle(id: CardId): void;
-  markBtw(scope: string, field: keyof BtwMarks, ids: readonly string[], on: boolean): void;
+  markBtw(scope: string, field: "dismissed" | "collapsed", ids: readonly string[], on: boolean): void;
+  seeBtw(scope: string, at: number): void;
   markSub(scope: string, id: string, open: boolean): void;
   toggleGroup(id: GroupId): void;
 }
@@ -127,6 +136,7 @@ export const useInspectorCards = create<CardsState>()(
       setCollapsed: (id, collapsed) => set((s) => ({ collapsed: withCollapsed(s.collapsed, id, collapsed) })),
       toggle: (id) => set((s) => ({ collapsed: withCollapsed(s.collapsed, id, !s.collapsed[id]) })),
       markBtw: (scope, field, ids, on) => set((s) => ({ btw: markBtw(s.btw, scope, field, ids, on) })),
+      seeBtw: (scope, at) => set((s) => ({ btw: seeBtw(s.btw, scope, at) })),
       markSub: (scope, id, open) => set((s) => ({ subs: markSub(s.subs, scope, id, open) })),
       toggleGroup: (id) =>
         set((s) => {

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { AskStep } from "@/core/gen";
-import { answersText, askGoesOn, CONFIRM_OPTIONS, dismissAsks, formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel } from "./answers";
+import { answersText, askGoesOn, CONFIRM_OPTIONS, dismissAsks, formControls, needsOptions, optionAnswer, otherAnswer, skipOffered, stepLabel, textEntry, withNote } from "./answers";
 
 describe("answer payloads", () => {
   test("Other sends its text without choices (the host ignores text next to choices)", () => {
@@ -29,6 +29,23 @@ describe("answer payloads", () => {
     expect(needsOptions(ask, false).map((o) => o.id)).toEqual(["deny"]);
     // Other questions keep their options either way.
     expect(needsOptions({ kind: "confirm", options }, false)).toBe(options);
+  });
+});
+
+describe("textEntry", () => {
+  test("words are said as well as typed; a number, a date, an address and a password are not", () => {
+    const spoken = (type?: string) => textEntry(type === undefined ? undefined : { type }).spoken;
+    // no `input`: an older bridge, or a plain editor
+    expect([undefined, "textarea", "text", "search", "something-new"].map(spoken)).toEqual([true, true, true, true, true]);
+    expect(["number", "range", "date", "datetime-local", "month", "week", "time", "email", "url", "tel", "color", "password"].filter(spoken)).toEqual([]);
+  });
+
+  test("a textarea and an unknown editor take several lines, the rest one; the form's own placeholder wins", () => {
+    expect([undefined, { type: "textarea" }, { type: "text" }, { type: "number" }].map((i) => textEntry(i).multiline)).toEqual([true, true, false, false]);
+    expect(textEntry({ type: "date" }).placeholder).toBe("YYYY-MM-DD");
+    expect(textEntry({ type: "date", placeholder: "the day it ships" }).placeholder).toBe("the day it ships");
+    expect(textEntry({ type: "number" }).inputMode).toBe("decimal");
+    expect(textEntry({ type: "password" }).secret).toBe(true);
   });
 });
 
@@ -78,6 +95,21 @@ describe("ask form controls", () => {
     expect(askGoesOn(step({ index: 4 }), { choices: ["Yes"] })).toBe(false);
     expect(askGoesOn(step({ index: 4 }), { back: true })).toBe(true);
     expect(askGoesOn(undefined, { choices: ["Yes"] })).toBe(false);
+  });
+
+  test("a card's note goes along with whatever the card gets, when it changed; a dismiss and a decline leave it", () => {
+    const fresh = step({ card: { yes: "Keep", no: "Drop" }, canNote: true });
+    const back = { ...fresh, note: "only on /orders" };
+    for (const a of [{ choices: ["Keep"] }, { skip: true }, { back: true }, { finish: true }]) {
+      expect(withNote(fresh, a, " ask ana first\n")).toEqual({ ...a, note: "ask ana first" });
+      expect(withNote(fresh, a, "  ")).toBe(a);
+      expect(withNote(back, a, "only on /orders")).toBe(a);
+      // Emptied: taken back.
+      expect(withNote(back, a, "")).toEqual({ ...a, note: "" });
+    }
+    for (const a of [{ cancel: true }, { decline: true }]) expect(withNote(fresh, a, "ask ana first")).toBe(a);
+    // A host that takes no notes is sent none.
+    expect(withNote(step(), { choices: ["Keep"] }, "ask ana first")).toEqual({ choices: ["Keep"] });
   });
 
   test("labels", () => {

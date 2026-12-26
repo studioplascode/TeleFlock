@@ -31,7 +31,8 @@ if hello.get("t") != "hello":
     sys.exit(4)
 sys.stderr.write("tf-hostd: attached session %s\n" % hello["herdrSession"])
 sys.stderr.flush()
-out({"t": "welcome", "protocol": 1, "hostdVersion": "fake", "clientId": "c%d" % (2 if second else 1)})
+features = [f for f in hello["client"].get("features") or [] if f == "presence"]
+out({"t": "welcome", "protocol": 1, "hostdVersion": "fake", "clientId": "c%d" % (2 if second else 1), "features": features})
 with open(os.path.join(HOME, "state.json")) as f:
     state = json.load(f)
 out({"t": "snapshot", "rev": 1, "state": state})
@@ -48,6 +49,9 @@ while True:
     t = m.get("t")
     if t == "ping":
         out({"t": "pong", "ts": m["ts"]})
+    elif t == "notifyRead":
+        with open(os.path.join(HOME, "requests.log"), "a") as f:
+            f.write(json.dumps({"method": t, "params": m["ids"]}) + "\n")
     elif t == "req":
         method, rid = m["method"], m["id"]
         with open(os.path.join(HOME, "requests.log"), "a") as f:

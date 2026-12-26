@@ -3,10 +3,11 @@ import type { ImageView, McpFailure, ShellRow, ToolCommand, ToolItem, Transcript
 import { fixActions, TIMEOUT_HINT } from "@/features/mcp/fix";
 import { ANSWER_CARD, answerOf } from "../artifacts/formSend";
 import { isLongValue } from "../artifacts/forms";
+import { fromBtw } from "../btw/btw";
 import { shownEvalCells } from "../tools/evalArgs";
 import { diffOpensAtFirst } from "../tools/diffCard";
 import { OUTPUT_TAIL_ROWS, rowText } from "../tools/shellScript";
-import { commandItem } from "../tools/toolCommands";
+import { callFacts, commandItem } from "../tools/toolCommands";
 
 /*
  * Row heights before a row is measured (px, without the gap between rows). The virtualiser sizes
@@ -236,7 +237,7 @@ function scriptHeight(item: ToolItem, rows: ShellRow[], message: string | undefi
   const card = m.codeChrome + lines * m.codeLine + (fold ? 18 : 0) + (message ? 24 : 0);
   const outLines = out ? wrappedLines(out, m.codeChars) : 0;
   const output = item.status === "pending" || sole ? 0 : 22 + (out ? Math.min(OUTPUT_TAIL_ROWS, outLines) * OUTPUT_LINE + 20 + (outLines > OUTPUT_TAIL_ROWS ? 22 : 0) : 26);
-  const footer = item.durationMs != null || item.status === "running" || timeoutS ? 24 : 0;
+  const footer = item.durationMs != null || item.status === "running" || timeoutS || factsHeight(item) ? 24 : 0;
   return card + commands + output + footer;
 }
 
@@ -254,6 +255,10 @@ function errorHeight(error: string, m: Metrics): number {
  * adds its hint.
  */
 function mcpBodyHeight(f: McpFailure, quiet: boolean, m: Metrics): number {
+  return mcpStripHeight(f, quiet, m) + RAW_FOLD;
+}
+
+function mcpStripHeight(f: McpFailure, quiet: boolean, m: Metrics): number {
   let strip = STRIP_LINE;
   if (f.kind === "toolError") strip += f.message ? STRIP_GAP + MESSAGE_LINE * Math.min(3, wrappedLines(f.message, m.noteChars)) : 0;
   else if (!quiet) {
@@ -261,7 +266,13 @@ function mcpBodyHeight(f: McpFailure, quiet: boolean, m: Metrics): number {
     strip = m.fixesUnder ? STRIP_LINE + STRIP_GAP + rows * FIX_ROW + (rows - 1) * FIX_ROW_GAP : Math.max(STRIP_LINE, FIX_ROW);
     if (f.kind === "timeout") strip += STRIP_GAP + HINT_LINE * wrappedLines(TIMEOUT_HINT, m.noteChars);
   }
-  return STRIP_PAD + strip + RAW_FOLD;
+  return STRIP_PAD + strip;
+}
+
+/** The line of facts under a call's output (FactsLine): what a bash run did, the background jobs a call left. */
+function factsHeight(item: ToolItem): number {
+  const { access, jobs } = callFacts(item);
+  return access || jobs.length > 0 ? FACTS_LINE : 0;
 }
 
 /**
@@ -296,7 +307,9 @@ function toolBody(item: ToolItem, m: Metrics, quiet: ReadonlySet<string>): numbe
   if (cells.length > 0) {
     const out = item.output ?? "";
     const code = cells.reduce((h, c) => h + codeCardHeight(c.code, m), 0);
-    return 1 + code + (out ? Math.min(OUTPUT_MAX, lineCount(out) * m.codeLine + 16) + 1 : 0) + (v?.type === "image" ? imageHeight(v) : 0);
+    // An MCP call that failed it says so over the code.
+    const strip = item.mcp && item.status === "error" ? mcpStripHeight(item.mcp, quiet.has(item.id), m) : 0;
+    return 1 + strip + code + (out ? Math.min(OUTPUT_MAX, lineCount(out) * m.codeLine + 16) + 1 : 0) + (v?.type === "image" ? imageHeight(v) : 0) + factsHeight(item);
   }
   // Views arrive in pieces while a call runs (a bash view before its output, …): every part is optional here.
   switch (v?.type) {
@@ -318,7 +331,7 @@ function toolBody(item: ToolItem, m: Metrics, quiet: ReadonlySet<string>): numbe
       const whole = command.includes("\n") || command.length > m.headChars;
       const lead = whole ? codeCardHeight(command, m) : v.cwd ? CWD_LINE : 0;
       const output = sole ? 0 : (whole ? 1 : 0) + outputHeight(out, m);
-      return 1 + lead + box + output + (v.access || v.job ? FACTS_LINE : 0) + error;
+      return 1 + lead + box + output + factsHeight(item) + error;
     }
     case "diff": {
       // DiffBody opens up to three files, each showing its first DIFF_LINES lines; a card of many files starts collapsed
@@ -340,7 +353,7 @@ function toolBody(item: ToolItem, m: Metrics, quiet: ReadonlySet<string>): numbe
     case "image":
       return imageHeight(v);
     case "ask":
-      return 30 + 40 * (v.questions?.length ?? 1);
+      return 30 + 40 * (v.questions?.length ?? 1) + 22 * (v.questions ?? []).reduce((n, q) => n + (q.notes?.length ?? 0), 0);
     case "markdown":
       return 12 + markdownHeight(v.text ?? "", m);
     default:
@@ -396,7 +409,7 @@ function toolHeight(item: ToolItem, m: Metrics, quiet: ReadonlySet<string>): num
 function rowHeight(item: TranscriptItem, m: Metrics, quiet: ReadonlySet<string>): number {
   switch (item.kind) {
     case "user": {
-      if (item.synthetic) return 46;
+      if (item.synthetic && !fromBtw(item)) return 46;
       // A form answer shows as its card, whatever the length of its message.
       const answer = answerOf(item);
       if (answer) return formAnswerHeight(answer, m);

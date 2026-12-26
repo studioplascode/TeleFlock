@@ -1,11 +1,13 @@
 //! The TeleFlock Browser, this host's side (architecture §3.33; wire `tf_proto::browser`).
 //!
 //! An app with the TeleFlock Browser (wire feature `browser`) lends it to an agent of this herdr
-//! session: `agent.browserAttach` listens on `127.0.0.1:<port>` (Linux: this user's processes only),
-//! points the agent's omp at it (the bridge's runtime override of omp's `browser.cdpUrl`, never
-//! written to a config file), and streams every connection to that port to the app as a forwarding
-//! stream of kind `browser` (`crate::forward`: flow control, caps), which the app's DevTools proxy
-//! serves. One attachment per agent. It ends on `agent.browserDetach` (from any app), when the app
+//! session: `agent.browserAttach` listens on `127.0.0.1:<port>` (Linux: for the agent's omp and
+//! what it started only), points the agent's omp at it (the bridge's runtime override of omp's
+//! `browser.cdpUrl`, never written to a config file), and streams every connection to that port to
+//! the app as a forwarding stream of kind `browser` (`crate::forward`: flow control, caps), which
+//! the app's DevTools proxy serves. The app's secret for the attachment is part of the address the
+//! agent gets, and only there: another agent of this user that finds the port is turned away by
+//! the app. One attachment per agent. It ends on `agent.browserDetach` (from any app), when the app
 //! that made it disconnects, when the bridge drops the override itself (a turn-scoped one at the
 //! end of the turn), or when the agent's omp session ends; the app that made it is told
 //! (`browserDetached`) unless it asked for it.
@@ -59,6 +61,8 @@ struct Attachment {
     /// The app that lent its browser.
     client: ClientHandle,
     port: u16,
+    /// What the agent's omp got ([`cdp_url`]).
+    url: String,
     scope: BrowserScope,
     since: Millis,
     /// The omp session whose bridge holds the override.
@@ -72,8 +76,19 @@ impl Drop for Attachment {
     }
 }
 
-fn cdp_url(port: u16) -> String {
-    format!("http://127.0.0.1:{port}")
+/// The address of `port` for the agent's omp (version `omp`), with the app's `secret` as its path.
+/// Before 19.3 omp's Puppeteer asks for `/json/version` at the root, which drops the path but not a
+/// login: there the secret is the password too. Without one (an app before 0.10.3): the port's.
+fn cdp_url(port: u16, secret: Option<&str>, omp: Option<&str>) -> String {
+    let Some(secret) = secret else { return format!("http://127.0.0.1:{port}") };
+    let keeps_path = omp.and_then(crate::ops::host::parse_version).is_none_or(|v| v >= (19, 3, 0));
+    let login = if keeps_path { String::new() } else { format!("tf:{secret}@") };
+    format!("http://{login}127.0.0.1:{port}/{secret}")
+}
+
+/// A secret that can be part of a URL as it is.
+fn secret_ok(secret: &str) -> bool {
+    (16..=128).contains(&secret.len()) && secret.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// What the agent hears when the user says no.
@@ -149,6 +164,15 @@ impl Browsers {
             return Err(ApiError::new("unsupported", format!("{} runs a TeleFlock bridge older than 2.3.0, without the browser", agent.name))
                 .with_hint("Restart the agent to update its bridge"));
         }
+        if let Some(secret) = &p.secret {
+            if !secret_ok(secret) {
+                return Err(ApiError::new("invalid_params", "`secret` is 16 to 128 letters, digits, `-` and `_`"));
+            }
+            if !session.caps.browser_secret {
+                let why = format!("{} runs a TeleFlock bridge older than 2.13.0, which can't keep this host's other agents out of your browser", agent.name);
+                return Err(ApiError::new("unsupported", why).with_hint("Restart the agent to update its bridge"));
+            }
+        }
         let scope = p.scope.unwrap_or(BrowserScope::Session);
         // The same app attaching again on the same port keeps its listener (and the agent's URL).
         let reuse = self.lock().get(&p.agent_id).filter(|a| a.client.id() == client.id() && p.port.is_none_or(|q| q == 0 || q == a.port)).map(|a| a.port);
@@ -158,11 +182,11 @@ impl Browsers {
                 let l = bind(p.port)?;
                 let port = l.local_addr().map_err(|e| ApiError::new("io_error", e.to_string()))?.port();
                 let (fwd, c, agent_id, cancel) = (self.inner.forward.clone(), client.clone(), p.agent_id.clone(), self.inner.cancel.clone());
-                Some((port, tokio::spawn(accept_loop(fwd, c, agent_id, port, l, cancel))))
+                Some((port, tokio::spawn(accept_loop(fwd, c, agent_id, session.pid, port, l, cancel))))
             }
         };
         let port = reuse.or(fresh.as_ref().map(|(p, _)| *p)).expect("one of them");
-        let url = cdp_url(port);
+        let url = cdp_url(port, p.secret.as_deref(), session.omp_version.as_deref());
         if let Err(e) = self.inner.bridge.browser_override(&sid, Some(&url), Some(scope)).await {
             if let Some((_, task)) = fresh {
                 task.abort();
@@ -182,11 +206,12 @@ impl Browsers {
             let mut st = self.lock();
             match fresh {
                 Some((port, listener)) => {
-                    let a = Attachment { client: client.clone(), port, scope, since: now, session_id: sid.clone(), listener };
+                    let a = Attachment { client: client.clone(), port, url: url.clone(), scope, since: now, session_id: sid.clone(), listener };
                     Registered::Fresh(st.insert(p.agent_id.clone(), a))
                 }
                 None => match st.get_mut(&p.agent_id) {
                     Some(a) => {
+                        a.url = url.clone();
                         a.scope = scope;
                         a.session_id = sid.clone();
                         Registered::Kept(a.since)
@@ -248,7 +273,7 @@ impl Browsers {
             let a = st.get(&agent_id).filter(|a| a.client.id() == client.id()).ok_or_else(|| {
                 ApiError::new("invalid_params", "this app has not lent the agent its browser").with_hint("Attach it (agent.browserAttach) to allow the request")
             })?;
-            BrowserVerdict { allow: true, scope: Some(a.scope), cdp_url: Some(cdp_url(a.port)), ..BrowserVerdict::default() }
+            BrowserVerdict { allow: true, scope: Some(a.scope), cdp_url: Some(a.url.clone()), ..BrowserVerdict::default() }
         } else {
             denied()
         };
@@ -359,12 +384,12 @@ impl Browsers {
     }
 }
 
-async fn accept_loop(forward: Forwarder, client: ClientHandle, agent_id: String, port: u16, l: tokio::net::TcpListener, cancel: CancellationToken) {
+async fn accept_loop(forward: Forwarder, client: ClientHandle, agent_id: String, omp: u32, port: u16, l: tokio::net::TcpListener, cancel: CancellationToken) {
     loop {
         tokio::select! {
             _ = cancel.cancelled() => return,
             accepted = l.accept() => match accepted {
-                Ok((tcp, _)) => forward.open_browser(&client, &agent_id, port, tcp),
+                Ok((tcp, _)) => forward.open_browser(&client, &agent_id, omp, port, tcp),
                 Err(e) => {
                     debug!(port, "browser port accept: {e}");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -431,7 +456,15 @@ mod tests {
         }
     }
 
-    /// One omp agent on the board whose bridge (2.3.0, `caps.browser`) is a scripted extension.
+    /// What the lending app wants to see in the agent's requests.
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    fn params(agent_id: &str, port: Option<u16>, scope: Option<BrowserScope>, secret: Option<&str>) -> BrowserAttachParams {
+        BrowserAttachParams { agent_id: agent_id.into(), port, scope, secret: secret.map(String::from) }
+    }
+
+    /// One omp agent on the board whose bridge (2.13.0, `caps.browser`, `caps.browserSecret`) is a
+    /// scripted extension.
     struct Lab {
         browsers: Browsers,
         state: StateHandle,
@@ -442,11 +475,15 @@ mod tests {
 
     impl Lab {
         async fn new() -> Lab {
-            Lab::with_bridge("2.3.0", json!({ "live": 1, "browser": true })).await
+            Lab::with_bridge("2.13.0", json!({ "live": 1, "browser": true, "browserSecret": true })).await
         }
 
-        /// The agent's bridge is `version`, announcing `caps`.
+        /// The agent's bridge is `version`, announcing `caps`; its omp is this process.
         async fn with_bridge(version: &str, caps: Value) -> Lab {
+            Lab::with_omp(std::process::id(), version, caps).await
+        }
+
+        async fn with_omp(pid: u32, version: &str, caps: Value) -> Lab {
             let (bridge, bridge_dir) = handle();
             let td = tempfile::tempdir().unwrap();
             let persist = crate::state::persist::Persist::load(td.path().join("state.json"));
@@ -458,7 +495,7 @@ mod tests {
             let browsers = Browsers::new(forward, bridge.clone(), state.clone(), CancellationToken::new());
             let events = bridge.subscribe();
             let mut ext = FakeExt::connect(&bridge).await;
-            ext.hello_caps(4242, SID, version, Some(caps)).await;
+            ext.hello_caps(pid, SID, version, Some(caps)).await;
             let session = AgentSession { kind: AgentSessionKind::Id, value: SID.into(), ..Default::default() };
             let agent = AgentInfo { pane_id: "w1:p1".into(), terminal_id: AGENT.into(), workspace_id: "w1".into(), tab_id: "w1:t1".into(), agent: Some("omp".into()), agent_session: Some(session), ..Default::default() };
             state.rebuild_with(Some(Snapshot { agents: vec![agent], ..Default::default() }));
@@ -491,7 +528,7 @@ mod tests {
 
         fn spawn_attach(&self, client: &ClientHandle, port: Option<u16>, scope: Option<BrowserScope>) -> tokio::task::JoinHandle<Result<BrowserAttached, ApiError>> {
             let (b, c) = (self.browsers.clone(), client.clone());
-            tokio::spawn(async move { b.attach(&c, BrowserAttachParams { agent_id: AGENT.into(), port, scope }).await })
+            tokio::spawn(async move { b.attach(&c, params(AGENT, port, scope, Some(SECRET))).await })
         }
 
         /// `agent.browserAttach` the extension's override answers; returns the attachment and the
@@ -540,16 +577,16 @@ mod tests {
         let (mut got_a, mut got_b) = (Vec::new(), Vec::new());
 
         // Refused: an app without the browser, an agent not on the board.
-        let err = lab.browsers.attach(&app("phone", false), BrowserAttachParams { agent_id: AGENT.into(), port: None, scope: None }).await.unwrap_err();
+        let err = lab.browsers.attach(&app("phone", false), params(AGENT, None, None, Some(SECRET))).await.unwrap_err();
         assert_eq!(err.code, "unsupported");
-        let err = lab.browsers.attach(&a, BrowserAttachParams { agent_id: "nobody".into(), port: None, scope: None }).await.unwrap_err();
+        let err = lab.browsers.attach(&a, params("nobody", None, None, Some(SECRET))).await.unwrap_err();
         assert_eq!(err.code, "not_found");
 
         // A port that is taken gives a free one.
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let (att, params) = lab.attach(&a, Some(taken.local_addr().unwrap().port()), None).await;
         assert_ne!(att.port, taken.local_addr().unwrap().port());
-        assert_eq!(att.cdp_url, format!("http://127.0.0.1:{}", att.port));
+        assert_eq!(att.cdp_url, cdp_url(att.port, Some(SECRET), Some("18.12.3")), "the address for its omp, with the app's secret");
         assert_eq!(params, json!({ "cdpUrl": att.cdp_url, "scope": "session" }));
         lab.state.rebuild_with(None);
         let lent = lab.card().browser.and_then(|b| b.attached).expect("the card says whose browser");
@@ -576,7 +613,7 @@ mod tests {
 
         // The same app again: the same listener and URL.
         let (again, _) = lab.attach(&a, None, None).await;
-        assert_eq!(again.port, att.port);
+        assert_eq!((again.port, &again.cdp_url), (att.port, &att.cdp_url));
         assert!(detached(&got_a).is_empty());
 
         // Another app takes it over: a new listener; the first app hears why and loses its streams.
@@ -629,6 +666,30 @@ mod tests {
         }
         let _mine = tokio::net::TcpStream::connect(("127.0.0.1", att.port)).await.unwrap();
         until(&a, &mut got, "this user's stream", |g| opened(g).len() == 1).await;
+    }
+
+    /// Linux: of this user's processes only the agent's omp and what it started get to the app;
+    /// another one, that found the address the agent has, is closed at once.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn only_the_agents_own_processes_reach_the_browser() {
+        // The agent's omp: told the port, a program it starts connects.
+        let mut omp = tokio::process::Command::new("bash")
+            .args(["-c", "read port; (exec 3<>/dev/tcp/127.0.0.1/$port; read -r _ <&3); sleep 30"])
+            .stdin(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lab = Lab::with_omp(omp.id().unwrap(), "2.13.0", json!({ "live": 1, "browser": true, "browserSecret": true })).await;
+        let a = app("a", true);
+        let mut got = Vec::new();
+        let (att, _) = lab.attach(&a, None, None).await;
+        let mut other = tokio::net::TcpStream::connect(("127.0.0.1", att.port)).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), other.read(&mut [0u8; 1])).await.expect("closed");
+        assert_eq!(read.unwrap(), 0, "closed without a byte");
+        omp.stdin.take().unwrap().write_all(format!("{}\n", att.port).as_bytes()).await.unwrap();
+        until(&a, &mut got, "the agent's stream", |g| !opened(g).is_empty()).await;
+        assert_eq!(opened(&got).len(), 1, "the other one reached the app: {got:?}");
     }
 
     /// A child process of `uid` connects to `port` on loopback: whether the server closed the
@@ -692,7 +753,7 @@ mod tests {
 
         // omp moves to another session: the attachment follows; then omp's session ends.
         let (att, _) = lab.attach(&a, None, None).await;
-        lab.ext.hello_caps(4242, "s2", "2.3.0", Some(json!({ "live": 1, "browser": true }))).await;
+        lab.ext.hello_caps(std::process::id(), "s2", "2.3.0", Some(json!({ "live": 1, "browser": true }))).await;
         lab.event(|e| matches!(e, BridgeEvent::SessionSwitch { .. })).await;
         assert_eq!(lab.browsers.port_of(AGENT), Some(att.port));
         assert!(tokio::net::TcpStream::connect(("127.0.0.1", att.port)).await.is_ok());
@@ -756,7 +817,7 @@ mod tests {
 
         // `agent.answer` (any app, the board or a notification): only a deny works there.
         lab.request("r4", "to change my DNS").await;
-        let allow = Answer { choices: vec![CHOICE_SESSION.into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+        let allow = Answer { choices: vec![CHOICE_SESSION.into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
         let err = lab.browsers.answer_choice(AGENT, SID, "r4", "to change my DNS", &allow).await.unwrap_err();
         assert_eq!(err.code, "unsupported");
         let deny = Answer { choices: vec![CHOICE_DENY.into()], ..allow };
@@ -808,7 +869,7 @@ mod tests {
 
         // A dismissal on the board (`agent.answer` with cancel) is a deny.
         lab.request("r5", "to change my DNS").await;
-        let dismissed = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false, skip: false, finish: false, decline: false };
+        let dismissed = Answer { choices: vec![], text: None, cancel: true, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
         let (bb, reason) = (lab.browsers.clone(), "to change my DNS".to_string());
         let call = tokio::spawn(async move { bb.answer_choice(AGENT, SID, "r5", &reason, &dismissed).await });
         let req = lab.serve(&["browserAnswer"]).await.remove(0);
@@ -873,10 +934,45 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn an_agent_whose_bridge_has_no_browser_cannot_be_lent_one() {
         let lab = Lab::with_bridge("2.2.0", json!({ "live": 1 })).await;
-        let err = lab.browsers.attach(&app("a", true), BrowserAttachParams { agent_id: AGENT.into(), port: None, scope: None }).await.unwrap_err();
+        let err = lab.browsers.attach(&app("a", true), params(AGENT, None, None, Some(SECRET))).await.unwrap_err();
         assert_eq!(err.code, "unsupported");
         assert!(err.message.contains("2.3.0"), "{}", err.message);
         assert_eq!(lab.browsers.port_of(AGENT), None);
+    }
+
+    /// A bridge older than 2.13.0 refuses an address with a secret in it: an app that sends one is
+    /// told to restart the agent, and nothing listens. An app older than 0.10.3 sends none and gets
+    /// the address it always got.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_bridge_that_takes_no_secret_is_refused_unless_the_app_has_none() {
+        let mut lab = Lab::with_bridge("2.12.0", json!({ "live": 1, "browser": true })).await;
+        let a = app("a", true);
+        let err = lab.browsers.attach(&a, params(AGENT, None, None, Some(SECRET))).await.unwrap_err();
+        assert_eq!((err.code.as_str(), err.hint.as_deref()), ("unsupported", Some("Restart the agent to update its bridge")));
+        assert!(err.message.contains("2.13.0"), "{}", err.message);
+        assert_eq!(lab.browsers.port_of(AGENT), None);
+        let (b, c) = (lab.browsers.clone(), a.clone());
+        let call = tokio::spawn(async move { b.attach(&c, params(AGENT, None, None, None)).await });
+        let req = lab.serve(&["browserOverride"]).await.remove(0);
+        let att = call.await.unwrap().unwrap();
+        assert_eq!((&att.cdp_url, &req["params"]["cdpUrl"]), (&format!("http://127.0.0.1:{}", att.port), &json!(att.cdp_url)));
+    }
+
+    /// The secret is part of a URL: anything that would change what the URL says is refused. For an
+    /// omp before 19.3 it is the password too.
+    #[tokio::test]
+    async fn the_secret_goes_into_the_address_as_it_is() {
+        let lab = Lab::new().await;
+        for bad in ["", "short", "0123456789abcde/", "0123456789abcdef@evil.example", "0123456789abcdef?x", "0123456789abcdef ", "0123456789abcdé0"] {
+            let err = lab.browsers.attach(&app("a", true), params(AGENT, None, None, Some(bad))).await.unwrap_err();
+            assert_eq!(err.code, "invalid_params", "{bad:?}");
+        }
+        for omp in [None, Some("19.3.0"), Some("19.8.14"), Some("20.0.0"), Some("omp/19.10.1")] {
+            assert_eq!(cdp_url(4711, Some(SECRET), omp), format!("http://127.0.0.1:4711/{SECRET}"), "{omp:?}");
+        }
+        for omp in ["19.2.9", "18.13.0"] {
+            assert_eq!(cdp_url(4711, Some(SECRET), Some(omp)), format!("http://tf:{SECRET}@127.0.0.1:4711/{SECRET}"), "{omp}");
+        }
     }
 
     /// The bridge refuses the override (it has no browser settings to point): the attach fails and
@@ -888,7 +984,8 @@ mod tests {
         let call = lab.spawn_attach(&a, None, None);
         let req = lab.ext.recv_req().await;
         assert_eq!(req["op"], "browserOverride");
-        let port: u16 = req["params"]["cdpUrl"].as_str().unwrap().rsplit(':').next().unwrap().parse().unwrap();
+        let address = req["params"]["cdpUrl"].as_str().unwrap().split_once("127.0.0.1:").unwrap().1;
+        let port: u16 = address.split('/').next().unwrap().parse().unwrap();
         lab.ext.send(json!({ "t": "res", "id": req["id"], "ok": false, "error": { "code": "unsupported", "message": "omp has no browser settings" } })).await;
         let err = call.await.unwrap().unwrap_err();
         assert_eq!((err.code.as_str(), err.message.as_str()), ("unsupported", "omp has no browser settings"));

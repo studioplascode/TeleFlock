@@ -2,6 +2,7 @@ import * as RadixDialog from "@radix-ui/react-dialog";
 import { AnimatePresence, motion, type PanInfo, useDragControls, useMotionValue, useTransform } from "motion/react";
 import { type PointerEvent, type ReactNode, useRef } from "react";
 import { cn } from "../lib/cn";
+import { useDialogFocus } from "../lib/focus";
 import { spring, tween } from "../motion/springs";
 
 export interface BottomSheetProps {
@@ -15,11 +16,6 @@ export interface BottomSheetProps {
   className?: string;
   /** Max height as CSS length (default 88dvh). */
   maxHeight?: string;
-  /**
-   * Focus the first tabbable control on open (default true). Pass false when that control is a
-   * text field, so opening the sheet doesn't pop the phone keyboard; focus stays on the sheet.
-   */
-  autoFocus?: boolean;
 }
 
 const DISMISS_OFFSET = 110;
@@ -42,7 +38,8 @@ function scrolledToTop(target: EventTarget | null, body: HTMLElement): boolean {
  * content scrolls), scrim fades with the drag. Rides above the soft keyboard (`--kb-inset`).
  * Built on Radix Dialog for focus trap + a11y.
  */
-export function BottomSheet({ open, onOpenChange, title, description, footer, children, className, maxHeight = "88dvh", autoFocus = true }: BottomSheetProps) {
+export function BottomSheet({ open, onOpenChange, title, description, footer, children, className, maxHeight = "88dvh" }: BottomSheetProps) {
+  const focus = useDialogFocus(open);
   const controls = useDragControls();
   const y = useMotionValue(0);
   // Scrim follows a dismiss drag (px). While the sheet springs in/out `y` is a "%" string; the
@@ -90,15 +87,7 @@ export function BottomSheet({ open, onOpenChange, title, description, footer, ch
                 <motion.div className="absolute inset-0 bg-scrim/60" style={{ opacity: scrim }} />
               </motion.div>
             </RadixDialog.Overlay>
-            <RadixDialog.Content
-              asChild
-              forceMount
-              onOpenAutoFocus={(e) => {
-                if (autoFocus) return;
-                e.preventDefault();
-                if (e.currentTarget instanceof HTMLElement) e.currentTarget.focus({ preventScroll: true });
-              }}
-            >
+            <RadixDialog.Content asChild forceMount {...focus}>
               <motion.div
                 // toasts stay in front, moved to the top edge (Toaster)
                 data-toasts="top"

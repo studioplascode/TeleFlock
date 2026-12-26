@@ -1,6 +1,7 @@
 import { parseAgentKey } from "@/core";
 import { formatBytes } from "@/core/upload";
-import { Sparkline, Tooltip } from "@/design";
+import { cn, Sparkline, Tooltip } from "@/design";
+import { hostDisks } from "@/features/cleanup/disk";
 import { coresUsed, describeLoad, formatCores, formatShare, loadLevel, useAgentLoad } from "@/features/hosts/agentLoad";
 import { useHostName } from "@/features/hosts/HerdrControls";
 import { CollapsibleTile } from "./InspectorCard";
@@ -8,7 +9,8 @@ import { Meter } from "./LimitsTile";
 
 /**
  * The Session card's Resources tile (hosts ≥ 0.9.5): what the agent's process and everything it
- * started use of the host, CPU over the last minutes. Hidden while it runs no process.
+ * started use of the host, CPU over the last minutes; the host's disk once little of it is left (its
+ * builds fail then). Hidden while it runs no process.
  */
 export function ResourcesTile({ agentKey }: { agentKey: string }) {
   const { load, health, cpu } = useAgentLoad(agentKey);
@@ -17,6 +19,7 @@ export function ResourcesTile({ agentKey }: { agentKey: string }) {
   const level = loadLevel(load, health);
   const memPct = health.memTotal > 0 ? (load.mem / health.memTotal) * 100 : 0;
   const peak = Math.max(load.cpuPct, ...cpu);
+  const disk = hostDisks(health)[0];
   return (
     <CollapsibleTile
       id="resources"
@@ -52,6 +55,11 @@ export function ResourcesTile({ agentKey }: { agentKey: string }) {
         <Sparkline values={peak < 1 ? [0, 0] : cpu.length > 1 ? cpu : [load.cpuPct, load.cpuPct]} height={26} live={load.cpuPct >= 1} status={level.cpu >= 1 ? "needs-you" : "running"} aria-label="CPU over the last minutes" />
         {peak < 1 && <span className="absolute inset-0 grid place-items-center text-[10.5px] font-semibold text-mute-2">idle · under 1% of the host's CPU</span>}
       </div>
+      {disk && disk.level !== "ok" && (
+        <p className={cn("mt-1 text-[10.5px] font-semibold", disk.level === "critical" ? "text-error" : "text-warn")}>
+          {hostName} is low on disk space: {formatBytes(disk.free)} free{!disk.home && ` on ${disk.mount}`}
+        </p>
+      )}
     </CollapsibleTile>
   );
 }

@@ -261,8 +261,9 @@ wire_struct! {
         /// offer to write one only there.
         pub agent_notes: Option<bool>,
         /// The settings of the user's apps this host keeps (§3.50, hosts ≥ 0.10.2): the set of each
-        /// kind of device and its revision, so apps that share one fetch a change at once
-        /// (`host.clientSettings`). Absent from older daemons, so apps can't save settings there.
+        /// kind of device, the one all of them share (≥ 0.10.3) and their revisions, so apps that
+        /// share one fetch a change at once (`host.clientSettings`). Absent from older daemons, so
+        /// apps can't save settings there.
         pub client_settings: Option<crate::clientsettings::ClientSettingsInfo>,
     }
 }
@@ -337,14 +338,44 @@ wire_struct! {
         pub load1: f32,
         pub mem_used: u64,
         pub mem_total: u64,
+        /// The home folder's file system: omp's sessions, herdr's worktrees.
         pub disk_free: u64,
         pub disk_total: u64,
         pub uptime_s: u64,
+        /// The file systems the agents use, the home folder's first, when there is more than that
+        /// one (hosts ≥ 0.10.3): what their work folders, temporary files, Docker and the system
+        /// are on. Apps show the fullest. Absent when everything is on the home folder's.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<DiskSpace>>", optional)]
+        pub disks: Vec<DiskSpace>,
+        /// Swap in use and in all, bytes (hosts ≥ 0.10.3). Absent without swap.
+        pub swap_used: Option<u64>,
+        pub swap_total: Option<u64>,
+        /// Share of the last 10 s (0..=100) in which a process waited for a disk: Linux's IO
+        /// pressure (hosts ≥ 0.10.3). Absent where the kernel doesn't measure it.
+        pub io_wait: Option<f32>,
+        /// Traffic of the interfaces the default route uses, bytes per second since the last
+        /// sample (Linux hosts ≥ 0.10.3). Absent without one.
+        pub net_down: Option<u64>,
+        pub net_up: Option<u64>,
+        /// The CPU's temperature, °C (Linux hosts ≥ 0.10.3). Absent where no sensor shows it
+        /// (virtual machines).
+        pub cpu_temp: Option<f32>,
         /// Each agent's share of the host (hosts ≥ 0.9.5): agents with a running process, the
         /// busiest first. Absent from older daemons (and while no agent runs).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         #[ts(as = "Option<Vec<AgentLoad>>", optional)]
         pub agents: Vec<AgentLoad>,
+    }
+}
+
+wire_struct! {
+    /// One file system the agents use ([`HostHealth::disks`]).
+    pub struct DiskSpace {
+        /// Where it is mounted: `/`, `/data`, `C:\`.
+        pub mount: String,
+        pub free: u64,
+        pub total: u64,
     }
 }
 
@@ -667,6 +698,12 @@ wire_struct! {
         /// omp is failing the request to send it again (F5 mid-request).
         #[serde(default)]
         pub restarting: bool,
+        /// omp can't see this provider's stream: its client reports neither an answer nor events
+        /// (Amazon Bedrock, Cursor, …), so that none came says nothing. `first_frame_at` and
+        /// `last_frame_at` are then what the session itself showed of the reply (hosts ≥ 0.10.3).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub untraced: bool,
         /// How long a request runs before omp shows its line, the session's
         /// `display.requestStatusDelaySeconds`; absent where it can't be read (omp's default: 60 s).
         pub line_after_ms: Option<Millis>,
@@ -693,6 +730,9 @@ wire_struct! {
         /// `agent.compactCancel` stops it. False where only stopping the agent's turn would.
         #[serde(default)]
         pub cancel: bool,
+        /// Why omp began it with no turn running, in its word (`CompactionItem.trigger`; hosts
+        /// ≥ 0.10.3, bridge ≥ 2.13.0).
+        pub trigger: Option<String>,
     }
 }
 
@@ -912,6 +952,9 @@ wire_struct! {
         pub tps_split: Option<TpsSplit>,
         /// One-line summary of current activity (tool label, last assistant sentence, …).
         pub line: Option<String>,
+        /// The transcript's newest row, by which an app sees that an open transcript lost messages
+        /// (hosts ≥ 0.10.3).
+        pub last_row: Option<String>,
     }
 }
 
@@ -1200,6 +1243,10 @@ wire_struct! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         pub decline: bool,
+        /// The user's note on the question (only when the dialog's `step.canNote`, hosts ≥ 0.10.3),
+        /// beside whatever this answers: a choice, `skip`, `finish`, or `back` (the question keeps
+        /// it until it comes up again). Empty takes the note it had back, absent leaves it as it is.
+        pub note: Option<String>,
     }
 }
 
@@ -1401,7 +1448,7 @@ mod tests {
         // Pages and answers name no document.
         n.actions = vec![NotifyAction { id: HostPage::IdleShells.action_id().into(), label: "Review".into(), answer: None }];
         assert_eq!(n.presented(), None);
-        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
         n.actions = vec![NotifyAction { id: "open:presented/x-v1.md".into(), label: "x".into(), answer: Some(answer) }];
         assert_eq!(n.presented(), None);
     }

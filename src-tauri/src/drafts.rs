@@ -12,9 +12,10 @@
 //! (`drafts_flushed`), at most [`FLUSH_TIMEOUT`]: a page that doesn't answer never holds an update
 //! or a quit up for longer.
 //!
-//! What can't be written out, a video upload in flight (the page reads the picked file only while
-//! it lives), the page reports instead (`drafts_busy`): an automatic update waits while any page
-//! holds such work, as it does while the user is in front.
+//! What can't be written out the page reports instead (`drafts_busy`): a video upload in flight (the
+//! page reads the picked file only while it lives), a launch, an agent's move to another host, a
+//! message still on its way to its agent. An automatic update waits while any page holds such work,
+//! as it does while the app is in use otherwise.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Mutex, MutexGuard};
@@ -40,7 +41,7 @@ pub struct Drafts {
 struct Inner {
     /// Webview labels whose page said it answers (since that page loaded).
     listening: BTreeSet<String>,
-    /// Webview labels whose page holds work a restart would lose (an upload in flight).
+    /// Webview labels whose page holds work a restart would lose.
     busy: BTreeSet<String>,
     next: u64,
     open: HashMap<u64, Open>,
@@ -181,8 +182,8 @@ pub fn drafts_flushed<R: Runtime>(webview: Webview<R>, drafts: tauri::State<'_, 
     drafts.answered(id, webview.label());
 }
 
-/// The page holds work a restart would lose (a video upload in flight), or no longer does. While a
-/// page does, an automatic update waits as if the user were in front (`update::Updater::in_front`).
+/// The page holds work a restart would lose, or no longer does. While a page does, the app counts as
+/// in use and an automatic update waits (`update::Updater::in_use`).
 #[tauri::command]
 pub fn drafts_busy<R: Runtime>(webview: Webview<R>, drafts: tauri::State<'_, Drafts>, busy: bool) {
     drafts.set_busy(webview.label(), busy);

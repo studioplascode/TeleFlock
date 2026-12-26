@@ -29,6 +29,18 @@ function defaultVars(): Map<string, string> {
 
 const DEFAULTS = defaultVars();
 
+/** A variable's colour as painted: a plain one, another variable's, or a `color-mix(in srgb, var(--x) N%, #…)` of tokens.css. */
+function resolve(vars: ReadonlyMap<string, string>, name: string): Rgba {
+  const value = vars.get(name) ?? "";
+  const [, ref] = /^var\((--[\w-]+)\)$/.exec(value) ?? [];
+  if (ref) return resolve(vars, ref);
+  const [, of, share, into = ""] = /^color-mix\(in srgb, var\((--[\w-]+)\) ([\d.]+)%, (#\w+)\)$/.exec(value) ?? [];
+  const base = parseColor(into);
+  const parsed = of && base ? over({ ...resolve(vars, of), a: Number(share) / 100 }, base) : parseColor(value);
+  if (!parsed) throw new Error(`${name} is not a colour (${value})`);
+  return parsed;
+}
+
 describe("premade themes", () => {
   test("tokens.css defines every theme variable (the editor's templates list them all)", () => {
     expect(THEME_VARS.filter((v) => !DEFAULTS.has(v.name)).map((v) => v.name)).toEqual([]);
@@ -50,13 +62,7 @@ describe("premade themes", () => {
     test(`${preset.name}: text stays legible on its surfaces`, () => {
       const hc = preset.id === "contrast";
       const vars = new Map([...DEFAULTS, ...inspectThemeCss(preset.css).vars]);
-      const color = (name: string, depth = 0): Rgba => {
-        const value = vars.get(name);
-        const ref = value && /^var\((--[\w-]+)\)$/.exec(value);
-        const parsed = ref && depth < 8 ? color(ref[1] as string, depth + 1) : value && parseColor(value);
-        if (!parsed) throw new Error(`${preset.id}: ${name} is not a colour (${value})`);
-        return parsed;
-      };
+      const color = (name: string) => resolve(vars, name);
       const tile2 = color("--color-tile-2");
       const opaque = (name: string) => {
         const c = color(name);
@@ -92,8 +98,6 @@ describe("premade themes", () => {
         ["on-accent", ["accent"], 4.5],
         ["on-accent", ["omp-pink", "omp-purple", "omp-blue"], 3],
         ["on-run", ["run-1", "run-2", "run-solid"], 3],
-        // the sunset carries white text in every theme; the default's sun-1 is 2.6:1
-        ["on-sun", ["sun-1", "sun-2"], 2.6],
         ["on-review", ["review", "review-2"], 3],
         ["on-done", ["done", "done-2"], 3],
         ["on-idle", ["idle-1", "idle-2"], 3],
@@ -111,6 +115,20 @@ describe("premade themes", () => {
         pair(`--syntax-${k}`, "--color-tile-3", dim ? 2.5 : 3.5);
       }
       expect(fails).toEqual([]);
+    });
+  }
+
+  // The default's too: what needs you is read on it first, at small sizes. Secondary text is 94 % of the text colour
+  // (card-sunset); tiles and fields on it are tinted up to 42 %, descriptions in them 80 % of the text colour.
+  for (const preset of PRESETS) {
+    test(`${preset.name}: text on the sunset clears 4.5:1, secondary text and tinted tiles too`, () => {
+      const vars = new Map([...DEFAULTS, ...inspectThemeCss(preset.css).vars]);
+      const text = (a: number, on: Rgba) => contrast(over({ ...resolve(vars, "--color-on-sun"), a }, on), on);
+      for (const stop of ["--color-sun-deep-1", "--color-sun-deep-2"]) {
+        const fill = resolve(vars, stop);
+        expect(text(0.94, fill)).toBeGreaterThanOrEqual(4.5);
+        for (const tint of [0.2, 0.42]) expect(text(0.8, over({ ...resolve(vars, "--color-sun-well"), a: tint }, fill))).toBeGreaterThanOrEqual(4.5);
+      }
     });
   }
 });

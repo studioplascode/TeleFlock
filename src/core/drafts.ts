@@ -5,11 +5,12 @@ import { answerFlushRequests, onFlush } from "./draftFlush";
 import { mirroredItem } from "./mirrored";
 
 /*
- * Drafts: every user-typed text field in the app (composers, answers, dialog forms, filters)
- * keeps its value here, keyed by context, so it survives unmounts (switching agent or view),
- * reloads, restarts and kills. Persisted to localStorage with an IndexedDB copy (`./mirrored`;
- * debounced, pruned to a budget) by the main page only (`startDrafts`); an entry that equals its
- * field's default is deleted, so only real drafts are stored.
+ * Drafts: every user-typed text field in the app (composers, answers, dialog forms) keeps its
+ * value here, keyed by context, so it survives unmounts (switching agent or view), reloads,
+ * restarts and kills. A list's filter is none: it would outlive what it was for. Persisted to
+ * localStorage with an IndexedDB copy (`./mirrored`; debounced, pruned to a budget) by the main
+ * page only (`startDrafts`); an entry that equals its field's default is deleted, so only real
+ * drafts are stored.
  */
 
 export interface DraftEntry {
@@ -273,4 +274,51 @@ export function useDraftState<T>(key: string, initial: T): [T, DraftSetter<T>, (
     drafts.set(key, JSON.stringify(v), initialJson);
   };
   return [value, set, () => drafts.clear(key)];
+}
+
+/** A form's changed fields: `[field, value]`, or `[field]` alone for one taken out (JSON has no `undefined`). */
+export type FormChanges = [field: string, value?: unknown][];
+
+/** What `form` changes of `base`. */
+export function formChanges<T extends object>(base: T, form: T): FormChanges {
+  const changes: FormChanges = [];
+  for (const field of new Set([...Object.keys(base), ...Object.keys(form)]) as Set<keyof T & string>) {
+    const value = form[field];
+    if (JSON.stringify(value) !== JSON.stringify(base[field])) changes.push(value === undefined ? [field] : [field, value]);
+  }
+  return changes;
+}
+
+/** `base` with `changes` over it. */
+export function withChanges<T extends object>(base: T, changes: FormChanges): T {
+  return { ...base, ...Object.fromEntries(changes as [string, unknown][]) };
+}
+
+export interface FormDraft<T> {
+  form: T;
+  /** Something is typed that isn't saved. */
+  changed: boolean;
+  patch(change: Partial<T>): void;
+  /** Back to `base`: after a successful save, or to discard what was typed. */
+  clear(): void;
+}
+
+/**
+ * A persisted form over values saved elsewhere (`base`: the item being edited, a new one's defaults). Only the fields the
+ * person changed are stored: one they left alone shows what another device saved meanwhile, and one set back to its saved
+ * value is no change. For a form saved whole over a version of its item, keep that version with it (`useDraftState`).
+ */
+export function useFormDraft<T extends object>(key: string, base: T): FormDraft<T> {
+  const stored = useDrafts((s) => s.drafts[key]?.v);
+  const form = useMemo(() => withChanges(base, parse<FormChanges>(stored, [])), [stored, base]);
+  return {
+    form,
+    changed: stored !== undefined,
+    patch: (change) => {
+      const now = withChanges(base, parse<FormChanges>(useDrafts.getState().drafts[key]?.v, []));
+      const changes = formChanges(base, { ...now, ...change });
+      drafts.set(key, changes.length > 0 ? JSON.stringify(changes) : "");
+    },
+    clear: () => drafts.clear(key),
+  };
 }

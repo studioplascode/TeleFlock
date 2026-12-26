@@ -89,15 +89,15 @@ export function subagentEstimate(sub: Subagent): Estimate | undefined {
   return { pct: sub.completionPct, at: sub.completionAt, since: sub.startedAt };
 }
 
-/** "~7m left", "any minute", "over estimate". */
-export function timeLeftText(t: TimeLeft): string {
+/** "~7m left", "any minute", "over estimate"; `terse`: "~7m", "any minute", "over". */
+export function timeLeftText(t: TimeLeft, terse = false): string {
   switch (t.kind) {
     case "left":
-      return `~${formatSpan(Math.max(MIN, t.ms))} left`;
+      return `~${formatSpan(Math.max(MIN, t.ms))}${terse ? "" : " left"}`;
     case "due":
       return "any minute";
     case "over":
-      return "over estimate";
+      return terse ? "over" : "over estimate";
   }
 }
 

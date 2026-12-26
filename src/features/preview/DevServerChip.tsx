@@ -2,7 +2,7 @@ import { Play } from "lucide-react";
 import { type SyntheticEvent, useState } from "react";
 import { useAgent, useCore } from "@/core";
 import type { DevServer, TunnelInfo } from "@/core/gen";
-import { cn, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, Spinner, Tooltip, useIsMobile } from "@/design";
+import { cn, DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger, ownPress, Spinner, Tooltip, useIsMobile } from "@/design";
 import { PreviewSheet } from "./PreviewButton";
 import { chipLabel, chipTitle, devServersOf, previewPort, shownName } from "./servers";
 import { openServerPreview, tunnelKey, usePreviewStore } from "./store";
@@ -47,7 +47,7 @@ export function DevServerChip({ agentKey, className, nameClassName }: { agentKey
         if (online && more === 0) open(first);
       }}
       onPointerDown={stop}
-      onKeyDown={stop}
+      onKeyDown={ownPress}
       className={cn(
         // The hover's ground reaches past the text (-mx-1 px-1), so the chip lines up with the meters beside it.
         "focus-ring touch-hit relative -mx-1 inline-flex max-w-[12rem] min-w-0 shrink items-center gap-1 rounded-sm px-1 font-mono text-2xs whitespace-nowrap text-mute tabular transition-colors",

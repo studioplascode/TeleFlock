@@ -1,6 +1,8 @@
 //! The agents' DevTools proxy: every agent attached to the browser gets its own scoped DevTools
 //! endpoint (tf-hostd streams each connection to the agent's `127.0.0.1:<hostPort>` here, and
-//! [`CdpProxy::serve`] serves it), never the browser's own port.
+//! [`CdpProxy::serve`] serves it), never the browser's own port. That port is open to everything
+//! the agent's user runs on the host, so every request carries the secret of the attachment
+//! ([`CdpProxy::attach`]), which only that agent was told.
 //!
 //! * An agent sees and drives its own tabs: the ones it opened, popups of its pages, and the user's
 //!   tabs lent to it ([`CdpProxy::lend_tab`]); while the user lets agents use their tabs
@@ -10,6 +12,8 @@
 //!   page: agents may not navigate, reload or close it. Other agents' tabs do not exist for it;
 //!   commands that would hurt the user or the other agents (`Browser.close`, cookie and cache
 //!   wipes, downloads settings, the device's files, …) are refused (`filter.rs`).
+//! * Nothing in the browser opens TeleFlock's own page or the browser's own DevTools once an agent
+//!   was attached (`off_limits.rs`); an agent gets served only while that holds.
 //! * Where its tabs open: headless, each in a window of its own (a background tab of a headless
 //!   window paints no frames, and the app's panel shows them); in its own window (headed) as the
 //!   agent asks, its first one as a tab of the user's window in the foreground. Before a clean
@@ -20,13 +24,15 @@
 //!   [`CdpProxy::detach`] ends an agent's connections, its tabs stay (detached).
 //! * Who owns what: [`CdpProxy::tabs`], with [`CdpProxy::changes`] on every change.
 //!
-//! Parts: `registry` (targets and owners), `monitor` (the proxy's own connection to the browser:
-//! targets, which page each tab shows, popups), `filter` (one connection's JSON-RPC filter),
-//! `http` (`/json/*` and the upgrade), `session` (one WebSocket).
+//! Parts: `registry` (targets, owners, attachments), `monitor` (the proxy's own connection to the
+//! browser: targets, which page each tab shows, popups, requests for what is off limits),
+//! `off_limits` (what that is), `filter` (one connection's JSON-RPC filter), `http` (`/json/*` and
+//! the upgrade), `session` (one WebSocket).
 
 mod filter;
 mod http;
 mod monitor;
+mod off_limits;
 mod registry;
 mod session;
 
@@ -38,6 +44,7 @@ mod served;
 mod tests;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -48,10 +55,15 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 
-use self::registry::Registry;
+use self::off_limits::OffLimits;
+use self::registry::{Attachment, Registry};
+use super::files;
 
 /// How long the proxy's own commands to the browser may take.
 const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a new connection waits for the monitor: its first report of the browser's targets, its
+/// guard on what is off limits.
+const MONITOR_WAIT: Duration = Duration::from_secs(5);
 
 /// An attachment: an agent on a host.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -95,15 +107,20 @@ pub(crate) struct CdpProxy {
     next_conn: AtomicU64,
     /// Serializes "does this agent have a tab yet" with opening its first one.
     first_tab: tokio::sync::Mutex<()>,
+    /// Where attachments' download folders are made.
+    downloads: PathBuf,
 }
 
 impl CdpProxy {
     /// A proxy for the browser whose DevTools listen on `127.0.0.1:<upstream_port>`, running in
-    /// its own window (`headed`) or headless; `share`: agents may use the user's tabs.
-    pub(crate) fn new(upstream_port: u16, headed: bool, share: bool) -> Arc<CdpProxy> {
+    /// its own window (`headed`) or headless; `share`: agents may use the user's tabs. `origins`:
+    /// TeleFlock's own, whose pages may open those DevTools; `downloads`: the folder for what
+    /// agents download.
+    pub(crate) fn new(upstream_port: u16, headed: bool, share: bool, origins: &[String], downloads: PathBuf) -> Arc<CdpProxy> {
         let mut reg = Registry::default();
         reg.headed = headed;
         reg.share = share;
+        reg.off_limits = OffLimits::new(origins, upstream_port);
         Arc::new_cyclic(|me| CdpProxy {
             me: me.clone(),
             reg: Mutex::new(reg),
@@ -113,12 +130,14 @@ impl CdpProxy {
             conns: Mutex::new(HashMap::new()),
             next_conn: AtomicU64::new(0),
             first_tab: tokio::sync::Mutex::new(()),
+            downloads,
         })
     }
 
-    /// The browser restarted on `port` (in its own window or headless, `headed`): every agent
-    /// connection ends and the targets (new ids) are forgotten; attachments stay.
-    pub(crate) fn set_upstream(&self, port: u16, headed: bool) {
+    /// The browser restarted on `port` (in its own window or headless, `headed`; its DevTools open
+    /// to `origins`): every agent connection ends and the targets (new ids) are forgotten;
+    /// attachments stay.
+    pub(crate) fn set_upstream(&self, port: u16, headed: bool, origins: &[String]) {
         {
             let mut up = self.up.lock().unwrap();
             up.port = port;
@@ -131,6 +150,7 @@ impl CdpProxy {
         self.with_reg(|r| {
             r.reset();
             r.headed = headed;
+            r.off_limits = OffLimits::new(origins, port);
         });
     }
 
@@ -159,21 +179,45 @@ impl CdpProxy {
     }
 
     /// `who` may connect (`serve`); a re-attached agent gets its tabs back. Call it before telling
-    /// the agent's host.
-    pub(crate) fn attach(&self, who: &AttachKey) {
-        self.with_reg(|r| r.attach(who));
+    /// the agent's host. `local`: the agent runs on this computer. The attachment's secret, the
+    /// same until `detach`: every request carries it (`http.rs`), as the first segment of the path
+    /// in the address tf-hostd gives the agent.
+    pub(crate) fn attach(&self, who: &AttachKey, local: bool) -> String {
+        let fresh = Attachment::new(local, &self.downloads);
+        let (secret, downloads) = self.with_reg(|r| {
+            let a = r.attach(who, fresh);
+            (a.secret.clone(), a.downloads.clone())
+        });
+        if let Err(e) = files::private_dir(&downloads) {
+            log::warn!("browser proxy: no folder for the downloads of {}/{}: {e}", who.host_id, who.agent_id);
+        }
         self.ensure_monitor();
+        secret
+    }
+
+    /// The secret of `who`'s attachment, while it is attached.
+    pub(crate) fn secret(&self, who: &AttachKey) -> Option<String> {
+        self.reg.lock().unwrap().attachment(who).map(|a| a.secret.clone())
     }
 
     /// `who`'s attachment ended: its connections close; the tabs it opened stay open (detached),
-    /// the tabs lent to it go back to the user.
+    /// the tabs lent to it go back to the user, what it downloaded goes.
     pub(crate) fn detach(&self, who: &AttachKey) {
-        self.with_reg(|r| r.detach(who));
+        let was = self.with_reg(|r| r.detach(who));
         self.end_conns(|w| w == who, "detached from the browser");
+        if let Some(a) = was {
+            tokio::task::spawn_blocking(move || std::fs::remove_dir_all(a.downloads));
+        }
+    }
+
+    /// The folders of what attached agents downloaded.
+    pub(crate) fn download_dirs(&self) -> Vec<PathBuf> {
+        self.reg.lock().unwrap().download_dirs()
     }
 
     /// Serves one connection of agent `who` (as tf-hostd streams it) until it closes: plain HTTP
-    /// (`/json/*`) or a WebSocket upgrade. Refused unless `who` is attached.
+    /// (`/json/*`) or a WebSocket upgrade. Refused unless `who` is attached and the request carries
+    /// its attachment's secret.
     pub(crate) async fn serve<IO>(self: &Arc<Self>, io: IO, who: AttachKey)
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -345,6 +389,26 @@ impl CdpProxy {
         }
     }
 
+    /// Waits (at most [`MONITOR_WAIT`]) until the browser fails requests for what is off limits;
+    /// `false`: it does not.
+    async fn wait_guarded(&self) -> bool {
+        let mut rx = self.internal.subscribe();
+        let until = tokio::time::Instant::now() + MONITOR_WAIT;
+        while !self.reg.lock().unwrap().guarded {
+            if tokio::time::timeout_at(until, rx.changed()).await.is_err() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The monitor's connection broke off: nothing keeps agents off what is off limits until
+    /// it is back, so their connections end.
+    fn unguarded(&self) {
+        self.with_reg(|r| r.guarded = false);
+        self.end_conns(|_| true, "the browser connection was lost");
+    }
+
     /// One of the proxy's own commands to the browser (on the monitor's connection).
     async fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         let calls = self.ensure_monitor().ok_or("no runtime")?;
@@ -427,8 +491,8 @@ impl CdpProxy {
     }
 
     /// `/json/list` as `who` sees it (its own pages first, then the user's it may use), URLs
-    /// pointing at `host`.
-    async fn list(&self, who: &AttachKey, host: &str) -> Result<Vec<Value>, String> {
+    /// pointing at `base` (host and secret).
+    async fn list(&self, who: &AttachKey, base: &str) -> Result<Vec<Value>, String> {
         let port = self.port();
         let (code, body) = http::get(port, "/json/list").await?;
         if code != 200 {
@@ -436,6 +500,6 @@ impl CdpProxy {
         }
         let entries: Vec<Value> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
         let reg = self.reg.lock().unwrap();
-        Ok(http::list_for(entries, port, host, |id| reg.id_vis(who, id).rank()))
+        Ok(http::list_for(entries, port, base, |id| reg.id_vis(who, id).rank()))
     }
 }

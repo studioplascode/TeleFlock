@@ -35,9 +35,29 @@ goes up and down uses `overflow-y-auto`, so swipes that start in it still page (
 Keyboard (session owns): `Esc` stop turn (when the composer is empty / not in a popup), `Enter` send (steer while
 the agent works; a quick command runs), `Shift+Enter` newline, `Alt+Enter` queue follow-up (while it works), `1–9` answer the sticky ask
 card, `←` its previous question (multi-question asks), `/` slash palette, `@` file mention, `Ctrl/Cmd+Z` undo and
-`Ctrl/Cmd+Shift+Z` or `Ctrl+Y` redo in the composer (below). Phone: the ⋯ menu is a
-bottom sheet (its Terminal item opens the full terminal view); a "Next waiting" chip docks above the composer while
-other agents need you. `F5` / `Alt+R` resume a failed or stopped turn (below).
+`Ctrl/Cmd+Shift+Z` or `Ctrl+Y` redo in the composer (below), `Alt+I` send the agent what a side answer drafted for it
+(`btw/`, while its card is open). `F5` / `Alt+R` resume a failed or stopped turn (below). Phone: the ⋯ menu is a
+bottom sheet (its Terminal item opens the full terminal view).
+
+A finished agent (`header/finish.ts` `finishActions`: Review, Mark done, for a done one Reopen) is finished in its session:
+first in the ⋯ menu, as buttons where Stop stands while it works (`header/FinishButtons.tsx`), on a phone above the composer
+(`SessionDock` in `mobile/MobileSession.tsx`). Beside them "Next:" leads to the agent that has waited for you the longest,
+and while nobody waits from a finished one to the next to review (`comingUp`; agents of a host that is away are passed
+over). The pager goes through who needs you, who runs and what there is to review (`mobile/pager.ts` `pagerKeys`); one
+marked done keeps its place there, so what comes next is still what came after it. Tests:
+`bun test src/features/session/mobile`.
+
+An agent whose host is away stands still: `useShownStatus` (`api.ts`) is the status every orb, pill and glyph of a session
+shows, `StateTime` (`features/board`) the time beside it ("last seen 3h ago"), and the last row reads "Was working".
+
+omp quit (Exit omp, `/exit`, Close pane, or by itself): the page left behind (`MissingAgent.tsx`) goes by what it last knew
+of the agent (`useLastAgent`) and offers **Resume** (`host.resume` in the same pane, where it is the same agent again; with
+the pane gone in a new one, and the page goes on to it) and the pane's **Terminal**. Exit omp and Close pane ask first and
+name the turn or the question they end.
+
+Keyboard up on a phone (`features/shell/softKeyboard.ts`, architecture §6.3): what isn't needed to write has `kb:hidden`;
+the ask card has `composing:hidden` and one line in its place (`AskBar` in `SessionPane.tsx`), as it leaves no room for the
+transcript. Give a new row above or below the transcript `kb:hidden` too, unless it is about what is being typed.
 
 Command palette (`composer/SlashPalette.tsx` `useSlashPalette`, `composer/slash.ts`): `/` lists omp's builtins and the
 session's skills, prompt templates and extension commands (`agent.commands`) with argument hints and how each runs, then a
@@ -126,17 +146,18 @@ Chats (`Agent.chat`, features/chats): the desktop header and the phone top bar's
 (`ChatTag`) where repo · branch go; the ⋯ menu (dropdown and phone sheet) leaves out Move to host… and adds
 "Delete chat…" under End session; the inspector's Changed files lists them without Review links.
 
-Inspector cards (`inspector/`; architecture §6.3): every card (Session, Todos, btw, Subagents, Background jobs,
+Inspector cards (`inspector/`; architecture §6.3): every card (Note, §6.41; Session, Todos, btw, Subagents, Background jobs,
 Artifacts, Changed files, Agent chat, Session tree on the desktop rail and the phone's tab bodies, and the Session
 card's Spend, Throughput and Resources tiles) is an `InspectorCard` / `CollapsibleTile`: a chevron button (`aria-expanded`) and a
 click on the title collapse it; the card's id (`cards.ts` `CardId`) is remembered on this device (`tf.inspector`,
 `useInspectorCards`; only collapsed ids are stored) and a collapsed card shows a one-line summary
-(`summaries.ts`: Session `ctx 41% · limit 58% left · $2.41`, Todos `3/7 · <task in progress>`, Subagents `2 running · 1 failed`, else `3 done · 1 stopped`,
+(Note: its text on one line; `summaries.ts`: Session `ctx 41% · limit 58% left · $2.41`, Todos `3/7 · <task in progress>`, Subagents `2 running · 1 failed`, else `3 done · 1 stopped`,
 Changed files `9 files +531 −63`, tree, btw, jobs, artifacts) in place of its body, which unmounts (a collapsed tree
 does no layout; the transcript's width does not change). `setTab` (a `/btw` or `/todos` request, a phone tab pick)
-opens a collapsed card. Side questions: each row collapses (question + turn count stay; Follow up and Cancel hide) and
-can be dismissed (×; not while answering); the card has Collapse all / Dismiss all from two side questions on, and
-stays with its input when every one is dismissed (fold it like any card to put it away). Both marks
+opens a collapsed card; with `item` a row of it brings itself into view. Where the rail has no room the panels open in a
+dialog (`SessionView`). Side questions (`btw/`, architecture §6.46): each row collapses (question + turn count stay;
+Follow up and Cancel hide) and can be dismissed (×; not while answering); the card has Collapse all / Dismiss all from
+two side questions on, and stays with its input when every one is dismissed (fold it like any card to put it away). Both marks
 persist per session on this device in `tf.inspector` (`sessionScope`: host + omp session id, so a reopened pane keeps
 them; the newest 300 ids of the newest 40 sessions). Subagents (`subagents/SubagentList.tsx`, `subagents/grouping.ts`):
 a tree, each subagent's own subagents under it at any depth (`Subagent.parentId`, else the dotted id `A.B.C` → `A.B`;
@@ -358,15 +379,19 @@ runs and "Thought for 23s" after, counted from the request (or from the end of t
 words. A model that sends nothing until it is done thinking (Claude Opus 5.6) shows the same chip in the working row from
 the start; its row takes that place once it is in. Where nobody knows how long it took (old records, thoughts of under a
 second) the chip says "Thought", never "0s". A host before 0.10.2 doesn't say since when: only the first thought of a reply
-counts there, since its row carries the request's time.
+counts there, since its row carries the request's time. Where the provider writes short titles in place of the thought
+(`ThinkingItem.title`), the newest one stands beside the time, and the open row lists them.
 
 Compacting (`compaction.ts`, `transcript/CompactingLine.tsx`, architecture §3.5 "Compacting"): while omp compacts the
 session (`OmpInfo.compaction`: from here, the terminal, omp itself) a line under the last row says "Compacting… 1:23" (a
 handoff "Handing off…") with Cancel, omp's Esc, in place of the working row, or above it while the turn goes on beside a
-handoff. What comes of it is a row: "Compacted", or a notice that it was cancelled or why it failed. `compactSession(key,
-{handoff?, instructions?})` asks for one wherever that is offered, after the messages sent before; it resolves true once omp
-took it on and says why not otherwise. Nothing waits for the end, and no answer is not a failure. A toast says "Compacting…"
-where the session isn't open or can't show it. Tests: `bun test src/features/session/compaction.test.ts`.
+handoff. What comes of it is a row (`transcript/CompactionRow.tsx`, its words in `compactionWords.ts`): how omp did it and
+what that freed, "Server compacted · 735K → 99K tokens", and "while idle" where omp began by itself; opened, the whole
+summary the model goes on from. A host before 0.10.3 says neither: "Compacted · 735K tokens". One that was cancelled or
+failed is a notice. `compactSession(key, {handoff?, instructions?})` asks for one wherever that is offered, after the
+messages sent before; it resolves true once omp took it on and says why not otherwise. Nothing waits for the end, and no
+answer is not a failure. A toast says "Compacting…" where the session isn't open or can't show it. Tests: `bun test
+src/features/session/compaction.test.ts src/features/session/transcript/compactionWords.test.ts`.
 
 Refusals (`transcript/RefusalActions.tsx`, `features/refusal`, architecture §3.22; sessions with `caps.refusalRetry`, bridge ≥ 2.3.0
 and tf-hostd ≥ 0.9.0): the refusal row that ended the session's last turn (`@/core/refusal` `lastRefusalRowId`; only the store's own
@@ -507,7 +532,9 @@ question on, offers ← Back (button; `←` with the card's keys, not while typi
 session, like `1–9`) → `agent.answer {back:true}`. The card then locks ("Back ·
 waiting for omp") until the previous question arrives as a new request, and so a new card, with its earlier answer:
 a multi-select's `step.choices` ticked, a single-select's option lit with Enter / Send answer sending it again (a tap
-on any option answers as before), else `step.text` in the open Other field. Without `step` (single questions, older
+on any option answers as before), else `step.text` in the open Other field, and a deck's card its note. The fields a
+person answers in ("Other…", a text question, a card's note) are `features/inbox/AnswerFields.tsx`'s and
+`features/dictation/DictatedField.tsx`'s: each has the mic, and a send waits for the words still on their way. Without `step` (single questions, older
 hosts) there is no progress and no Back. Tests: `bun test src/features/session/ask src/core/demo/demo.test.ts`.
 
 ## Find in transcript (architecture §3.27)

@@ -1,8 +1,9 @@
 import { Focus, Grid2x2, Grid3x3, RotateCcw } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { onAgentMoved, onAgentsPruned, useCore, useUi } from "@/core";
-import { Button, EmptyState, Kbd, SegmentedControl, Switch, Tooltip, useIsMobile, useNow } from "@/design";
+import { Button, EmptyState, Kbd, SegmentedControl, Switch, Tooltip, useIsMobile, useNow, useWindowEvent } from "@/design";
 import { isTyping } from "@/features/inbox/AnswerParts";
+import { useNoteEditor } from "@/features/notes/editor";
 import { usePaletteCommands } from "@/features/palette/registry";
 import { MobileHeader } from "@/features/shell/MobileHeader";
 import { VIEWS } from "@/features/shell/vocab";
@@ -17,13 +18,14 @@ function sameCandidates(a: WallCandidate[], b: WallCandidate[]): boolean {
 
 /**
  * Keeps the store's tiles current: candidates from the core store, a slow tick for tiles whose
- * agent has lingered long enough to make room, and resumed or deleted agents. Renders nothing, so
- * none of this re-renders the tiles unless what they show changes.
+ * agent has lingered long enough to make room, the tile a note is being written on, and resumed or
+ * deleted agents. Renders nothing, so none of this re-renders the tiles unless what they show changes.
  */
 function WallSync() {
   const candidates = useCore((s) => wallCandidates(Object.values(s.agents), (hostId) => s.status[hostId]?.phase === "online"), sameCandidates);
   const tick = useNow(30_000);
-  useEffect(() => useWall.getState().sync(candidates, Date.now()), [candidates, tick]);
+  const writing = useNoteEditor((s) => (s.open?.place === "card" ? s.open.keys[0] : null));
+  useEffect(() => useWall.getState().sync(candidates, Date.now(), writing), [candidates, tick, writing]);
   useEffect(() => onAgentMoved((from, to) => useWall.getState().rename(from, to)), []);
   useEffect(() => onAgentsPruned((gone) => useWall.getState().forget(new Set(gone.flatMap((g) => g.keys)))), []);
   return null;
@@ -76,25 +78,19 @@ function Wall() {
   const { cols, rows } = gridOf(size);
 
   // F hides the sidebar (focus mode), Esc brings it back; leaving the wall ends it.
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
-      if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [cmdk-root]')) return;
-      const ui = useUi.getState();
-      if (e.key === "f" || e.key === "F") {
-        e.preventDefault();
-        ui.setFocusMode(!ui.focusMode);
-      } else if (e.key === "Escape" && ui.focusMode) {
-        e.preventDefault();
-        ui.setFocusMode(false);
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => {
-      window.removeEventListener("keydown", onKey);
-      useUi.getState().setFocusMode(false);
-    };
-  }, []);
+  useWindowEvent("keydown", (e) => {
+    if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
+    if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [cmdk-root]')) return;
+    const ui = useUi.getState();
+    if (e.key === "f" || e.key === "F") {
+      e.preventDefault();
+      ui.setFocusMode(!ui.focusMode);
+    } else if (e.key === "Escape" && ui.focusMode) {
+      e.preventDefault();
+      ui.setFocusMode(false);
+    }
+  });
+  useEffect(() => () => useUi.getState().setFocusMode(false), []);
 
   const commands = useMemo(
     () => [

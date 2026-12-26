@@ -10,4 +10,10 @@ limit?: number,
  * What the client caches of this agent's session (`sessionSync` feature): the snapshot
  * then ships only missing or stale rows ([`crate::session::SessionSync`]).
  */
-have?: SessionHave, };
+have?: SessionHave, 
+/**
+ * The session goes out as `session` events alone, in one order with its live ones, and the
+ * answer says only so (`{"streamed": true}`): a row that came between the answer and its
+ * arrival at the page would be lost. For the page of TeleFlock's app core, never sent on.
+ */
+stream?: boolean, };

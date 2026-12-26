@@ -511,6 +511,14 @@ impl Dictation {
         });
     }
 
+    pub(super) fn listening(&self) -> bool {
+        !lock(&self.sessions).is_empty()
+    }
+
+    pub(super) fn downloading(&self) -> bool {
+        !lock(&self.downloads).is_empty()
+    }
+
     pub(super) fn cancel_sessions(&self) {
         for l in lock(&self.sessions).values_mut() {
             l.cancel();

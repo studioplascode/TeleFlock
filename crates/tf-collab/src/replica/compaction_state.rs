@@ -67,14 +67,15 @@ fn compacting_in_the_middle_of_a_turn_is_no_thinking() {
     event(&mut r, T0, json!({ "type": "agent_start" }));
     event(&mut r, T0, json!({ "type": "turn_start" }));
     assert!(r.liveness(T0 + 100).thinking);
-    event(&mut r, T0 + 200, json!({ "type": "auto_compaction_start", "reason": "threshold", "action": "context-full" }));
+    event(&mut r, T0 + 200, json!({ "type": "auto_compaction_start", "reason": "threshold", "action": "remote" }));
     let run = r.compaction().cloned().unwrap();
     assert!(run.auto && !run.background, "{run:?}");
     let live = r.liveness(T0 + 60_000);
-    assert_eq!((live.thinking, live.line.as_deref()), (false, Some("Compacting context…")));
+    assert_eq!((live.thinking, live.line.as_deref()), (false, Some("Server compacting…")));
     // One method gave up; omp goes on with the next.
     event(&mut r, T0 + 60_000, json!({ "type": "auto_compaction_end", "aborted": false, "willRetry": false, "errorMessage": "remote: 500; trying the next preferred method" }));
     event(&mut r, T0 + 60_001, json!({ "type": "auto_compaction_start", "reason": "threshold", "action": "context-full" }));
+    assert_eq!(r.liveness(T0 + 61_000).line.as_deref(), Some("Compacting…"));
     assert_eq!(notices(&r), [(NoticeLevel::Warn, "remote: 500; trying the next preferred method".into())]);
     event(&mut r, T0 + 90_000, json!({ "type": "auto_compaction_end", "aborted": false, "willRetry": false, "result": { "summary": "All of it" } }));
     // The request it held up goes out now.

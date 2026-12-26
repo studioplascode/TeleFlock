@@ -10,7 +10,7 @@
 #   --hostd BIN      the tf-hostd the devserver deploys (default /tmp/tf-lab-<lab>/bin-before/tf-hostd)
 #   --devserver BIN  the tf-devserver (default /tmp/tf-lab-<lab>/bin-before/tf-devserver)
 #   --ui             build the UI once from this worktree (vite build into <root>/ui, about a minute)
-#                    and serve it from the devserver: http://127.0.0.1:7473/
+#                    and serve it from the devserver: 127.0.0.1:7473, the page's address is URL in lab.env
 #   --think MS       how long lab-thinker reasons before it answers (default 45000)
 #   --every MS       one reasoning chunk every MS (default 1000)
 #   --silent MS      then lab-thinker sends nothing for MS before its answer (default 0)
@@ -69,7 +69,6 @@ session="tf-lab-$lab"
 mock_port=18793
 dev_port=7473
 relay=47793
-token="rambler-slow-lab-token-0123456789"
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 for p in "$mock_port" "$dev_port" "$relay"; do
@@ -77,6 +76,7 @@ for p in "$mock_port" "$dev_port" "$relay"; do
 done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 home="$root/home"
 agent="$root/omp-agent"
 logs="$root/logs"
@@ -134,10 +134,13 @@ if [ "$ui" = 1 ]; then
   (cd "$repo" && bunx vite build --outDir "$root/ui" --emptyOutDir) >"$logs/ui-build.log" 2>&1 ||
     { echo "slow: vite build failed (see $logs/ui-build.log)" >&2; exit 1; }
   serve=(--static "$root/ui")
-  url="http://127.0.0.1:$dev_port/"
+  url="http://127.0.0.1:$dev_port/?token=$token"
 fi
+# The "before" builds: a tf-devserver before 0.10.3 takes the token on its command line only.
+token_arg=(--token-file "$root/devserver.token")
+[[ "$("$devserver" --help)" == *--token-file* ]] || token_arg=(--token "$token")
 start devserver "$logs/devserver.log" env RUST_LOG="info,tf_client=debug" TF_HOSTD_LOG="info,tf_hostd::ops::ai=debug" \
-  "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token "$token" ${serve[@]+"${serve[@]}"}
+  "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" "${token_arg[@]}" ${serve[@]+"${serve[@]}"}
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 cat >"$root/lab.env" <<EOF

@@ -77,7 +77,6 @@ mock_port=18796
 dev_port=7466
 vite_port=1463
 relay=47766
-token="dialogs-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -101,6 +100,7 @@ lab_path="$("$run" "$lab" --print-env | sed -n 's/^PATH=//p')"
 for rc in .profile .bashrc; do printf 'export PATH="%s:%s"\n' "$root/bin" "$lab_path" >"$home/$rc"; done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 agent="$root/omp-agent"
 logs="$root/logs"
 data="$root/devserver"
@@ -149,7 +149,7 @@ wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 serve=(--allow-origin "http://127.0.0.1:$vite_port")
 [ -n "$ui" ] && serve=(--static "$ui")
 start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" \
-  --token "$token" "${serve[@]}"
+  --token-file "$root/devserver.token" "${serve[@]}"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 if [ -n "$ui" ]; then

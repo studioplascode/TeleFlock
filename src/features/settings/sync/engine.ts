@@ -1,51 +1,24 @@
-import type { ClientSettings, ClientSettingsForgetParams, ClientSettingsInfo, ClientSettingsKind, ClientSettingsParams, ClientSettingsPutParams } from "@/core/gen";
+import type { ClientSettingsKind } from "@/core/gen";
 import { toApiError } from "@/core/errors";
-import { hashString } from "@/design/lib/hash";
+import { DIFFERS, NotSaved, PUSH_AFTER_MS, Replica, type ReplicaDeps, type Saved, type SyncHosts, type Todo } from "./replica";
+import { type Digests, type Json, look, type Part, partsOf, type Scope, type SyncSource } from "./source";
 
 /*
- * Settings sync, the part that keeps this device and the set on a host the same (docs/architecture.md §6.44). It knows
- * settings by key and value only; `registry.ts` says which there are, `store.ts` runs it on the app's own hosts.
+ * Settings sync, the part that decides what this device shares and where (docs/architecture.md §6.44): what all of the
+ * person's devices have in common goes to one set on a host (`shared`), the rest to the set of this kind of device
+ * (`own`), each kept the same by a `Replica`. `registry.ts` says which settings there are and which are whose,
+ * `store.ts` runs it on the app's own hosts.
  *
- * - A setting changed here is written down with its time at once and goes out a moment later, or when the host is back.
- *   The host decides between two devices' changes of one setting (the later one wins) and answers what holds.
- * - `seen` is each setting as it was here when it last matched the set. Only a setting that differs from it was changed
- *   here, so one taken from the host never goes back as a change of this device.
- * - What only another app version knows is left alone: its keys stay on the host, a value this app can't use leaves the
- *   setting here as it is.
+ * - The user turns both on and off at once. The set of this kind asks before it replaces anything; the shared one never
+ *   does: it puts together what the devices have, and nobody loses what they wrote (`unite.ts`).
+ * - A device nobody has decided about joins a shared set by itself, and only that one.
+ * - A host before 0.10.3 can't keep a shared set: there the set of this kind has everything, until the host can
+ *   (`split`). What older apps go on changing there gets into the shared one when a device next meets that: at the
+ *   latest when they are updated.
  */
 
-/** A setting's value: whatever JSON can say. */
-export type Json = null | boolean | number | string | object;
-
-export type SyncKind = ClientSettingsKind;
-
-/** One store's settings, by key. An item of a list (a template, a theme) is a setting of its own. */
-export interface SyncSource {
-  /** The names of its settings: `motion`, or `template:` for the items of a list (`template:<id>`). */
-  keys: readonly string[];
-  /** Its settings now: one that isn't set is null, an item that isn't there has no key. Null until the store has loaded. */
-  read(): Readonly<Record<string, Json>> | null;
-  /** Takes values from the host (null: not set, or the item is gone) the way the user's own change would; one it can't use stays as it is here. */
-  write(values: Readonly<Record<string, Json>>): void | Promise<void>;
-  subscribe(changed: () => void): () => void;
-  /** Whether this device can tell about `key` now (not about a muted agent of a host it doesn't know). Absent: always. */
-  knows?(key: string): boolean;
-}
-
-/** The app's hosts, as sync needs them. */
-export interface SyncHosts {
-  /** Null while the app's hosts aren't known yet. */
-  phase(hostId: string): "online" | "away" | "removed" | null;
-  /** What the user calls it; null when it isn't among them. */
-  name(hostId: string): string | null;
-  /** What the host keeps now (`HostInfo.clientSettings`); undefined: its TeleFlock can't. */
-  kept(hostId: string): ClientSettingsInfo | undefined;
-  get(hostId: string, p: ClientSettingsParams): Promise<ClientSettings>;
-  put(hostId: string, p: ClientSettingsPutParams): Promise<ClientSettings>;
-  forget(hostId: string, p: ClientSettingsForgetParams): Promise<unknown>;
-  /** Tells of every change of `phase`, `name` and `kept`. */
-  subscribe(changed: () => void): () => void;
-}
+/** What this device is, as far as its settings go: a phone never takes a computer's, nor the other way round. */
+export type SyncKind = Exclude<ClientSettingsKind, "shared">;
 
 export interface SyncDeps {
   sources: readonly SyncSource[];
@@ -56,16 +29,25 @@ export interface SyncDeps {
   kind(): SyncKind;
   /** This device's name. */
   device(): string;
+  /** An id nothing else has. */
+  newId(): string;
   now(): number;
   /** Runs `fn` after `ms`; returns the cancel. */
   after(ms: number, fn: () => void): () => void;
   show(view: SyncView): void;
-  /** Sync went off by itself: the saved settings are gone from the host, or another device's were there first. */
-  lost(why: string): void;
+  /**
+   * Sync went off by itself: the saved settings are gone from the host, another device's were there first, or this device
+   * counts as the other kind now. `shares`: what all devices have in common goes on.
+   */
+  lost(why: string, shares: boolean): void;
+  /** This device has begun to share with the person's others by itself, through `hostId`. */
+  joined(hostId: string): void;
+  /** It could, but sync seems to have been turned off here before: it stays off, and the user is told that their others share. */
+  stayedOff(hostId: string): void;
 }
 
 /**
- * `away`: the host isn't connected. `old`: its TeleFlock can't keep settings. `removed`: it is no longer among this
+ * `away`: the host isn't connected. `old`: its TeleFlock can't keep these settings. `removed`: it is no longer among this
  * device's hosts. `refused`: it didn't take the settings, or this device couldn't (`problem`). In all of them this
  * device goes on with its own.
  */
@@ -73,6 +55,10 @@ export type SyncPhase = "off" | "synced" | "syncing" | "away" | "old" | "removed
 
 export interface SyncView {
   on: boolean;
+  /** What all of the person's devices have in common is shared with all of them. Off while sync is on: the host is too old for it, and it goes with the rest. */
+  shared: boolean;
+  /** The rest is shared with those of this device's kind. Off while sync is on: this device joined by itself, or that part ended (`problem`). */
+  own: boolean;
   kind: SyncKind;
   /** The host the settings are saved on, while sync is on. */
   hostId: string | null;
@@ -80,164 +66,176 @@ export interface SyncView {
   phase: SyncPhase;
   /** Settings changed here that the host doesn't have yet. */
   waiting: number;
-  /** Settings too large for a host: they stay on this device. */
+  /** Settings the host has no room for, each by itself or all of them: they stay on this device. */
   tooLarge: number;
   /** When this device and the host last agreed. */
   at: number | null;
-  /** Why the host refused, or this device couldn't save what it has (`here`), or why sync went off by itself. */
+  /** Why the host refused, or this device couldn't save what it has (`here`), or why sync, or the part of it for this kind, went off by itself. */
   problem: { message: string; hint?: string; here?: true } | null;
-  /** The host has settings of another device already: which ones are to be used? */
+  /** The host has settings of another device of this kind already: which ones are to be used? */
   question: { hostId: string; by: string; at: number } | null;
 }
 
-/** What this device keeps about its sync across restarts. */
-interface Saved {
-  v: 1;
-  hostId: string;
-  kind: SyncKind;
-  /** The set on the host ("" until it took the first settings) and the newest revision taken from it. */
-  id: string;
-  rev: number;
-  /** Each setting as it was here when it last matched the set (`digest`); one never synced has none. */
-  seen: Record<string, string>;
-  /** Settings changed here that the host doesn't have yet, and when (0: not known). */
-  changed: Record<string, number>;
-  /** Settings of the set this device can't tell anything about yet (`SyncSource.knows`). */
-  unplaced: Record<string, Json>;
-  /** When this device and the host last agreed. */
-  at: number;
-  /** The app version that did: another one may know settings and values this one passed over. */
-  version: string;
+/**
+ * What this device keeps across restarts: the state of its kind's set at the top, as apps before 0.10.3 wrote it, with
+ * the shared one beside it. Nothing at all: nobody has decided about sync here.
+ */
+interface Stored extends Partial<Saved> {
+  shared?: Partial<Saved>;
+  /** The id this device goes by among those that share its sets. */
+  me?: string;
+  /** Sync isn't on, and the user, or something that ended it, has decided that. */
+  off?: true;
+  /** Why sync, or the part of it for this kind, went off by itself. */
+  note?: string;
+  /** The shared sets this device has left, the last one first. */
+  left?: readonly Left[];
+  /** `ReplicaDeps.heard`. */
+  heard?: Record<string, number>;
 }
 
-type Digests = Readonly<Record<string, string>>;
+/** A shared set this device was in, and what each setting was here when they last agreed: should it join again, that tells who changed what since. */
+interface Left {
+  id: string;
+  seen: Digests;
+}
 
-/** A row of changes (a slider's steps) goes out as one, this long after the last. */
-const PUSH_AFTER_MS = 1_000;
 /** After the connection broke or the host was busy: when to try again. */
 const RETRY_MS = [5_000, 30_000, 120_000];
-/** What one request carries at most, in characters; the rest follows in the next. */
-const PUT_CHARS = 400_000;
-/** What a host takes for one setting (tf-hostd `MAX_VALUE`), in bytes. */
-const VALUE_BYTES = 256 * 1024;
-/** Not set, or not there. */
-const NONE = "null";
-/** Stands for something else than whatever is here: this device's side of the setting has to go out. */
-const DIFFERS = "?";
+/** So many sets it has left are remembered: one per host the user went back and forth between. */
+const LEFT_MAX = 3;
 
-/** A value as JSON with its fields in order, so a setting reads the same whoever wrote it down. */
-export function canonical(v: Json | undefined): string {
-  if (Array.isArray(v)) return `[${v.map(canonical).join(",")}]`;
-  if (typeof v === "object" && v !== null) {
-    const fields = Object.entries(v).filter(([, x]) => x !== undefined);
-    return `{${fields
-      .sort(([a], [b]) => (a < b ? -1 : 1))
-      .map(([k, x]) => `${JSON.stringify(k)}:${canonical(x)}`)
-      .join(",")}}`;
-  }
-  return JSON.stringify(v ?? null);
+function savedOf(v: Partial<Saved> | undefined): Saved | null {
+  if (typeof v?.hostId !== "string" || (v.kind !== "desktop" && v.kind !== "mobile" && v.kind !== "shared")) return null;
+  return {
+    v: 1,
+    hostId: v.hostId,
+    kind: v.kind,
+    id: v.id ?? "",
+    rev: v.rev ?? 0,
+    seen: v.seen ?? {},
+    changed: v.changed ?? {},
+    unplaced: v.unplaced ?? {},
+    at: v.at ?? 0,
+    version: v.version ?? "",
+    ...(v.meeting ? { meeting: v.meeting } : {}),
+  };
 }
 
-const digested = new WeakMap<object, string>();
-
-/** What stands for a value in what this device keeps: the value while it is short, else its length and hash. */
-function digest(v: Json): string {
-  const known = typeof v === "object" && v !== null ? digested.get(v) : undefined;
-  if (known) return known;
-  const text = canonical(v);
-  const d = text.length <= 40 ? text : `#${text.length}.${hashString(text).toString(36)}`;
-  if (typeof v === "object" && v !== null) digested.set(v, d);
-  return d;
-}
-
-function digests(values: Readonly<Record<string, Json>>): Digests {
-  return Object.fromEntries(Object.entries(values).map(([key, v]) => [key, digest(v)]));
-}
-
-function parse(raw: string | null): Saved | { note: string } | null {
+/** `undecided`: nobody has turned sync on or off here (an app before 0.10.3 says nothing about the latter). */
+function parse(raw: string | null): { own: Saved | null; shared: Saved | null; undecided: boolean } & Pick<Stored, "me" | "note" | "left" | "heard"> {
+  let v: Stored = {};
   try {
-    const v = JSON.parse(raw ?? "null") as (Partial<Saved> & { note?: unknown }) | null;
-    if (typeof v?.note === "string") return { note: v.note };
-    if (v?.v !== 1 || typeof v.hostId !== "string" || (v.kind !== "desktop" && v.kind !== "mobile")) return null;
-    return { v: 1, hostId: v.hostId, kind: v.kind, id: v.id ?? "", rev: v.rev ?? 0, seen: v.seen ?? {}, changed: v.changed ?? {}, unplaced: v.unplaced ?? {}, at: v.at ?? 0, version: v.version ?? "" };
+    const kept = JSON.parse(raw ?? "null") as Stored | null;
+    if (kept?.v === 1) v = kept;
   } catch {
-    return null;
+    // Damaged: as if there were nothing.
   }
-}
-
-/** This device couldn't save a value it took from the host. */
-class NotSaved extends Error {
-  constructor(cause: unknown) {
-    super("not saved on this device", { cause });
-  }
+  const { me, off, note, left, heard } = v;
+  const [own, shared] = [savedOf(v), savedOf(v.shared)];
+  return { own, shared, undecided: !own && !shared && !off && note === undefined, me, note, left, heard };
 }
 
 export class SettingsSync {
-  /** Null while sync is off. Every turning on makes a new one: what was under way for the last one ends when it sees that. */
-  private saved: Saved | null = null;
-  /** Each source as it was looked at last. */
-  private readonly local = new Map<SyncSource, Digests>();
-  /** Settings being taken from the host right now: what they were here, and what they become. */
-  private readonly writing = new Map<string, { from: string; to: string }>();
-  private readonly tooLarge = new Set<string>();
+  /** Both null while sync is off. Every joining makes a new one: what was under way for the last one ends when it sees that. */
+  private shared: Replica | null = null;
+  private own: Replica | null = null;
+  /** Nobody has turned sync on or off here. */
+  private undecided = false;
+  /** The hosts are being asked whether that is so (`sharedBefore`). */
+  private asking = false;
+  private me = "";
+  private note: string | null = null;
+  private left: readonly Left[] = [];
   private question: SyncView["question"] = null;
-  private problem: SyncView["problem"] = null;
+  /** A shared set that turned out to be gone when this device joined it by itself: the host's own word may not have come yet. */
+  private gone: string | null = null;
   private busy = false;
-  /** Refused, or the connection broke: nothing goes out until something changes, or the alarm. */
+  /** The connection broke: nothing goes out until something changes, or the alarm. */
   private held = false;
   private tries = 0;
-  /** The host has said what is new since it came online. */
-  private greeted = false;
-  /** The host's own word (`kept`) that was looked into last. */
-  private looked: string | null = null;
-  private dueAt = 0;
   private alarm: (() => void) | null = null;
-  private stops: (() => void)[] = [];
+  private stopStores: (() => void)[] = [];
+  private stopHosts: (() => void) | null = null;
   private shown = "";
+  private readonly replicas: ReplicaDeps;
 
-  constructor(private readonly deps: SyncDeps) {}
+  constructor(private readonly deps: SyncDeps) {
+    this.replicas = {
+      sources: deps.sources,
+      hosts: deps.hosts,
+      device: () => ({ name: deps.device(), id: this.me }),
+      now: deps.now,
+      taking: { by: null },
+      kinds: () => (deps.kind() === "mobile" ? ["desktop", "mobile"] : ["mobile", "desktop"]),
+      heard: {},
+    };
+  }
 
   /** Goes on where the last run of the app stopped. */
   start(): void {
     const kept = parse(this.deps.storage.read());
-    if (kept && "note" in kept) this.problem = { message: kept.note };
-    else if (kept && kept.kind !== this.deps.kind()) this.otherKind();
-    else if (kept) this.join(kept.version === this.deps.version ? kept : { ...kept, rev: 0, version: this.deps.version });
-    this.publish();
+    this.undecided = kept.undecided;
+    this.me = kept.me ?? this.deps.newId();
+    this.note = kept.note ?? null;
+    this.left = kept.left ?? [];
+    this.replicas.heard = kept.heard ?? {};
+    // Another version of the app may know settings and values the last one passed over: it asks for everything.
+    const { version } = this.deps;
+    const again = (s: Saved | null): Saved | null => (s && s.version !== version ? { ...s, rev: 0, version } : s);
+    const [own, shared] = [again(kept.own), again(kept.shared)];
+    if (own && own.kind !== this.deps.kind()) this.otherKind(own, shared);
+    else if (own || shared) this.share(own, shared);
+    this.listen();
+    this.hostChanged();
   }
 
   /** Ends this run as closing the app does: what isn't sent yet goes out in the next. */
   stop(): void {
     this.leave();
+    this.stopHosts?.();
+    this.stopHosts = null;
   }
 
   /** Another window of the app on this device wrote what is kept: sync turned on, off or to another host there is so here too. */
   follow(): void {
-    const kept = parse(this.deps.storage.read());
-    const other = kept && "hostId" in kept ? kept : null;
+    const { own, shared, undecided } = parse(this.deps.storage.read());
+    this.undecided = undecided;
     // One that is only beginning a set there has no id yet; the next word brings it.
-    if (other ? !other.id || (other.id === this.saved?.id && other.hostId === this.saved.hostId) : !this.saved) return;
-    this.leave();
+    if (own?.id === "" || shared?.id === "") return;
+    const same = (mine: Replica | null, theirs: Saved | null): boolean => (theirs ? theirs.id === mine?.saved.id && theirs.hostId === mine.saved.hostId : !mine);
+    if (same(this.own, own) && same(this.shared, shared)) return;
+    this.stop();
     this.start();
   }
 
   /** What kind of device this is may have changed (a browser can be told that it counts as a phone). */
   refresh(): void {
-    if (this.saved && this.saved.kind !== this.deps.kind()) this.otherKind();
+    if (this.own && this.own.saved.kind !== this.deps.kind()) this.otherKind(this.own.saved, this.shared?.saved ?? null);
     this.publish();
   }
 
   // ───────────────────────────── what the user asks for ─────────────────────────────
 
-  /** Shares this device's settings through `hostId`. A host that keeps some already: the user is asked which to use (`choose`). */
+  /**
+   * Shares this device's settings through `hostId`: at once, or, where another device of this kind has saved its own
+   * there, once the user has said which to use (`choose`).
+   */
   turnOn(hostId: string): void {
     const set = this.deps.hosts.kept(hostId)?.[this.deps.kind()];
-    if (!this.saved) this.deps.storage.write(null);
-    this.problem = null;
+    if (!this.on().length) this.note = null;
     // The set this device shares, reached another way (one machine, two of the user's hosts): nothing to ask.
-    if (this.saved && set?.id === this.saved.id) this.join({ ...this.saved, hostId });
+    if (this.own && set?.id === this.own.saved.id) this.share({ ...this.own.saved, hostId }, this.sharedOn(hostId));
     else if (set) this.question = { hostId, by: set.by, at: set.at };
     else this.offer(hostId);
+    this.publish();
+  }
+
+  /** Another host keeps what this device shares from now on. */
+  moveTo(hostId: string): void {
+    const shared = this.own ? null : this.sharedOn(hostId);
+    if (!shared) return this.turnOn(hostId);
+    this.share(null, shared);
     this.publish();
   }
 
@@ -249,20 +247,19 @@ export class SettingsSync {
     const id = this.deps.hosts.kept(hostId)?.[kind]?.id;
     if (id === undefined) this.offer(hostId); // Forgotten while the question stood.
     else if (how === "use") {
-      const next = this.fresh(hostId, kind, id);
       // What is here counts as synced, so all of the set applies; from `rev` 0 the first answer has all of it.
-      for (const now of this.look().values()) Object.assign(next.seen, now);
-      this.join(next);
+      this.begun({ ...this.fresh(hostId, kind, id), seen: this.here(hostId) });
     } else {
       const set = await this.deps.hosts.get(hostId, { kind, id });
       if (this.question?.hostId !== hostId) return;
       const next = this.fresh(hostId, kind, id);
       next.rev = set.rev;
-      for (const [source, mine] of this.look()) {
-        for (const key of Object.keys(mine)) next.changed[key] = next.at;
+      const mine = this.here(hostId);
+      for (const key of Object.keys(mine)) next.changed[key] = next.at;
+      for (const part of partsOf(this.deps.sources, this.scopeOn(hostId))) {
         for (const [key, e] of Object.entries(set.entries)) {
-          if (e.value === null || key in mine || this.owner(key) !== source) continue;
-          if (!this.knows(source, key)) {
+          if (e.value === null || key in mine || !part.has(key)) continue;
+          if (part.source.knows?.(key) === false) {
             next.unplaced[key] = e.value as Json;
             continue;
           }
@@ -270,7 +267,7 @@ export class SettingsSync {
           next.changed[key] = next.at;
         }
       }
-      this.join(next);
+      this.begun(next);
     }
     this.publish();
   }
@@ -283,206 +280,279 @@ export class SettingsSync {
 
   /** This device keeps its settings as they are, and the host the saved ones. */
   turnOff(): void {
-    this.leave();
-    this.problem = null;
-    this.deps.storage.write(null);
+    this.note = null;
+    this.undecided = false;
+    this.share(null, null);
     this.publish();
   }
 
-  /** Removes the settings saved on `hostId`; sync through it goes off. */
-  async forget(hostId: string): Promise<void> {
+  /**
+   * Removes the settings of `kind` saved on `hostId`. Sync goes off here when this device shared them; with only those of
+   * its kind gone, what all devices share goes on.
+   */
+  async forget(hostId: string, kind: ClientSettingsKind): Promise<void> {
+    const id = this.deps.hosts.kept(hostId)?.[kind]?.id;
     // The host tells every device before it answers this one, which has nothing to look into.
     this.held = true;
     try {
-      await this.deps.hosts.forget(hostId, { kind: this.saved?.kind ?? this.deps.kind(), device: this.deps.device() });
-      if (this.saved?.hostId === hostId) this.turnOff();
+      await this.deps.hosts.forget(hostId, { kind, device: this.deps.device() });
+      const shared = this.shared?.saved ?? null;
+      if (id === undefined || (id !== shared?.id && id !== this.own?.saved.id)) return;
+      if (!shared || id === shared.id) this.turnOff();
+      else this.share(null, shared);
     } finally {
       this.held = false;
       this.pump();
+      this.publish();
     }
   }
 
   /** Tries again what the host refused. */
   retry(): void {
     this.held = false;
-    this.problem = null;
+    for (const replica of this.on()) {
+      replica.held = false;
+      replica.problem = null;
+    }
     this.pump();
     this.publish();
   }
 
   // ───────────────────────────── on and off ─────────────────────────────
 
-  private fresh(hostId: string, kind: SyncKind, id: string): Saved {
+  private on(): Replica[] {
+    return [this.shared, this.own].filter((replica) => replica !== null);
+  }
+
+  private fresh(hostId: string, kind: ClientSettingsKind, id: string): Saved {
     return { v: 1, hostId, kind, id, rev: 0, seen: {}, changed: {}, unplaced: {}, at: this.deps.now(), version: this.deps.version };
   }
 
-  /** Begins a set on `hostId` with everything here. */
-  private offer(hostId: string): void {
-    const next = this.fresh(hostId, this.deps.kind(), "");
-    for (const now of this.look().values()) for (const key of Object.keys(now)) next.changed[key] = next.at;
-    this.join(next);
+  /** What the set of this kind has on `hostId`. */
+  private scopeOn(hostId: string): Scope {
+    return this.deps.hosts.kept(hostId)?.keepsShared ? "kind" : "both";
   }
 
-  private join(saved: Saved): void {
-    this.leave();
-    this.saved = saved;
-    this.question = null;
-    this.problem = null;
-    for (const source of this.deps.sources) {
-      const values = source.read();
-      if (values) this.compare(source, digests(values));
-      this.stops.push(source.subscribe(() => this.noticed(source)));
+  /** The settings of this kind's set on `hostId`, as they are here now. */
+  private here(hostId: string): Record<string, string> {
+    return Object.assign({}, ...partsOf(this.deps.sources, this.scopeOn(hostId)).map((part) => look(part))) as Record<string, string>;
+  }
+
+  /** Begins this kind's set on `hostId` with everything here. */
+  private offer(hostId: string): void {
+    const next = this.fresh(hostId, this.deps.kind(), "");
+    for (const key of Object.keys(this.here(hostId))) next.changed[key] = next.at;
+    this.begun(next);
+  }
+
+  /** This kind's set is shared from now on, and with it what all devices share. */
+  private begun(own: Saved): void {
+    this.note = null;
+    this.share(own, this.sharedOn(own.hostId));
+  }
+
+  /** What all devices share, through `hostId`: as this device has it already, else it joins, or begins it. Null: that host can't keep it. */
+  private sharedOn(hostId: string): Saved | null {
+    const kept = this.deps.hosts.kept(hostId);
+    if (!kept?.keepsShared) return null;
+    const mine = this.shared?.saved;
+    if (mine && (mine.hostId === hostId || mine.id === kept.shared?.id)) return { ...mine, hostId };
+    const id = kept.shared?.id ?? "";
+    const base = this.left.find((set) => set.id === id)?.seen;
+    return { ...this.fresh(hostId, "shared", id), meeting: { ...(base ? { base } : {}) } };
+  }
+
+  /**
+   * The host can keep what all devices share: those settings leave the set of this kind, as this device and the host left
+   * them, so that a change still to be sent keeps its time and what others changed there since counts (`Replica.meet`).
+   */
+  private split(): void {
+    const own = this.own?.saved;
+    const kept = own && this.deps.hosts.phase(own.hostId) === "online" ? this.deps.hosts.kept(own.hostId) : undefined;
+    if (!own || this.shared || !kept?.keepsShared) return;
+    const [shared, kind] = [partsOf(this.deps.sources, "shared"), partsOf(this.deps.sources, "kind")];
+    const of = <T>(all: Record<string, T>, parts: readonly Part[]): Record<string, T> => Object.fromEntries(Object.entries(all).filter(([key]) => parts.some((part) => part.has(key))));
+    const { seen, changed, unplaced, at } = own;
+    this.share(
+      { ...own, seen: of(seen, kind), changed: of(changed, kind), unplaced: of(unplaced, kind) },
+      { ...this.fresh(own.hostId, "shared", kept.shared?.id ?? ""), seen: of(seen, shared), changed: of(changed, shared), unplaced: of(unplaced, shared), at, meeting: { from: own.id } },
+    );
+  }
+
+  /**
+   * A device nobody has decided about shares what the person's others do, through the first connected host that has it.
+   * One that shared its kind's settings before was decided about, though, and turned off by an app that kept no word of
+   * it: it stays off, and says what it could do.
+   */
+  private joinByItself(): void {
+    if (this.asking || this.toJoin() === undefined) return;
+    this.asking = true;
+    const joins = this.sharedBefore().then(
+      (before) => {
+        const hostId = this.toJoin();
+        if (hostId === undefined) return;
+        this.note = null;
+        if (!before) return this.share(null, this.sharedOn(hostId));
+        this.undecided = false;
+        this.share(null, null);
+        this.deps.stayedOff(hostId);
+      },
+      // It can't be told now: the next word of a host asks again.
+      () => {},
+    );
+    void joins.finally(() => {
+      this.asking = false;
+      this.publish();
+    });
+  }
+
+  /** The host with a set this device would join by itself. */
+  private toJoin(): string | undefined {
+    if (!this.undecided || !this.stopHosts || this.on().length || this.question) return undefined;
+    const { hosts } = this.deps;
+    return hosts.list().find((id) => {
+      const set = hosts.phase(id) === "online" && hosts.kept(id)?.shared;
+      return set && set.id !== this.gone;
+    });
+  }
+
+  /** Whether a connected host knows this device, by its name, as one that shared the settings of its kind. */
+  private async sharedBefore(): Promise<boolean> {
+    const { hosts } = this.deps;
+    const [kind, me] = [this.deps.kind(), this.deps.device().trim()];
+    for (const id of hosts.list()) {
+      const set = hosts.phase(id) === "online" ? hosts.kept(id)?.[kind] : undefined;
+      if (!set) continue;
+      if (set.by === me || set.devices?.includes(me)) return true;
+      const { entries } = await hosts.get(id, { kind });
+      if (Object.values(entries).some(({ by }) => by === me)) return true;
     }
-    this.stops.push(this.deps.hosts.subscribe(() => this.hostChanged()));
+    return false;
+  }
+
+  /** This device shares these sets from now on, and no others. */
+  private share(own: Saved | null, shared: Saved | null): void {
+    const left = this.on().filter(({ saved: { id } }) => id && id !== own?.id && id !== shared?.id);
+    this.leave();
+    for (const { saved } of left) {
+      this.goodbye(saved);
+      this.remember(saved);
+    }
+    this.question = null;
+    this.shared = shared && new Replica(shared, "shared", this.replicas);
+    this.own = own && new Replica(own, shared ? "kind" : "both", this.replicas);
+    if (this.on().length) {
+      this.undecided = false;
+      this.stopStores = this.deps.sources.map((source) => source.subscribe(() => this.noticed(source)));
+    }
     this.save();
+    this.listen();
     this.pump();
   }
 
   private leave(): void {
-    for (const stop of this.stops) stop();
-    this.stops = [];
-    this.saved = null;
-    this.local.clear();
-    this.writing.clear();
-    this.tooLarge.clear();
+    for (const replica of this.on()) replica.over = true;
+    this.shared = null;
+    this.own = null;
+    for (const stop of this.stopStores) stop();
+    this.stopStores = [];
     this.alarm?.();
     this.alarm = null;
-    this.dueAt = 0;
-    this.offline();
-  }
-
-  /** Whatever happened with the host so far: the next connection begins anew. */
-  private offline(): void {
-    this.greeted = false;
-    this.looked = null;
     this.held = false;
     this.tries = 0;
   }
 
-  /** The saved settings are gone from the host: this device goes on alone, and says so. */
-  private lost(why: string): void {
+  /** This device no longer counts among those that share a set. A host that isn't connected notices after a while. */
+  private goodbye({ hostId, kind }: Saved): void {
+    const { hosts } = this.deps;
+    if (hosts.phase(hostId) === "online" && hosts.kept(hostId)?.keepsShared) void hosts.leave(hostId, { kind, deviceId: this.me }).catch(() => {});
+  }
+
+  /** A shared set may be joined again (`Left`). One it never met tells nothing about what is here. */
+  private remember({ kind, id, seen, meeting }: Saved): void {
+    const set = meeting ? meeting.base : seen;
+    if (kind === "shared" && set) this.left = [{ id, seen: set }, ...this.left.filter((one) => one.id !== id)].slice(0, LEFT_MAX);
+  }
+
+  /** What this device joined by itself is no longer there: as if nothing had been. */
+  private unjoin(): void {
     this.leave();
-    this.problem = { message: why };
-    this.deps.storage.write(JSON.stringify({ v: 1, note: why }));
-    this.deps.lost(why);
-  }
-
-  /** The set this device shared is for the other kind of device now. */
-  private otherKind(): void {
-    const kind = this.deps.kind() === "mobile" ? "phone" : "computer";
-    this.lost(`This device counts as a ${kind} now, and ${kind}s have settings of their own`);
-  }
-
-  // ───────────────────────────── changes here ─────────────────────────────
-
-  /** Every source that has loaded, as it is now. */
-  private look(): Map<SyncSource, Digests> {
-    return new Map(
-      this.deps.sources.flatMap((source) => {
-        const values = source.read();
-        return values ? [[source, digests(values)] as const] : [];
-      }),
-    );
-  }
-
-  private owner(key: string): SyncSource | undefined {
-    return this.deps.sources.find((source) => source.keys.some((k) => (k.endsWith(":") ? key.startsWith(k) : key === k)));
-  }
-
-  private knows(source: SyncSource, key: string): boolean {
-    return source.knows?.(key) ?? true;
-  }
-
-  /** Whether a setting is here as the set has it; one never synced has to be nowhere. */
-  private matches(key: string, now: Digests): boolean {
-    const seen = this.saved?.seen[key];
-    return seen === undefined ? !(key in now) : seen === (now[key] ?? NONE);
-  }
-
-  /**
-   * Writes down what was changed here since `source` was looked at last; whether anything was. A setting that isn't as
-   * the set has it without having moved since then was changed while nothing watched (the app was closed, or its host
-   * wasn't known): after this device and the host last agreed.
-   */
-  private compare(source: SyncSource, now: Digests): boolean {
-    const s = this.saved;
-    if (!s) return false;
-    const was = this.local.get(source);
-    this.local.set(source, now);
-    const synced = [...Object.keys(s.seen), ...Object.keys(s.changed)].filter((key) => this.owner(key) === source);
-    let any = false;
-    for (const key of new Set([...Object.keys(was ?? {}), ...Object.keys(now), ...synced])) {
-      // What the set says about it is about to be taken.
-      if (key in s.unplaced || !this.knows(source, key)) continue;
-      const moved = was !== undefined && was[key] !== now[key];
-      const w = this.writing.get(key);
-      const d = now[key] ?? NONE;
-      if (w && (!moved || d === w.to || d === w.from)) continue;
-      if (this.matches(key, now)) {
-        if (!(key in s.changed)) continue;
-        delete s.changed[key];
-      } else if (moved) s.changed[key] = this.deps.now();
-      else if (!(key in s.changed)) s.changed[key] = key in s.seen ? s.at : 0;
-      else continue;
-      this.tooLarge.delete(key);
-      any = true;
-    }
-    return any;
-  }
-
-  /** A store changed. */
-  private noticed(source: SyncSource): void {
-    const values = this.saved && source.read();
-    if (!values) return;
-    // Nothing of the user's: a value just taken from the host, or a host is known now, and with it what the set says about its agents.
-    if (!this.compare(source, digests(values))) return this.pump();
-    this.dueAt = this.deps.now() + PUSH_AFTER_MS;
-    this.held = false;
+    this.undecided = true;
     this.save();
+  }
+
+  /** What this device shared is gone or no longer for it, except for `shared`: it goes on alone with the rest, and says so. */
+  private lost(why: string, shared: Saved | null): void {
+    // One that joined by itself may do so again, when there is something to join.
+    if (this.shared && !this.own) this.unjoin();
+    this.leave();
+    this.note = why;
+    this.share(null, shared);
+    this.deps.lost(why, shared !== null);
+  }
+
+  /** The set `own` that this device shared is for the other kind of device now. What all devices share is for both. */
+  private otherKind(own: Saved, shared: Saved | null): void {
+    const kind = this.deps.kind() === "mobile" ? "phone" : "computer";
+    this.goodbye(own);
+    this.lost(`This device counts as a ${kind} now, and ${kind}s have settings of their own`, shared);
+  }
+
+  /** A store changed: both sets look before anything is done about it. */
+  private noticed(source: SyncSource): void {
+    const values = source.read();
+    if (!values) return;
+    const news = this.on().filter((replica) => replica.notice(source, values));
+    // Else nothing of the user's: a value just taken from the host, or a host is known now, and with it what the set says about its agents.
+    if (news.length) {
+      this.held = false;
+      this.save();
+    }
     this.pump();
-    this.publish();
+    if (news.length) this.publish();
   }
 
   // ───────────────────────────── with the host ─────────────────────────────
 
+  /** Follows the hosts while they matter: sync is on, or may turn on by itself. */
+  private listen(): void {
+    if (this.undecided || this.on().length) this.stopHosts ??= this.deps.hosts.subscribe(() => this.hostChanged());
+    else {
+      this.stopHosts?.();
+      this.stopHosts = null;
+    }
+  }
+
   private hostChanged(): void {
-    const s = this.saved;
-    if (!s) return;
-    if (this.deps.hosts.phase(s.hostId) !== "online") this.offline();
+    const hostId = this.on()[0]?.saved.hostId;
+    const phase = hostId === undefined ? null : this.deps.hosts.phase(hostId);
+    if (hostId !== undefined && phase !== "online") {
+      for (const replica of this.on()) replica.offline();
+      this.held = false;
+      this.tries = 0;
+    }
+    // One that joined by itself doesn't wait for a host the user removed.
+    if (phase === "removed" && !this.own) {
+      if (this.shared) this.remember(this.shared.saved);
+      this.unjoin();
+    }
+    this.split();
+    this.joinByItself();
     this.pump();
     this.publish();
   }
 
-  /** The keys that can go out. */
-  private outgoing(): string[] {
-    return Object.keys(this.saved?.changed ?? {}).filter((key) => !this.tooLarge.has(key));
-  }
-
-  /** What `HostInfo` says about the set, as a word to compare. */
-  private word(): string {
-    const s = this.saved;
-    const set = s && this.deps.hosts.kept(s.hostId)?.[s.kind];
-    return set ? `${set.id}/${set.rev}` : "";
-  }
-
-  /** What there is to do now; null: nothing, or not yet (then the alarm is set). */
-  private next(): "place" | "put" | "get" | null {
-    const s = this.saved;
-    if (!s || this.held || this.deps.sources.some((source) => !this.local.has(source))) return null;
-    if (this.placeable().length > 0) return "place";
-    if (this.deps.hosts.phase(s.hostId) !== "online") return null;
-    const kept = this.deps.hosts.kept(s.hostId);
-    if (!kept) return null;
-    const out = this.outgoing().length > 0;
-    // A put's answer has what is new there too.
-    if (!this.greeted || !s.id) return out || !s.id ? "put" : "get";
-    if (out) {
-      const wait = this.dueAt - this.deps.now();
-      if (wait <= 0) return "put";
-      this.wakeIn(wait);
+  /** The next thing to do, for what all devices share first: a theme is there before it is used. Null: nothing, or not yet (then the alarm is set). */
+  private next(): [Replica, Todo] | null {
+    if (this.held) return null;
+    let soon = Number.POSITIVE_INFINITY;
+    for (const replica of this.on()) {
+      const todo = replica.next();
+      if (typeof todo === "string") return [replica, todo];
+      if (todo !== null) soon = Math.min(soon, todo);
     }
-    const set = kept[s.kind];
-    return this.word() !== this.looked && (set?.id !== s.id || set.rev > s.rev) ? "get" : null;
+    if (soon < Number.POSITIVE_INFINITY) this.wakeIn(soon);
+    return null;
   }
 
   private wakeIn(ms: number): void {
@@ -505,217 +575,108 @@ export class SettingsSync {
   }
 
   private async run(): Promise<void> {
-    for (let todo = this.next(); todo; todo = this.next()) {
-      const s = this.saved;
-      if (!s) return;
+    for (let next = this.next(); next; next = this.next()) {
+      const [replica, todo] = next;
       this.publish();
       try {
-        if (todo === "place") await this.apply(s, Object.fromEntries(this.placeable().map((key) => [key, s.unplaced[key] ?? null])));
-        else await (todo === "put" ? this.put(s) : this.get(s));
-        if (this.saved !== s) continue;
-        this.problem = null;
+        await replica.step(todo);
+        if (replica.over) continue;
+        replica.problem = null;
         this.tries = 0;
         this.save();
+        if (todo === "meet" && !replica.saved.meeting && !this.own) this.deps.joined(replica.saved.hostId);
       } catch (e) {
-        if (this.saved === s) this.failed(e);
+        if (!replica.over) this.failed(replica, e);
       }
     }
   }
 
-  private failed(e: unknown): void {
+  private failed(replica: Replica, e: unknown): void {
     if (e instanceof NotSaved) {
       const { message, hint } = toApiError(e.cause);
-      this.held = true;
-      this.problem = { message, ...(hint ? { hint } : {}), here: true };
+      replica.held = true;
+      replica.problem = { message, ...(hint ? { hint } : {}), here: true };
       return;
     }
     const err = toApiError(e);
-    const s = this.saved;
-    const host = (s && this.deps.hosts.name(s.hostId)) ?? "this host";
-    if (err.code === "gone") return this.lost(err.message.replace("this host", () => host));
+    const { hostId, id, meeting } = replica.saved;
+    const host = this.deps.hosts.name(hostId) ?? "this host";
+    const rest = replica === this.own && this.shared ? this.shared.saved : null;
+    if (err.code === "gone") {
+      if (!meeting || this.own) return this.lost(err.message.replace("this host", () => host), rest);
+      // Nobody was told that it began: as if it hadn't.
+      this.gone = id;
+      return this.unjoin();
+    }
     if (err.code === "exists") {
-      // Another device was first. `HostInfo` says so any moment, and then the user is asked.
-      const first = s && this.deps.hosts.kept(s.hostId)?.[s.kind];
+      // Another device was first. `HostInfo` says so any moment: then the shared set is joined, and for that of this kind the user is asked.
+      const first = replica === this.own ? this.deps.hosts.kept(hostId)?.[this.deps.kind()] : undefined;
       if (first) {
-        this.turnOff();
-        this.turnOn(s.hostId);
-        return this.deps.lost(`${first.by} saved its settings on ${host} first`);
+        this.lost(`${first.by} saved its settings on ${host} first`, rest);
+        return this.turnOn(hostId);
       }
       this.held = true;
       return this.wakeIn(PUSH_AFTER_MS);
     }
-    this.held = true;
-    const broke = err.retryable || err.code === "timeout" || err.code === "not_connected";
-    if (broke) this.wakeIn(RETRY_MS[Math.min(this.tries++, RETRY_MS.length - 1)] as number);
-    else this.problem = { message: err.message, ...(err.hint ? { hint: err.hint } : {}) };
-  }
-
-  /** Sends what was changed here; the answer has what holds, and what other devices changed. */
-  private async put(s: Saved): Promise<void> {
-    const looked = this.word();
-    const at = this.deps.now();
-    const entries: ClientSettingsPutParams["entries"] = {};
-    const sent: [source: SyncSource, key: string, as: string][] = [];
-    const values = new Map(this.deps.sources.map((source) => [source, source.read() ?? {}]));
-    let size = 0;
-    for (const key of this.outgoing()) {
-      const source = this.owner(key);
-      if (!source) {
-        // A setting this app no longer has.
-        delete s.changed[key];
-        continue;
-      }
-      const value = values.get(source)?.[key] ?? null;
-      const text = canonical(value);
-      if (text.length * 3 > VALUE_BYTES && new TextEncoder().encode(text).length > VALUE_BYTES) {
-        this.tooLarge.add(key);
-        continue;
-      }
-      if (size > 0 && size + text.length > PUT_CHARS) continue;
-      size += text.length;
-      entries[key] = { value, agoMs: Math.max(0, at - (s.changed[key] ?? 0)) };
-      sent.push([source, key, digest(value)]);
+    if (err.retryable || err.code === "timeout" || err.code === "not_connected") {
+      this.held = true;
+      return this.wakeIn(RETRY_MS[Math.min(this.tries++, RETRY_MS.length - 1)] as number);
     }
-    if (s.id && sent.length === 0) return;
-    const answer = await this.deps.hosts.put(s.hostId, { kind: s.kind, device: this.deps.device(), entries, ...(s.id ? { id: s.id } : {}), ...(s.rev ? { since: s.rev } : {}) });
-    if (this.saved !== s) return;
-    // One changed again since it was sent goes out again.
-    for (const [source, key, as] of sent) {
-      const now = this.local.get(source) ?? {};
-      if ((now[key] ?? NONE) === as) this.settle(key, now);
-    }
-    await this.take(s, answer, looked);
-  }
-
-  private async get(s: Saved): Promise<void> {
-    const looked = this.word();
-    let answer: ClientSettings;
-    try {
-      answer = await this.deps.hosts.get(s.hostId, { kind: s.kind, id: s.id, ...(s.rev ? { since: s.rev } : {}) });
-    } catch (e) {
-      if (toApiError(e).code !== "not_found" || this.saved !== s) throw e;
-      // The host lost what it had: this device has it all, as old as when they last agreed.
-      s.rev = 0;
-      s.seen = {};
-      for (const now of this.local.values()) for (const key of Object.keys(now)) s.changed[key] ??= s.at;
-      this.greeted = true;
-      this.looked = looked;
-      this.dueAt = 0;
-      return;
-    }
-    if (this.saved === s) await this.take(s, answer, looked);
-  }
-
-  /** Takes an answer of the host: its settings into this device's, except those changed here meanwhile. */
-  private async take(s: Saved, answer: ClientSettings, looked: string): Promise<void> {
-    const everything = s.rev === 0;
-    s.id = answer.id;
-    await this.apply(s, Object.fromEntries(Object.entries(answer.entries).map(([key, e]) => [key, e.value as Json])));
-    if (this.saved !== s) return;
-    if (everything) {
-      // Only here: the set gets it, unless another device says otherwise first.
-      for (const [source, now] of this.local) {
-        for (const key of Object.keys(now)) {
-          if (key in answer.entries || key in s.changed || !this.knows(source, key)) continue;
-          delete s.seen[key];
-          s.changed[key] = 0;
-        }
-      }
-    }
-    s.rev = answer.rev;
-    s.at = this.deps.now();
-    this.greeted = true;
-    this.looked = looked;
-  }
-
-  private placeable(): string[] {
-    const s = this.saved;
-    return Object.keys(s?.unplaced ?? {}).filter((key) => {
-      const source = this.owner(key);
-      return source !== undefined && this.knows(source, key);
-    });
-  }
-
-  private async apply(s: Saved, values: Readonly<Record<string, Json>>): Promise<void> {
-    const taken = new Map<SyncSource, Record<string, Json>>();
-    for (const [key, value] of Object.entries(values)) {
-      const source = this.owner(key);
-      delete s.unplaced[key];
-      if (!source || key in s.changed) continue;
-      if (!this.knows(source, key)) {
-        s.unplaced[key] = value;
-        continue;
-      }
-      const now = this.local.get(source) ?? {};
-      const [from, to] = [now[key] ?? NONE, digest(value)];
-      if (from === to) {
-        this.settle(key, now);
-        continue;
-      }
-      this.writing.set(key, { from, to });
-      taken.set(source, { ...taken.get(source), [key]: value });
-    }
-    for (const [source, some] of taken) {
-      try {
-        await source.write(some);
-      } catch (e) {
-        // The same answer is asked for again.
-        for (const key of Object.keys(some)) this.writing.delete(key);
-        throw new NotSaved(e);
-      }
-      if (this.saved !== s) return;
-      const now = digests(source.read() ?? {});
-      this.local.set(source, now);
-      for (const key of Object.keys(some)) {
-        const w = this.writing.get(key);
-        this.writing.delete(key);
-        const d = now[key] ?? NONE;
-        // As it was: this app can't use the value. Anything else but the value: changed here meanwhile.
-        if (d === w?.to || d === w?.from) this.settle(key, now);
-        else s.changed[key] = this.deps.now();
-      }
-    }
-  }
-
-  /** The setting is here as the set has it, or as near as this app gets. */
-  private settle(key: string, now: Digests): void {
-    const s = this.saved;
-    if (!s) return;
-    delete s.changed[key];
-    const d = now[key];
-    if (d === undefined) delete s.seen[key];
-    else s.seen[key] = d;
+    replica.held = true;
+    replica.problem = { message: err.message, ...(err.hint ? { hint: err.hint } : {}) };
   }
 
   // ───────────────────────────── kept and shown ─────────────────────────────
 
+  /** Writes down all there is to remember; nothing, where nobody has decided about sync and there never was any. */
   private save(): void {
-    if (this.saved) this.deps.storage.write(JSON.stringify(this.saved));
+    const on = this.on().length > 0;
+    const { heard } = this.replicas;
+    if (this.undecided && this.left.length === 0 && Object.keys(heard).length === 0) return this.deps.storage.write(null);
+    this.deps.storage.write(
+      JSON.stringify({
+        v: 1,
+        ...this.own?.saved,
+        shared: this.shared?.saved,
+        me: this.me,
+        off: on || this.undecided ? undefined : true,
+        // Why one that may join again by itself isn't sharing now is said, and forgotten.
+        note: this.undecided ? undefined : (this.note ?? undefined),
+        left: this.left,
+        heard,
+      } satisfies Stored),
+    );
   }
 
   private phase(): SyncPhase {
-    const s = this.saved;
-    if (!s) return "off";
-    const host = this.deps.hosts.phase(s.hostId);
+    const on = this.on();
+    const hostId = on[0]?.saved.hostId;
+    if (hostId === undefined) return "off";
+    const { hosts } = this.deps;
+    const host = hosts.phase(hostId);
     if (host === "removed") return "removed";
     if (host !== "online") return "away";
-    if (!this.deps.hosts.kept(s.hostId)) return "old";
-    if (this.problem) return "refused";
-    return this.busy || !this.greeted || this.outgoing().length > 0 ? "syncing" : "synced";
+    const kept = hosts.kept(hostId);
+    if (!kept || (this.shared && !kept.keepsShared)) return "old";
+    if (on.some((replica) => replica.problem)) return "refused";
+    return this.busy || on.some((replica) => !replica.agreed) ? "syncing" : "synced";
   }
 
   private publish(): void {
-    const s = this.saved;
+    const on = this.on();
+    const hostId = on[0]?.saved.hostId ?? null;
     const view: SyncView = {
-      on: s !== null,
-      kind: s?.kind ?? this.deps.kind(),
-      hostId: s?.hostId ?? null,
-      hostName: s && this.deps.hosts.name(s.hostId),
+      on: hostId !== null,
+      shared: this.shared !== null,
+      own: this.own !== null,
+      kind: this.deps.kind(),
+      hostId,
+      hostName: hostId && this.deps.hosts.name(hostId),
       phase: this.phase(),
-      waiting: this.outgoing().length,
-      tooLarge: this.tooLarge.size,
-      at: s?.id ? s.at : null,
-      problem: this.problem,
+      waiting: on.reduce((n, replica) => n + replica.outgoing().length, 0),
+      tooLarge: on.reduce((n, replica) => n + replica.tooLarge.size, 0),
+      at: hostId !== null && on.every(({ saved }) => saved.id) ? Math.min(...on.map(({ saved }) => saved.at)) : null,
+      problem: on.find((replica) => replica.problem)?.problem ?? (this.note === null ? null : { message: this.note }),
       question: this.question,
     };
     const shown = JSON.stringify(view);

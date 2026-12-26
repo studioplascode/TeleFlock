@@ -7,6 +7,9 @@ import type { GivenAnswer } from "./given";
  * through is in the queue again and comes next, after the question on screen.
  */
 
+/** After an answer moved on, a press this soon was meant for the question that left: the next one doesn't take it. */
+export const SETTLE_MS = 300;
+
 export interface HudRound {
   /** The agent on screen. */
   picked: string | null;

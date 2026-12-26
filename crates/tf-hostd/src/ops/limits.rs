@@ -411,6 +411,7 @@ fn parse_window(limit: &Value) -> Option<LimitWindow> {
         used,
         amount: if absolute { num_at(&amount, "used") } else { None },
         limit: if absolute { num_at(&amount, "limit") } else { None },
+        remaining: num_at(&amount, "remaining").filter(|_| absolute && used.is_none()),
         unit,
         notes: strings(limit.get("notes")),
         samples: vec![],
@@ -761,6 +762,11 @@ mod tests {
         let w = parse_window(&json!({ "id": "x:tokens", "label": "Tokens", "amount": { "used": 5000, "limit": 20000, "unit": "tokens" } })).unwrap();
         assert_eq!((w.amount, w.limit, w.unit.as_str()), (Some(5000.0), Some(20000.0), "tokens"));
         assert_eq!(w.status, LimitStatus::Ok);
+        // Energy, and prepaid credits without a total (omp 19.8.9's Neuralwatt).
+        let w = parse_window(&json!({ "id": "neuralwatt:daily-free", "label": "Daily free", "amount": { "used": 0.35, "limit": 1, "remaining": 0.65, "usedFraction": 0.35, "unit": "kwh" } })).unwrap();
+        assert_eq!((w.amount, w.limit, w.remaining, w.unit.as_str()), (Some(0.35), Some(1.0), None, "kwh"));
+        let w = parse_window(&json!({ "id": "neuralwatt:credits", "label": "API credits", "amount": { "remaining": 9.2, "unit": "usd" }, "status": "ok" })).unwrap();
+        assert_eq!((w.used, w.amount, w.limit, w.remaining), (None, None, None, Some(9.2)));
     }
 
     #[test]
@@ -806,6 +812,7 @@ mod tests {
             status: LimitStatus::Ok,
             amount: None,
             limit: None,
+            remaining: None,
             unit: "percent".into(),
             notes: vec![],
             samples: vec![],

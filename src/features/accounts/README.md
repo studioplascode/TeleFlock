@@ -32,7 +32,7 @@ unmount, reported to `onFinal` once the host has it), `RemoteAuthPanel` renders 
 
 Demo: `src/core/demo/accounts.ts` + `auth.ts` (`?demo`), on the providers' real sign-in pages
 (auth.openai.com, claude.ai, accounts.google.com, github.com/login/device, …; key pages for API-key
-providers): ChatGPT (1455) and Claude (54545) finish through the same-port tunnel, Gemini CLI's 8085
+providers): ChatGPT (1455) and Claude (54545) finish through the same-port tunnel, GitLab Duo's 8080
 is "busy" (paste fallback), Copilot shows a device code, other providers ask for a key (≥ 8
 characters). Re-linking the expired login stores a fresh credential (linked now) that reports its
 windows like any linked Claude / ChatGPT account; unlinking it removes it from Accounts and Usage.

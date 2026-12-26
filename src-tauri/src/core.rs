@@ -19,9 +19,9 @@
 //! taken nothing for [`OVERDUE`], `overdue` tells it how many were sent: a page that lacks one
 //! subscribes again (a fresh channel, a replay), one that was only busy says what it has taken.
 //!
-//! UI-intent events (`OpenAgent`, `OpenPage`, `OpenPresented`, `AnswerNext`) that fire while no
-//! page is subscribed (cold start from a toast / deep link, webview reload), or that a page went
-//! away without taking, are held and delivered to the next subscriber.
+//! UI-intent events (`OpenAgent`, `OpenPage`, `OpenPresented`, `KeepReply`, `AnswerNext`) that fire
+//! while no page is subscribed (cold start from a toast / deep link, webview reload), or that a page
+//! went away without taking, are held and delivered to the next subscriber.
 
 use std::{
     collections::VecDeque,
@@ -66,7 +66,15 @@ struct Page {
 }
 
 fn is_ui_intent(ev: &AppEvent) -> bool {
-    matches!(ev, AppEvent::OpenAgent { .. } | AppEvent::OpenPage { .. } | AppEvent::OpenPresented { .. } | AppEvent::AnswerNext | AppEvent::BeforeYouGo)
+    matches!(
+        ev,
+        AppEvent::OpenAgent { .. }
+            | AppEvent::OpenPage { .. }
+            | AppEvent::OpenPresented { .. }
+            | AppEvent::KeepReply { .. }
+            | AppEvent::AnswerNext
+            | AppEvent::BeforeYouGo
+    )
 }
 
 /// The UI intents among the events that wait in `events`; the others are dropped.
@@ -140,21 +148,19 @@ impl Core {
         }
     }
 
-    /// Notification body tap / button / inline reply → engine routing (answer, prompt, open).
-    pub fn notification_action(
-        self: &std::sync::Arc<Self>,
-        host_id: String,
-        notification_id: String,
-        action_id: Option<String>,
-        reply: Option<String>,
-    ) {
+    /// A tap on a notification's body, or its link (`agent_id`: the agent the link names).
+    pub fn open_notification(&self, host_id: &str, notification_id: &str, agent_id: Option<&str>) {
+        if let Err(e) = self.engine.open_notification(host_id, notification_id, agent_id) {
+            log::warn!("opening notification {notification_id} of {host_id} failed: {e}");
+        }
+    }
+
+    /// A button or an inline reply on a desktop's OS notification.
+    #[cfg(desktop)]
+    pub fn toast_action(self: &std::sync::Arc<Self>, host_id: String, notification_id: String, action_id: Option<String>, reply: Option<String>) {
         let core = std::sync::Arc::clone(self);
         tauri::async_runtime::spawn(async move {
-            if let Err(e) = core
-                .engine
-                .notification_action(&host_id, &notification_id, action_id.as_deref(), reply)
-                .await
-            {
+            if let Err(e) = core.engine.toast_action(&host_id, &notification_id, action_id.as_deref(), reply).await {
                 log::warn!("notification action {notification_id}/{action_id:?} on {host_id} failed: {e}");
             }
         });
@@ -532,13 +538,14 @@ mod tests {
         let burst: Vec<&str> = got.iter().filter_map(|e| e["agentId"].as_str()?.strip_prefix("burst-")).collect();
         assert_eq!(burst, (0..200).map(|i| i.to_string()).collect::<Vec<_>>());
 
-        // Reload: the old page is gone, intents are held for the next one.
+        // Reload: the old page is gone, intents are held for the next one, a reply to keep too.
         core.page_reset();
+        core.ui_intent(AppEvent::KeepReply { host_id: "h".into(), agent_id: "a".into(), text: "Go on".into() });
         core.ui_intent(AppEvent::AnswerNext);
         let (page2, feed2) = TestPage::open(&core, Pace::KeepsUp);
         tauri::async_runtime::spawn(feed2);
         let got2 = wait_for(&page2, |v| types(v).contains(&"answerNext"));
-        assert!(types(&got2).contains(&"answerNext"), "{:?}", types(&got2));
+        assert!(types(&got2).ends_with(&["keepReply", "answerNext"]), "{:?}", types(&got2));
     }
 
     /// A page busy with a long render gets two batches at the most. What happens meanwhile comes in

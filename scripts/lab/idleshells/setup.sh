@@ -60,7 +60,6 @@ root="/tmp/tf-lab-$lab"
 session="tf-lab-$lab"
 dev_port=7446
 relay=47746
-token="idleshells-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -69,6 +68,7 @@ for p in "$dev_port" "$relay"; do
 done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 home="$root/home"
 agent="$root/omp-agent"
 logs="$root/logs"
@@ -137,7 +137,7 @@ h pane run "$p_jobs" "sleep 1000 &" >/dev/null
 h pane run "$p_notes" "sleep 3" >/dev/null
 
 start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" \
-  --token "$token" --static "$static"
+  --token-file "$root/devserver.token" --static "$static"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 url="http://127.0.0.1:$dev_port/?token=$token"
@@ -148,6 +148,7 @@ SESSION=$session
 HOSTD=$hostd
 HOSTD_HOME=$root/teleflock
 LOGS=$logs
+WS=ws://127.0.0.1:$dev_port/ws?token=$token
 URL=$url
 PANES="agent=$p_agent busy=$p_busy jobs=$p_jobs viewed=$p_viewed notes=$p_notes home=$p_home shop=$p_shop shop-fix=$p_fix"
 EOF

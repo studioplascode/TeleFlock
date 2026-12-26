@@ -16,4 +16,10 @@ since?: number,
 /**
  * Provider returned encrypted/redacted thinking only.
  */
-redacted: boolean, };
+redacted: boolean, 
+/**
+ * What the model is thinking about, where the provider writes short titles in place of a
+ * summary (omp ≥ 19.8 with `thinkingTitles`): the newest one. `text` then holds them all,
+ * one per line (hosts ≥ 0.10.3).
+ */
+title?: string, };

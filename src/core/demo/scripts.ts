@@ -1,4 +1,4 @@
-import type { Answer, ChangedFile, ImageRef, McpFailure, NeedsOption, PlanReview, PresentedArtifact, SecretAsk, ShellScript, Subagent, SwipeCard, ToolView, UiKind } from "@/core/gen";
+import type { Answer, AskInput, ChangedFile, CompactionItem, ImageRef, McpFailure, NeedsOption, PlanReview, PresentedArtifact, SecretAsk, SettingChange, ShellScript, Subagent, SwipeCard, ToolJob, ToolView, UiKind } from "@/core/gen";
 import { fileBody } from "./codegen";
 import type { RequestPlan } from "./requestTrace";
 import type { Rng } from "./rng";
@@ -22,6 +22,12 @@ export interface ToolSpec {
   files?: ChangedFile[];
   /** A failed MCP call (`ToolItem.mcp`): its server and why it failed. */
   mcp?: McpFailure;
+  /** An MCP tool as `server/tool` (`ToolItem.label`). */
+  label?: string;
+  /** Background jobs it leaves running (`ToolItem.jobs`). */
+  jobs?: ToolJob[];
+  /** A write to omp's settings (`ToolItem.setting`). */
+  setting?: SettingChange;
   /** Task tool: subagents that run in parallel during `ms`. */
   subagents?: SubagentSpec[];
   /** omp's async task: the turn goes on while the call runs; its card stays live until `ms` have passed. */
@@ -106,7 +112,8 @@ export interface UiSpec {
   /**
    * omp's ask form (bridge ≥ 2.9.0) asked through `questions`: each question offers Skip, Send answers so
    * far once one has an answer (`step.canSkip`, `canFinish`, `answered`), a question with a `card` is a
-   * `<booldeck>` card. `then` gets a skipped question's answer as `skip: true`.
+   * `<booldeck>` card, which takes a note (bridge ≥ 2.13.0). `then` gets a skipped question's answer as
+   * `skip: true`, and each card's with its `note`.
    */
   form?: boolean;
   /** The pictures the form's text shows (`![alt](media:<n>)`), as `data:` URLs (`UiRequest.media`). */
@@ -115,9 +122,12 @@ export interface UiSpec {
 
 /** One question of a multi-question ask. */
 export interface AskQuestionSpec {
-  kind: "select" | "multiSelect";
+  /** `editor`: a text field, with its `input` and no options. */
+  kind: "select" | "multiSelect" | "editor";
   message: string;
   options: NeedsOption[];
+  /** What the text field takes (`step.input`, bridge ≥ 2.13.0). */
+  input?: AskInput;
   allowOther?: boolean;
   /** The form's text before the question, as Markdown (`about`), shown after what the agent wrote. */
   about?: string;
@@ -127,8 +137,8 @@ export interface AskQuestionSpec {
 
 export type Step =
   | { t: "user"; text: string; author?: string; steering?: boolean; synthetic?: boolean; images?: ImageRef[] }
-  /** `unseen`: nothing of the thought comes before it is over, then the whole reply at once. */
-  | { t: "think"; ms: number; text: string; unseen?: boolean }
+  /** `unseen`: nothing of the thought comes before it is over, then the whole reply at once. `title`: `ThinkingItem.title`. */
+  | { t: "think"; ms: number; text: string; unseen?: boolean; title?: string }
   | { t: "say"; text: string }
   | { t: "tool"; spec: ToolSpec }
   | { t: "todo"; task: string; status: "pending" | "inProgress" | "completed" | "abandoned" | "blocked" }
@@ -138,6 +148,8 @@ export type Step =
   /** A turn that failed without text: a provider error (`status`: HTTP) or a refusal. */
   | { t: "fail"; error: string; status?: number; refusal?: { kind: string; category?: string; explanation?: string } }
   | { t: "mode"; text: string }
+  /** omp made room in the model's context. */
+  | { t: "compacted"; item: Omit<CompactionItem, "id" | "at"> }
   /** omp waits `ms` before its next attempt at a provider error (`OmpInfo.retry`). */
   | { t: "retry"; kind: "rateLimit" | "usageLimit" | "overloaded" | "other"; attempt: number; max: number; ms: number; error: string }
   /** Nothing to see for a while; `request`: what its provider request does meanwhile (default: no answer yet). */

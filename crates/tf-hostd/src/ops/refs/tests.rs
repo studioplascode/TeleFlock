@@ -50,6 +50,7 @@ fn params(
         label: label.map(Into::into),
         kind,
         limit: None,
+        wait_ms: None,
     }
 }
 
@@ -277,6 +278,7 @@ fn gitlab_issues_and_merge_requests() {
         Some("Problem The cache key changes on every run."),
         "Markdown as plain text"
     );
+    assert!(open.detailed, "GitLab's list has an issue whole");
     let closed = gitlab::parse_item(&issues[1], ForgeItemKind::Issue).unwrap();
     assert_eq!(
         (
@@ -527,15 +529,15 @@ fn a_cached_answer_serves_while_young_and_as_detailed_as_asked() {
         !open_pull.serves(false, true),
         "a GitLab merge request read without its pipeline is read again for a hover card"
     );
-    let issue = Slot {
+    let row = Slot {
         at: ago(30),
         item: Some(item(ForgeItemKind::Issue, ForgeItemState::Open, false)),
     };
     assert!(
-        issue.serves(false, true),
-        "an issue has nothing more to read"
+        row.serves(false, false) && !row.serves(false, true),
+        "a picker's row does for a chip, a hover card reads the item's description"
     );
-    assert!(!issue.serves(true, false), "refresh reads again past 10 s");
+    assert!(!row.serves(true, false), "refresh reads again past 10 s");
     assert!(
         !Slot {
             at: ago(90),
@@ -559,4 +561,57 @@ fn a_cached_answer_serves_while_young_and_as_detailed_as_asked() {
         .serves(false, false),
         "a number that names nothing"
     );
+}
+
+/// The description and the checks are 97 % of a busy repository's list: the picker does without,
+/// and no hover card takes one of its rows for the whole item.
+#[test]
+fn the_pickers_rows_on_github_are_no_whole_items() {
+    let (list, refs) = (github::list_query(), github::refs_query(&[42]));
+    for heavy in ["bodyText", "statusCheckRollup"] {
+        assert!(!list.contains(heavy) && refs.contains(heavy), "{heavy}");
+    }
+    let mut node = fixture("gh-refs.json")["data"]["repository"]["r43"].take();
+    let whole = github::parse_item(&node).unwrap();
+    assert!(whole.detailed && whole.checks.is_some());
+    for heavy in ["bodyText", "commits"] {
+        node.as_object_mut().unwrap().remove(heavy);
+    }
+    let row = github::parse_item(&node).unwrap();
+    assert!(!row.detailed && row.excerpt.is_none() && row.checks.is_none());
+    assert_eq!((&row.title, row.review, &row.head_ref), (&whole.title, whole.review, &whole.head_ref));
+
+    // Whichever is read first, the whole item stays until its next change.
+    let c = Cache::default();
+    let kept = || c.slot("github.com/lab/app", "#43").unwrap().item.unwrap().detailed;
+    c.learn("github.com/lab/app", &row);
+    assert!(!kept());
+    c.learn("github.com/lab/app", &whole);
+    c.learn("github.com/lab/app", &row);
+    assert!(kept());
+    c.learn("github.com/lab/app", &ForgeItem { updated_at: row.updated_at.map(|at| at + 1), ..row });
+    assert!(!kept(), "changed since: the hover card reads it again");
+}
+
+/// What Rambler is told of a repository's work: the open items read before, whatever their age
+/// within a day, the newest change first, and no other repository's.
+#[test]
+fn the_open_items_read_before_are_known() {
+    let c = Cache::default();
+    let kept = |id: &str, state, updated_at| ForgeItem {
+        id: id.into(),
+        updated_at: Some(updated_at),
+        ..item(ForgeItemKind::Issue, state, false)
+    };
+    for (key, i) in [
+        ("github.com/lab/app", kept("#1", ForgeItemState::Open, 10)),
+        ("github.com/lab/app", kept("#2", ForgeItemState::Closed, 40)),
+        ("github.com/lab/app", kept("#3", ForgeItemState::Open, 30)),
+        ("github.com/lab/app-two", kept("#4", ForgeItemState::Open, 50)),
+    ] {
+        c.keep(key, &i.id.clone(), Some(i));
+    }
+    c.keep("github.com/lab/app", "#9", None);
+    let ids: Vec<String> = c.open("github.com/lab/app").into_iter().map(|i| i.id).collect();
+    assert_eq!(ids, ["#3", "#1"]);
 }

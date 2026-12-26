@@ -2,6 +2,7 @@ import { Check, ChevronsUpDown, Plus, X } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import type { ModelInfo, OmpSetting, ThinkingLevel } from "@/core/gen";
 import { Button, cn, Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, formatCompact, IconButton, Input, Popover, PopoverContent, PopoverTrigger, Select } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { useModels } from "@/features/session/header/useModels";
 import { Ticks } from "@/features/shell/Ticks";
 import { formatRoleSelector, keepThinking, parseRoleSelector, ROLE_NAME, type RoleRow, roleRecord, roleRows, THINKING_LEVELS, withRole } from "./model";
@@ -64,7 +65,7 @@ export function ModelCombobox({ value, models, label, onPick, placeholder = "Not
             )}
           >
             <span className={cn("min-w-0 truncate", !value && "text-mute-2")}>{known ? (known.label ?? known.id) : (value ?? placeholder)}</span>
-            {known && <span className="hidden truncate font-mono text-2xs text-mute-2 sm:inline">{known.provider}</span>}
+            {known && <span className="hidden truncate text-2xs text-mute-2 sm:inline">{providerName(known.provider)}</span>}
             <ChevronsUpDown className="ml-auto size-3.5 shrink-0 text-mute-2" />
           </button>
         )}
@@ -84,14 +85,14 @@ export function ModelCombobox({ value, models, label, onPick, placeholder = "Not
               </CommandGroup>
             )}
             {providers.map((p) => (
-              <CommandGroup key={p} heading={p}>
+              <CommandGroup key={p} heading={providerName(p)}>
                 {models
                   .filter((m) => m.provider === p)
                   .map((m) => {
                     const id = `${m.provider}/${m.id}`;
                     const why = unavailable?.(id);
                     return (
-                      <CommandItem key={id} value={`${id} ${m.label ?? ""}`} disabled={!!why} onSelect={() => pick(id)} icon={id === value ? <Check className="text-accent-hi" /> : <span className="size-4" />} className="h-10">
+                      <CommandItem key={id} value={`${id} ${m.label ?? ""} ${providerName(p)}`} disabled={!!why} onSelect={() => pick(id)} icon={id === value ? <Check className="text-accent-hi" /> : <span className="size-4" />} className="h-10">
                         <span className="font-bold">{m.label ?? m.id}</span>
                         <span className="ml-2 font-mono text-2xs text-mute-2">{m.id}</span>
                         {why ? <span className="ml-2 text-2xs text-mute-2">{why}</span> : m.contextWindow != null && <span className="ml-2 text-2xs text-mute-2 tabular">{formatCompact(m.contextWindow)}</span>}

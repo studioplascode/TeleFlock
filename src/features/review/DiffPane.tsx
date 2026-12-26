@@ -109,6 +109,9 @@ export interface DiffReview {
   scrollTo?: { path: string; nonce: number };
   topFile?: string;
   setTopFile: (path: string | undefined) => void;
+  /** What the file list is filtered by, while the review is open. */
+  filter: string;
+  setFilter: (text: string) => void;
   /** The file a phone shows full screen (its history entry: Back returns to the list). */
   openFile: string | null;
   /** Desktop: scroll the viewer to the file; phones: open it. */
@@ -154,6 +157,7 @@ export function useDiffReview(input: readonly DiffFile[], mobile: boolean): Diff
   const [wrap, setWrap] = useState(mobile);
   const [scrollTo, setScrollTo] = useState<{ path: string; nonce: number }>();
   const [topFile, setTopFile] = useState<string>();
+  const [filter, setFilter] = useState("");
   const effectiveLayout = mobile ? "unified" : layout;
   // Side-by-side halves can't share one horizontal scroll, so split view always wraps.
   const effectiveWrap = wrap || effectiveLayout === "split";
@@ -190,7 +194,7 @@ export function useDiffReview(input: readonly DiffFile[], mobile: boolean): Diff
     // GitHub-style: a viewed file folds away (desktop); un-viewing unfolds it.
     if (!mobile && marking !== collapsed.has(path)) toggle(path);
   };
-  return { files, collapsed, setCollapsed, toggle, viewed, toggleViewed, layout, setLayout, wrap, setWrap, effectiveLayout, effectiveWrap, scrollTo, topFile, setTopFile, openFile, jump, totals, allCollapsed, epoch };
+  return { files, collapsed, setCollapsed, toggle, viewed, toggleViewed, layout, setLayout, wrap, setWrap, effectiveLayout, effectiveWrap, scrollTo, topFile, setTopFile, filter, setFilter, openFile, jump, totals, allCollapsed, epoch };
 }
 
 /**
@@ -293,7 +297,7 @@ export function DiffControls({ review }: { review: DiffReview }) {
 }
 
 /** The desktop files rail: the tree of changed files, following the viewer. */
-export function DiffFilesRail({ review, filterRef, filterKey }: { review: DiffReview; filterRef?: RefObject<HTMLInputElement | null>; filterKey?: string }) {
+export function DiffFilesRail({ review, filterRef }: { review: DiffReview; filterRef?: RefObject<HTMLInputElement | null> }) {
   return (
     <motion.aside
       key="files"
@@ -308,7 +312,7 @@ export function DiffFilesRail({ review, filterRef, filterKey }: { review: DiffRe
         <span className="kicker">Files</span>
         <span className="text-2xs font-bold text-mute-2 tabular">{review.files.length}</span>
       </div>
-      <FileTree files={review.files} active={review.topFile} collapsed={review.collapsed} viewed={review.viewed} onSelect={review.jump} filterRef={filterRef} filterKey={filterKey} className="min-h-0 flex-1" />
+      <FileTree files={review.files} active={review.topFile} collapsed={review.collapsed} viewed={review.viewed} onSelect={review.jump} filterRef={filterRef} filter={review.filter} onFilter={review.setFilter} className="min-h-0 flex-1" />
     </motion.aside>
   );
 }

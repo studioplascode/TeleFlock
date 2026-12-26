@@ -66,6 +66,7 @@ const STEPS: Step[] = [
     t: "tool",
     spec: {
       tool: "mcp__github_search_issues",
+      label: "github/search_issues",
       title: "repo:flock/marketing-site is:open label:design pricing",
       intent: "Finding open design bugs on the pricing page",
       args: { query: "repo:flock/marketing-site is:open label:design pricing" },
@@ -102,6 +103,7 @@ const STEPS: Step[] = [
     t: "tool",
     spec: {
       tool: "mcp__figma_get_design_context",
+      label: "figma/get_design_context",
       title: "nodeId=214:3051",
       intent: "Reading the pricing frame from Figma",
       args: { nodeId: "214:3051", clientLanguages: "typescript", clientFrameworks: "react" },
@@ -132,6 +134,7 @@ function retryOf(server: "github" | "figma"): Step[] {
         t: "tool",
         spec: {
           tool: "mcp__github_search_issues",
+          label: "github/search_issues",
           title: "repo:flock/marketing-site is:open label:design pricing",
           intent: "Finding open design bugs on the pricing page",
           args: { query: "repo:flock/marketing-site is:open label:design pricing" },
@@ -151,6 +154,7 @@ function retryOf(server: "github" | "figma"): Step[] {
       t: "tool",
       spec: {
         tool: "mcp__figma_get_design_context",
+        label: "figma/get_design_context",
         title: "nodeId=214:3051",
         intent: "Reading the pricing frame from Figma",
         args: { nodeId: "214:3051", clientLanguages: "typescript", clientFrameworks: "react" },

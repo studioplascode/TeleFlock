@@ -166,7 +166,8 @@ impl SelectItem {
 /// Where a question of a multi-question ask stands (`ui-request.nav`). TeleFlock's bridge
 /// (≥ 2.2.0) adds it to the ask dialog's selects and "Other" editors; omp's collab mirroring has
 /// none. 2.9.0, an ask form's questions: the values that skip the question, finish the form with the
-/// answers given and decline a declinable form, and how many questions are answered.
+/// answers given and decline a declinable form, and how many questions are answered. 2.13.0: whether
+/// it takes a note, and what a text field takes.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AskNav {
@@ -194,6 +195,12 @@ pub struct AskNav {
     /// 2.9.0: how many of the form's questions have an answer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered: Option<u32>,
+    /// 2.13.0: the response may carry a note (`note` beside its `value`), a `<booldeck>` card's.
+    #[serde(default, deserialize_with = "lenient_flag", skip_serializing_if = "std::ops::Not::not")]
+    pub note: bool,
+    /// 2.13.0: the control of a form's text field.
+    #[serde(default, deserialize_with = "lenient_input", skip_serializing_if = "Option::is_none")]
+    pub input: Option<tf_proto::AskInput>,
 }
 
 /// 2.9.0: a `<booldeck>` card's select (`ui-request.card`): the option labels of its two sides and
@@ -216,6 +223,9 @@ pub struct AskNavAnswer {
     /// The "Other" text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// 2.13.0: the note on it, with or without an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// A `nav` this build can't read is dropped, not the dialog carrying it.
@@ -228,6 +238,11 @@ fn lenient_nav<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AskNav>,
 fn lenient_card<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<AskCardFrame>, D::Error> {
     let raw = Option::<Value>::deserialize(d)?;
     Ok(raw.and_then(|v| serde_json::from_value(v).map_err(|e| log::warn!("collab: ignoring an unreadable ask card: {e}")).ok()))
+}
+
+/// An `input` this build can't read is dropped, not the `nav` carrying it.
+fn lenient_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<tf_proto::AskInput>, D::Error> {
+    Ok(Option::<Value>::deserialize(d)?.and_then(|v| serde_json::from_value(v).ok()))
 }
 
 /// `media`: the `data:image/…` URLs of a form's pictures; anything else in it is dropped.
@@ -638,13 +653,14 @@ mod tests {
     fn ask_nav_parses_and_a_bad_one_is_dropped() {
         let f = HostFrame::parse(
             br#"{"t":"ui-request","request":{"reqId":5,"kind":"select","title":"Q2","options":["A","B"],
-                "nav":{"index":1,"total":3,"back":"\u0000back","answer":{"choices":["B"],"text":"mine"}},"about":"**Store**\n\nSessions live in memory."}}"#,
+                "nav":{"index":1,"total":3,"back":"\u0000back","note":true,"input":["text"],"answer":{"choices":["B"],"text":"mine","note":"for now"}},"about":"**Store**\n\nSessions live in memory."}}"#,
         )
         .unwrap();
         let HostFrame::UiRequest { request } = f else { panic!("not a ui-request: {f:?}") };
         let nav = request.nav().unwrap();
         assert_eq!((nav.index, nav.total, nav.back.as_deref()), (1, 3, Some("\0back")));
-        assert_eq!(nav.answer, Some(AskNavAnswer { choices: vec!["B".into()], text: Some("mine".into()) }));
+        assert_eq!((nav.note, nav.input.as_ref()), (true, None), "an `input` this build can't read is dropped alone");
+        assert_eq!(nav.answer, Some(AskNavAnswer { choices: vec!["B".into()], text: Some("mine".into()), note: Some("for now".into()) }));
         assert_eq!(request.about(), Some("**Store**\n\nSessions live in memory."));
         let f = HostFrame::parse(br#"{"t":"ui-request","request":{"reqId":6,"kind":"editor","title":"Custom answer: Q","nav":{"index":"one"},"about":" \n"}}"#).unwrap();
         let HostFrame::UiRequest { request } = f else { panic!("the dialog was dropped: {f:?}") };

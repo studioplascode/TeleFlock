@@ -43,7 +43,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 use tf_proto::{McpFailure, McpFailureKind};
 
-use super::util::{clip, content_text, first_line, non_empty, s};
+use super::util::{arr, clip, content_text, first_line, non_empty, s};
 
 /// Longest `McpFailure::message` (omp cuts its own at 1 000 characters).
 const MESSAGE_MAX: usize = 600;
@@ -89,6 +89,21 @@ pub(crate) fn failure(tool: &str, details: Option<&Value>, text: &str) -> Option
     let lines: Vec<&str> = text.lines().collect();
     let parsed = headers(&lines, server, mcp_tool).first().copied().filter(|&at| at == 0).and_then(|at| block(&lines, at));
     Some(classify(server, mcp_tool, parsed.as_ref(), first_line(text)))
+}
+
+/// The MCP call that ended an eval call, which failed with `text`: a method of omp's namespace of a
+/// server (`github.search_issues(…)`), by the block in the cell's own record of it (`statusEvents`).
+/// Only the last failure recorded can be what ended the cell, and only if the cell's output says it.
+pub(crate) fn in_eval(details: Option<&Value>, text: &str) -> Option<McpFailure> {
+    let events = |v: &Value| arr(v, "statusEvents").iter().filter_map(|e| non_empty(e, "error")).next_back().map(str::to_owned);
+    let error = arr(details?, "cells").iter().rev().find_map(events)?;
+    let lines: Vec<&str> = error.lines().collect();
+    let named = |i: usize, key: &str| lines.get(i).and_then(|l| l.strip_prefix(key)).map(str::trim_end);
+    let (server, tool) = (named(1, "server: ")?, named(2, "tool: ")?);
+    if lines[0].trim_end() != HEADER || !text.contains(&format!("server: {server}\ntool: {tool}")) {
+        return None;
+    }
+    Some(classify(server, tool, block(&lines, 0).as_ref(), HEADER))
 }
 
 /// Whether omp kept only part of a bash call's output (`details` and `output` of its result), as

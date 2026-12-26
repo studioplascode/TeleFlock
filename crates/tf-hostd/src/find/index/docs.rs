@@ -141,6 +141,7 @@ struct Lean {
     summary: Option<Value>,
     #[serde(rename = "shortSummary")]
     short_summary: Option<Value>,
+    method: Option<Value>,
 }
 
 #[derive(Deserialize, Default)]
@@ -218,6 +219,7 @@ fn rebuild(l: Lean) -> Value {
     put(&mut m, "content", l.content.map(cut_content));
     put(&mut m, "summary", l.summary);
     put(&mut m, "shortSummary", l.short_summary);
+    put(&mut m, "method", l.method);
     if let Some(msg) = l.message {
         let mut mm = Map::new();
         put(&mut mm, "role", msg.role);

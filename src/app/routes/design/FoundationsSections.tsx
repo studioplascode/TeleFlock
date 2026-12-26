@@ -88,7 +88,7 @@ export function BrandSection() {
 
 export function ColorSection() {
   return (
-    <Section id="color" kicker="02 · Color" title="Surfaces, ink, brand & status" description="Shown in the current theme (Settings → Appearance). Every status exposes --st-1/--st-2/--st-solid/--st-ink/--st-grad/--st-glow under data-status, plus st-* utilities.">
+    <Section id="color" kicker="02 · Color" title="Surfaces, ink, brand & status" description="Shown in the current theme (Settings → Appearance). Every status exposes --st-1/--st-2/--st-solid/--st-ink/--st-grad/--st-fill/--st-glow under data-status, plus st-* utilities.">
       <div className="flex flex-col gap-4">
         <div className="grid grid-cols-4 gap-2 sm:grid-cols-8">
           {SURFACES.map((name) => (

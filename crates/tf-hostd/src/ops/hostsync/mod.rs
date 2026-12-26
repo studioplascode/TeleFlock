@@ -139,7 +139,7 @@ impl Host for Live<'_> {
         if changed.sign_ins {
             // New sign-ins bring their providers' models and quota windows.
             crate::ops::limits::invalidate().await;
-            crate::ops::host::invalidate_models().await;
+            crate::ops::host::invalidate_models();
         }
         if changed.mcp { Some(crate::ops::mcp::sync::reload_sessions(self.ctx).await) } else { None }
     }

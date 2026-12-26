@@ -1,17 +1,29 @@
 import * as RadixDialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
-import type { ReactNode } from "react";
+import { createContext, type ReactNode, use } from "react";
 import { cn } from "../lib/cn";
+import { useDialogFocus } from "../lib/focus";
 import { IconButton } from "./Button";
 
-export const Dialog = RadixDialog.Root;
-export const DialogTrigger = RadixDialog.Trigger;
 export const DialogClose = RadixDialog.Close;
+
+const OpenCtx = createContext(false);
+
+/** A modal over the page, open while the caller says so. Where the focus goes: README.md, "Focus in dialogs". */
+export function Dialog({ open, onOpenChange, children }: { open: boolean; onOpenChange(open: boolean): void; children: ReactNode }) {
+  return (
+    <OpenCtx value={open}>
+      <RadixDialog.Root open={open} onOpenChange={onOpenChange}>
+        {children}
+      </RadixDialog.Root>
+    </OpenCtx>
+  );
+}
 
 /** Blurred scrim used by Dialog, BottomSheet and the command palette. */
 export const overlayClass = "tf-fade fixed inset-0 z-overlay bg-scrim/55 backdrop-blur-md";
 
-export interface DialogContentProps extends Omit<RadixDialog.DialogContentProps, "title"> {
+export interface DialogContentProps extends Omit<RadixDialog.DialogContentProps, "title" | "onOpenAutoFocus"> {
   title: ReactNode;
   description?: ReactNode;
   /** Icon tile left of the title (gradient square). */
@@ -24,12 +36,9 @@ export interface DialogContentProps extends Omit<RadixDialog.DialogContentProps,
   width?: number;
 }
 
-/**
- * Centered modal over a blurred backdrop. Title/description are wired for screen readers.
- * Initial focus goes to the first `[data-autofocus]` element inside (design `Input`/`Textarea`
- * set it from `autoFocus`), with its text selected; otherwise to the first tabbable control.
- */
-export function DialogContent({ title, description, icon, footer, hideClose, width = 560, className, children, style, onOpenAutoFocus, ...rest }: DialogContentProps) {
+/** Centered modal over a blurred backdrop. Title/description are wired for screen readers. */
+export function DialogContent({ title, description, icon, footer, hideClose, width = 560, className, children, style, onCloseAutoFocus, ...rest }: DialogContentProps) {
+  const focus = useDialogFocus(use(OpenCtx), onCloseAutoFocus);
   return (
     <RadixDialog.Portal>
       <RadixDialog.Overlay className={overlayClass} />
@@ -39,16 +48,8 @@ export function DialogContent({ title, description, icon, footer, hideClose, wid
           className,
         )}
         style={{ maxWidth: width, ...style }}
-        onOpenAutoFocus={(e) => {
-          onOpenAutoFocus?.(e);
-          if (e.defaultPrevented || !(e.currentTarget instanceof HTMLElement)) return;
-          const target = e.currentTarget.querySelector<HTMLElement>("[data-autofocus]");
-          if (!target) return;
-          e.preventDefault();
-          target.focus();
-          if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) target.select();
-        }}
         {...rest}
+        {...focus}
       >
         <div className="flex items-start gap-3.5">
           {icon && (

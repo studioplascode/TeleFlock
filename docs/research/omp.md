@@ -124,7 +124,7 @@ The catalog comes from the source (SlashCatalog scout, `slash-commands/*.ts`) pl
 | `/loop` | `[count\|duration] [--while\|--until '<cmd>'] [prompt]` | toggle/config | N | Re-submit a prompt after every yield. Esc suspends. | Yes |
 | `/queue` | `<message>` | direct | N | Queue a follow-up for after the yield. **An idle-safe way to inject a follow-up.** | Yes |
 | `/skillful` `/extended-context` `/computer` | `[on\|off\|status]` | direct | N | Session toggles. | Yes |
-| `/prewalk` | `[restart\|off]` | direct | N | Arm switching to `@smol` at the first edit. | Yes |
+| `/prewalk` | `[<into>\|restart [from] [into]\|off]` | direct | N | Arm switching to another model at the first edit. | Yes |
 | `/modelpreset` | `[list\|save <n>\|switch <n>\|delete <n>]` | No args → SEL | N | Role and thinking presets. | With args |
 | `/ratchet` | `[flow and goal]` | direct | N | Eval hill-climb. | Yes |
 | `/security` | `<plan\|scan\|status\|…>` | direct (no args = `scans`) | N | Security scans. | Yes |
@@ -170,7 +170,8 @@ The catalog comes from the source (SlashCatalog scout, `slash-commands/*.ts`) pl
 | `/pause` | none | pause screen (Esc/Enter/Space resumes) | N | Freeze all agents. | Partly |
 | `/live` `/record` | none | voice / recording | N | — | No |
 | `/forget-approvals` | none | direct | N | Clear remembered grants. | Yes |
-| `/marketplace` `/plugins` `/reload-plugins` (omp ≤ 19.7.0; `/reload keep` from 19.7.1) | subcommands | direct, or SEL without a target | N | Plugins. | Yes |
+| `/marketplace` `/plugins` | subcommands | direct, or SEL without a target | N | Plugins. | Yes |
+| `/reload` | `[tree] [keep]` | direct | N | Reload prompt files, skills, agents, commands and MCP (omp ≥ 19.7.1; `/reload-plugins` before, gone since). | Yes |
 | `/retry` `/restart` `/exit` `/quit` (`/q`) | none | direct | exit/quit Y | Retry, restart the process, quit. On quit omp prints `omp --resume <uuid>` `[observed]`. | Yes |
 | `/browser` `/ssh` `/omfg` `/cleanse` | args | direct, or panel/SEL | N | Misc. | Mostly |
 
@@ -657,7 +658,7 @@ Problem: a provider whose accounts differ in which models they may use (Anthropi
 
 | omp change | Version | TeleFlock | Why |
 |---|---|---|---|
-| `/reload [tree] [keep]` replaces `/reload-plugins` (`/refresh` stays as its alias); `/wrapped [year]` | 19.7.1 | matched | Both catalogs gate them by omp version (`SINCE`); hostd refuses `/reload-plugins` from 19.7.1 (`UNTIL`: it would reach the model as a prompt). The plugins and rules reloads send `/reload keep` to a 19.7.1 session and `/reload-plugins` to an older one (`ops/mcp/reload.rs` `Reload::command`, by the version the session's bridge reports). `/mcp reload` is unchanged. `/wrapped` opens in the terminal. |
+| `/reload [tree] [keep]` replaces `/reload-plugins` (`/refresh` stays as its alias); `/wrapped [year]` | 19.7.1 | matched | Both catalogs gate them by omp version (`SINCE`); `/reload-plugins` and `/wrapped` left them with 0.10.3 (omp ≥ 19.8.4 has neither: they would reach the model as a prompt). The plugins and rules reloads send `/reload keep` to a 19.7.1 session and `/reload-plugins` to an older one (`ops/mcp/reload.rs` `Reload::command`, by the version the session's bridge reports). `/mcp reload` is unchanged. |
 | `/perf [days]`, `/precise [prompt]`, `/refresh` | 19.4.10, 19.6.0, 19.7.0 | matched | Both catalogs (`ompCommands.ts`, hostd `inject::CATALOG`), gated by omp version (`SINCE`): on an older omp the name would reach the model as a prompt. `/precise <task>` is a Dispatch first command that replaces plan mode (`sessionMode`). |
 | `/branch` and `/handoff` reworded; `/handoff --local`; `/modelpreset clear`; `/resume @agy`; `/secrets rm #<n>`; `/compact spotlight\|shake\|smolscan` | 19.4.9 – 19.6.1 | matched | Catalog descriptions, argument hints and choices; `/compact <method>` goes to omp, other text stays TeleFlock's compact focus. |
 | Precise mode (`SessionModeState.precise`, exclusive with plan, vibe, goal) | 19.6.0 | matched | Bridge `state.precise` (latest `mode_change`), replica journal, `SessionMeta.precise`; the session header's Plan chip shows "Precise on" and leaves it (`/precise`); `setPlan` refuses with a clear reason while it is on. Vibe and loop modes have no chip in TeleFlock, so none for them. |
@@ -676,3 +677,39 @@ Problem: a provider whose accounts differ in which models they may use (Anthropi
 | `@int:` replaces `@mcp:` mentions (Breaking) | 19.5.0 | not needed | TeleFlock's composer offers no `@mcp:` mentions. |
 | New settings (`task.maxIdleAgents`, `task.pendingJobs`, `wait.watchdog`, `display.stepSummaries`, `display.usage.*`, `composer.*`, `images.evictionStep`, `live.*`, `computer.*`, `providers.*`, `dev.perfSampling`, …) | 19.4.9 – 19.7.0 | by itself | Settings → omp renders every key of omp's schema. Step captions in the session tree: TreeSecrets' `getTree` labels. |
 | `ctx.startAsyncJob`, `ctx.startAgent`, `AgentProgress.currentToolCommands`, `SessionState.isRetrying`, TSP / Tern / computer use / `/live` devices, `omp spot`, `omp render-system`, RPC events | 19.4.9 – 19.7.0 | not needed | Extension, Tern, terminal or RPC surfaces TeleFlock does not drive; subagent rows keep their tool labels. |
+
+---
+
+## omp 19.7.1 – 19.8.14 (review for TeleFlock 0.10.3)
+
+`bun scripts/omp-watch.ts` 19.7.1 → 19.8.14 (installed omp 19.8.14), read in `.research/omp-src/`. Bridge changes: `docs/bridge-protocol.md` "Bridge 2.13.0"; what the transcript shows: `docs/architecture.md` §3.4 "omp 19.8's transcript additions", §3.5 "Compacting".
+
+| omp change | Version | TeleFlock | Why |
+|---|---|---|---|
+| omp's compaction divider: method, tokens before and after or freed, trigger, fallback, warning, the whole summary | 19.5 – 19.6 (missed in the last review) | matched | `CompactionItem` carries all of it (`replica/compaction.rs`), the row says it in the same words; the shake and spotlight marker is a row too. |
+| The exact method and trigger of a running compaction (a symbol on the event object) | 19.7.1 | matched | `state.compaction.mode` / `trigger` (bridge 2.13.0). omp names no method for a plain `/compact` until it is done. |
+| `/wrapped`, `omp wrapped` removed | 19.8.4 | matched | Gone from both catalogs, `/reload-plugins` with it. TeleFlock's own Flock Wrapped has nothing to do with it. |
+| `/dose`, `/text-tools`, `/usage reset <provider>/<credential>[:<credit>]`, `/prewalk` arguments, `/subagents` (alias of `/hub`), `/memory reset\|rebuild` | 19.7.1 – 19.8.13 | matched | Both catalogs, new names gated by omp version (`SINCE`). |
+| `thinkingTitles` | 19.8.9 | matched | `ThinkingItem.title`; Claude's `narration` blocks (18.12) are part of the reply now, as in omp's TUI. |
+| MCP servers over `mcp.namespaceThreshold` as one `mcp-<server>` command and an eval namespace | 19.8.2 | matched | Tool commands and `ToolItem.label` say `server/tool`; an eval cell a server failed offers the MCP fixes. |
+| `mcp://` resources | 19.4.6 | matched (label) | A `read` of one is "MCP resource". No fixes on a failed one: omp's result doesn't name the server. |
+| Background jobs an eval cell leaves running (`EvalToolDetails.backgroundJobs`; bash calls' since 19.7) | 19.8 | matched | `ToolItem.jobs`, linked to the Jobs panel. |
+| `BashToolDetails.job`, `terminalId` removed | 19.8 | not needed | `job` names the foreground run a call still waits on; nothing read `terminalId`. |
+| Eval results: `isError` for `hasError` (Breaking) | 19.8.13 | nothing to redo | The replica reads the message's own `isError`, which says the same. |
+| `CfgWriteDetails.sessionEdit`, `modelRoleStorage: session` | 19.8.7 | matched | A `cfg://` write is a setting card, "this session" for a session edit; TeleFlock's per-session roles stay the runtime layer's. |
+| Todos changed outside the `todo` tool; a `todo` call that only looks | 19.8.7 | matched | The `user_todo_edit` entry holds until the next `todo` call that changes the list. `todo_updated` is RPC's and ACP's. |
+| Usage unit `kwh`, balances without a limit, debts, windows past their limit | 19.8.9, 19.8.10 | matched | `LimitWindow.remaining`; "0.35 / 1 kWh", "$9.20 left", "$1.50 overdrawn", "107% used". |
+| New sign-ins (Neuralwatt, Sarvam, SubQ, Fireworks Nexus, Stencil's omp pass, …); `factory-droid` removed (Breaking) | 19.8.0 – 19.8.10 | matched | Names and marks in `accounts/providers.ts`, which every provider id shown goes through now (`amazon-bedrock` → Amazon Bedrock). |
+| Tool calls a model writes as text no longer run; omp asks once per model (Breaking) | 19.8.12 | matched | The consent is answered in the app through the bridge's dialog race, "Dangerously …" as the dangerous choice, "(recommended)" as ★. |
+| omp asks once when an update changed the default of a setting the user had set | 19.8.13 | matched | Its fullscreen page is offered as a question (bridge 2.13.0). |
+| `steeringTarget: aside`, asides, `/btw`'s `<inject>` | 19.8.2 – 19.8.13 | matched | "Asked aside" and "A side answer's message for the agent" (bridge 2.13.0). |
+| A stalled request is explained after a minute (`display.requestStatusDelaySeconds`) | 19.8.5 | matched | The session's strip waits a minute without a sign of life. |
+| Models that can't stop thinking offer no Off | 19.8.8 | matched | `ModelInfo.thinking` has no `off` for them (`thinking.requiresEffort` without `suppressWhenOff`). |
+| The meter counts anew after a model switch; Fast state of models that always use it; limits that fail when the auth broker does | 19.8.3 – 19.8.10 | by itself | Read from omp: its context usage, its fast state, `omp usage`'s error. |
+| 19 new settings, 4 changed | 19.8 | by itself | Settings → omp renders omp's schema. |
+| Audio attachments for more models; the whole output of a truncated `!` command kept | 19.8.0, 19.8.13 | was supported | Any file attaches by its path on the host; the log is among the session's artifacts. |
+| Automatic compaction prefers a background handoff without server compaction | 19.8.13 | was supported | A handoff beside the turns shows as such while it runs, its row after. |
+| `EditToolDetails.editedPaths`, `ReadToolDetails.readTarget`, stage and estimate of vibe workers | 19.8 | not needed | Cards read paths from the arguments and the diff; TeleFlock's subagent rows show omp's `AgentProgress`, which vibe workers don't use. |
+| Collab guests run no turns of their own; `set_host_tools` refuses `mcp__` names; `pi-utils` exports moved (Breaking) | 19.8.7, 19.8.13 | not needed | tf-hostd's guest never ran one, its tools are `teleflock_*`, and no extension of TeleFlock imports those names. |
+| Extension API for model providers (`supportsCatalogRule`, `optionalRules`, `sideTurnCache`, `omitMaxOutputTokens`) | 19.8.11 – 19.8.13 | not needed | TeleFlock's extensions register no provider. |
+| RPC, ACP and Tern (`/loop`, `/plan on`, `/goal` over RPC, `dictation_levels`, `<omp-tool-view>`, agent cursors, link schemes), `/live` on Stencil, OpenTelemetry, `omp plugin doctor`, Nix, `--resume-prefix` | 19.8 | not needed | Surfaces TeleFlock doesn't drive, or omp's own terminal. |

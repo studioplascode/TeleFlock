@@ -48,12 +48,20 @@ function isBoundary(t: string, i: number): boolean {
   return p === " " || p === "/" || p === "-" || p === "_" || p === "." || p === ":" || p === "·";
 }
 
-/** Best score of a query over a title plus extra keywords (keywords weigh slightly less). */
+/** The least a title scores with a word that starts with the query: its keywords, or another's, stay below. */
+export const NAMED = 550;
+
+/** What a keyword's match counts: less than the title's own, and never as much as `NAMED`. */
+function keywordScore(s: number): number {
+  return s <= 500 ? s * 0.9 : 450 + (s - 500) * 0.19;
+}
+
+/** Best score of a query over a title plus extra keywords. */
 export function rankItem(query: string, title: string, keywords: readonly string[] = []): number | null {
   let best = fuzzyScore(query, title);
   for (const k of keywords) {
     const s = fuzzyScore(query, k);
-    if (s !== null && (best === null || s * 0.9 > best)) best = s * 0.9;
+    if (s !== null) best = Math.max(best ?? 0, keywordScore(s));
   }
   // multi-word queries: every word must match somewhere
   const words = query.trim().split(/\s+/);

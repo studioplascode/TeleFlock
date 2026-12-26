@@ -5,6 +5,7 @@ import {
   Bell,
   BellOff,
   Bot,
+  Check,
   CornerDownLeft,
   FolderGit2,
   FolderOpen,
@@ -44,15 +45,18 @@ import {
   spring,
   StatusOrb,
   toast,
+  useMediaQuery,
   useMotionPreference,
 } from "@/design";
 import {
   agentKey,
   core,
   getAgentViews,
+  getBeat,
   getHostStates,
   getWorkspacesSnapshot,
   navigate,
+  useAgent,
   useHosts,
   useRoute,
   useSettings,
@@ -62,6 +66,7 @@ import {
 } from "@/core";
 import type { AgentNote, MotionPref, ThinkingLevel } from "@/core/gen";
 import { noteFound, noteLine } from "@/core/notes";
+import { providerName } from "@/features/accounts/providers";
 import { archiveWithUndo, openAnswerHud, openTerminal, setArchived, setMuted } from "@/features/board/agentActions";
 import { openQueueAll } from "@/features/board/QueueAllDialog";
 import { openChat } from "@/features/dispatch/openChat";
@@ -78,12 +83,12 @@ import { COLUMN_STATUS, PHASE_STATUS } from "@/features/shell/status";
 import { ACTIONS, type ActionDef, type ViewDef, VIEWS } from "@/features/shell/vocab";
 import { paneDetail, paneName } from "@/features/terminal/panes";
 import { openWhatsNew } from "@/features/updates/releaseNotes";
+import { fetchModels, useModels } from "@/features/session/header/useModels";
 import { retryTurn } from "@/features/session/resume/actions";
 import { f5Offer } from "@/features/session/resume/words";
 import { stopTurn } from "@/features/session/stop";
 import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
-import { useHostQuery } from "@/features/workspace/shared/useHostQuery";
-import { rankItem } from "./fuzzy";
+import { NAMED, rankItem } from "./fuzzy";
 import { type PaletteCommand, useContributed, useRecents } from "./registry";
 import { hostCall, type PalettePage, sessionCommands } from "./sessionCommands";
 import { runPick, SessionsGroup, usePaletteSessions } from "./SessionHits";
@@ -109,7 +114,9 @@ interface Entry {
   page?: PalettePage;
 }
 
-const GROUP_ORDER = ["Recent", "This session", "Actions", "Views", "Agents", "Workspaces", "Shells", "Hosts", "Contributed"];
+/** The commands for the agent on screen; the heading names it. */
+const SESSION_GROUP = "This session";
+const GROUP_ORDER = ["Recent", SESSION_GROUP, "Actions", "Views", "Agents", "Workspaces", "Shells", "Hosts", "Contributed"];
 const THINKING: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 const MAX_RESULTS = 60;
 /** A note with the query's words ranks as a keyword that holds them (`fuzzy.ts`). */
@@ -128,8 +135,8 @@ function noteEntry(a: AgentView, id: string, group: string): Entry {
   };
 }
 
-/** Build the full entry list once per open (agents/workspaces are a snapshot taken on open). */
-function useEntries(device: SettingsDevice): Entry[] {
+/** Build the full entry list once per open (agents/workspaces are a snapshot taken on open), and the name of the agent `SESSION_GROUP` is about. */
+function useEntries(device: SettingsDevice): { entries: Entry[]; session?: string } {
   const ui = useUi();
   const route = useRoute();
   const { profiles, status, setFilter } = useHosts();
@@ -140,43 +147,46 @@ function useEntries(device: SettingsDevice): Entry[] {
   const [workspaces] = useState(getWorkspacesSnapshot);
   const [noteHosts] = useState(() => new Set(Object.entries(getHostStates()).flatMap(([id, h]) => (h.info.agentNotes ? [id] : []))));
 
-  const ctxKey = route.name === "agent" ? agentKey(route.hostId, route.agentId) : ui.selectedKey;
-  const ctxAgent = ctxKey ? agents.find((a) => a.key === ctxKey) : undefined;
+  const byKey = (key: string | null) => agents.find((a) => a.key === key);
+  const selected = byKey(ui.selectedKey);
+  // The session or terminal on screen, or the board's selected card. Elsewhere that card is out of sight, and what is done to it would be too.
+  const ctxAgent = route.name === "board" ? selected : (route.name === "agent" || route.name === "terminal") && route.agentId ? byKey(agentKey(route.hostId, route.agentId)) : undefined;
+  const [lastEventAt] = useState(() => ctxAgent && getBeat(ctxAgent.key)?.lastEventAt);
   const hostName = (id: string) => profiles.find((p) => p.id === id)?.name ?? id;
   const firstOnline = profiles.find((p) => status[p.id]?.phase === "online")?.id;
-  const defaultHost = ctxAgent?.hostId ?? firstOnline;
+  const defaultHost = ("hostId" in route ? route.hostId : selected?.hostId) ?? firstOnline;
 
   const entries: Entry[] = [];
 
   if (ctxAgent) {
     const name = ctxAgent.name;
     for (const c of sessionCommands(ctxAgent.hostId, ctxAgent)) {
-      entries.push({ id: `session:${c.id}`, title: c.title, group: "This session", keywords: [...c.keywords, name], icon: c.icon, hint: c.hint, run: c.run, page: c.page });
+      entries.push({ id: `session:${c.id}`, title: c.title, group: SESSION_GROUP, keywords: [...c.keywords, name], icon: c.icon, hint: c.hint, run: c.run, page: c.page });
     }
     if (ctxAgent.column === "needs") {
-      entries.push({ id: "session:answer", title: `${ACTIONS.answer.label} ${name}`, group: "This session", keywords: ["answer", "question", "reply", "approve"], icon: <MessageSquareReply />, hint: ACTIONS.answer.description, run: () => openAnswerHud(ctxAgent.key) });
+      entries.push({ id: "session:answer", title: `${ACTIONS.answer.label} ${name}`, group: SESSION_GROUP, keywords: ["answer", "question", "reply", "approve"], icon: <MessageSquareReply />, hint: ACTIONS.answer.description, run: () => openAnswerHud(ctxAgent.key) });
     }
     if (ctxAgent.column === "running") {
-      entries.push({ id: "session:stop", title: ACTIONS.stopTurn.label, group: "This session", keywords: ["stop", "interrupt", "cancel", "esc", name], icon: <Square />, hint: ACTIONS.stopTurn.description, run: () => stopTurn(ctxAgent.key) });
+      entries.push({ id: "session:stop", title: ACTIONS.stopTurn.label, group: SESSION_GROUP, keywords: ["stop", "interrupt", "cancel", "esc", name], icon: <Square />, hint: ACTIONS.stopTurn.description, run: () => stopTurn(ctxAgent.key) });
     }
     // omp's F5: resume a stopped turn, or restart a request the provider sends nothing on.
-    const f5 = f5Offer(ctxAgent, Date.now());
+    const f5 = f5Offer(ctxAgent, lastEventAt, Date.now());
     if (f5) {
       const def = f5 === "resume" ? ACTIONS.resumeTurn : ACTIONS.restartRequest;
-      entries.push({ id: "session:resume", title: `${def.label} ${name}`, group: "This session", keywords: ["resume", "retry", "f5", "restart", "stalled", name], icon: <RotateCw />, shortcut: def.shortcut, hint: def.description, run: () => retryTurn(ctxAgent.key) });
+      entries.push({ id: "session:resume", title: `${def.label} ${name}`, group: SESSION_GROUP, keywords: ["resume", "retry", "f5", "restart", "stalled", name], icon: <RotateCw />, shortcut: def.shortcut, hint: def.description, run: () => retryTurn(ctxAgent.key) });
     }
     if (lastMessageOffer(ctxAgent)) {
-      entries.push({ id: "session:undo-message", title: ACTIONS.undoMessage.label, group: "This session", keywords: ["undo", "message", "take back", "remove", "delete", "unsend", name], icon: <Undo2 />, hint: ACTIONS.undoMessage.description, run: () => undoLastMessage(ctxAgent.key) });
+      entries.push({ id: "session:undo-message", title: ACTIONS.undoMessage.label, group: SESSION_GROUP, keywords: ["undo", "message", "take back", "remove", "delete", "unsend", name], icon: <Undo2 />, hint: ACTIONS.undoMessage.description, run: () => undoLastMessage(ctxAgent.key) });
     }
-    if (noteHosts.has(ctxAgent.hostId)) entries.push(noteEntry(ctxAgent, "session:note", "This session"));
+    if (noteHosts.has(ctxAgent.hostId)) entries.push(noteEntry(ctxAgent, "session:note", SESSION_GROUP));
     const muted = (settings.mutedAgents ?? []).includes(ctxAgent.key);
     const muteDef = muted ? ACTIONS.unmute : ACTIONS.mute;
-    entries.push({ id: "session:mute", title: muteDef.label, group: "This session", keywords: ["mute", "unmute", "silence", "quiet", "notifications", name], icon: muted ? <Bell /> : <BellOff />, hint: muteDef.description, run: () => setMuted([ctxAgent.key], !muted) });
+    entries.push({ id: "session:mute", title: muteDef.label, group: SESSION_GROUP, keywords: ["mute", "unmute", "silence", "quiet", "notifications", name], icon: muted ? <Bell /> : <BellOff />, hint: muteDef.description, run: () => setMuted([ctxAgent.key], !muted) });
     entries.push(
       {
         id: "session:terminal",
         title: `${ACTIONS.terminal.label}: ${name}`,
-        group: "This session",
+        group: SESSION_GROUP,
         keywords: ["terminal", "pane", "tty"],
         icon: <SquareTerminal />,
         shortcut: ACTIONS.terminal.shortcut,
@@ -188,7 +198,7 @@ function useEntries(device: SettingsDevice): Entry[] {
         ? {
             id: "session:reopen",
             title: `${ACTIONS.reopen.label} ${name}`,
-            group: "This session",
+            group: SESSION_GROUP,
             keywords: ["unarchive", "reopen", "restore"],
             icon: <ArchiveRestore />,
             hint: ACTIONS.reopen.description,
@@ -197,7 +207,7 @@ function useEntries(device: SettingsDevice): Entry[] {
         : {
             id: "session:mark-done",
             title: `${ACTIONS.markDone.label}: ${name}`,
-            group: "This session",
+            group: SESSION_GROUP,
             keywords: ["archive", "done", "hide", "finish"],
             icon: <Archive />,
             hint: ACTIONS.markDone.description,
@@ -358,7 +368,7 @@ function useEntries(device: SettingsDevice): Entry[] {
     }
   }
   entries.push(...settingCommands(device));
-  return entries;
+  return { entries, session: ctxAgent?.name };
 }
 
 /**
@@ -389,8 +399,8 @@ function arrange(entries: Entry[], query: string, recents: string[], device: Set
   for (const e of entries) {
     if ((e.only && !e.only.test(q)) || (e.setting && !settings.has(e.setting))) continue;
     const found = Math.max(rankItem(q, e.title, e.keywords) ?? 0, noteFound(e.note, q) ? NOTE_RANK : 0);
-    // A setting comes after whatever can be done or opened here that has the words, and before what only has the letters.
-    const s = e.setting ? Math.min(Math.max(found, NOTE_RANK), SECTION_RANK) : found;
+    // A setting comes after whatever can be done or opened here that has the words, and before what only has the letters. One the words name comes right after the commands they name.
+    const s = e.setting ? Math.min(Math.max(found, NOTE_RANK), found < NAMED ? SECTION_RANK : NAMED - 1) : found;
     if (s === 0) continue;
     // recently used entries float up a little
     const r = recents.indexOf(e.id);
@@ -407,14 +417,31 @@ function arrange(entries: Entry[], query: string, recents: string[], device: Set
   return [...groups.entries()].sort((a, b) => b[1].best - a[1].best).map(([g, v]) => [g, v.list, v.best]);
 }
 
+/** The rows of a page of choices, the one that is set now on top until something is typed: a second Enter changes nothing. */
+function setFirst<T>(rows: readonly T[], query: string, isSet: (row: T) => boolean): readonly T[] {
+  return query.trim() ? rows : [...rows.filter(isSet), ...rows.filter((r) => !isSet(r))];
+}
+
+/** A choice on a page, marked when it is the one set now (as the session header's menus do). */
+function ChoiceItem({ value, current, icon, onSelect, children }: { value: string; current: boolean; icon: ReactNode; onSelect(): void; children: ReactNode }) {
+  return (
+    <CommandItem value={value} icon={current ? <Check className="text-accent-hi" /> : icon} aria-current={current || undefined} onSelect={onSelect}>
+      {children}
+      {current && <span className="ml-2 rounded-full bg-accent/20 px-1.5 text-[9.5px] font-bold tracking-wider text-accent-hi uppercase">current</span>}
+    </CommandItem>
+  );
+}
+
 function ModelPage({ hostId, agentId, query, done }: { hostId: string; agentId: string; query: string; done: () => void }) {
-  const catalog = useHostQuery(hostId, "host.models", {}, { keep: true });
-  if (!catalog.data) {
-    return catalog.error ? (
+  const { catalog, error } = useModels(hostId);
+  const model = useAgent(agentKey(hostId, agentId))?.omp?.model;
+  const current = model && `${model.provider}/${model.id}`;
+  if (!catalog) {
+    return error ? (
       <CommandGroup heading="Models">
-        <CommandItem value="retry" icon={<RotateCw />} onSelect={catalog.reload}>
+        <CommandItem value="retry" icon={<RotateCw />} onSelect={() => void fetchModels(hostId).catch(() => undefined)}>
           Couldn't load the models: retry
-          <span className="ml-2 text-xs font-medium text-mute-2">{catalog.error.message}</span>
+          <span className="ml-2 text-xs font-medium text-mute-2">{error}</span>
         </CommandItem>
       </CommandGroup>
     ) : (
@@ -423,17 +450,18 @@ function ModelPage({ hostId, agentId, query, done }: { hostId: string; agentId: 
       </div>
     );
   }
-  const ranked = catalog.data.models
-    .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider }))
+  const ranked = catalog.models
+    .map((m) => ({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) }))
     .map((m) => ({ m, s: rankItem(query, m.label, [m.value, m.hint]) }))
     .filter((x) => x.s !== null)
     .sort((a, b) => (b.s ?? 0) - (a.s ?? 0));
   return (
     <CommandGroup heading="Models">
-      {ranked.map(({ m }) => (
-        <CommandItem
+      {setFirst(ranked, query, ({ m }) => m.value === current).map(({ m }) => (
+        <ChoiceItem
           key={m.value}
           value={m.value}
+          current={m.value === current}
           icon={<Bot />}
           onSelect={() => {
             done();
@@ -441,19 +469,22 @@ function ModelPage({ hostId, agentId, query, done }: { hostId: string; agentId: 
           }}
         >
           {m.label} <span className="ml-1 text-xs text-mute-2">{m.hint}</span>
-        </CommandItem>
+        </ChoiceItem>
       ))}
     </CommandGroup>
   );
 }
 
 function ThinkingPage({ hostId, agentId, query, done }: { hostId: string; agentId: string; query: string; done: () => void }) {
+  const current = useAgent(agentKey(hostId, agentId))?.omp?.thinking;
+  const levels = THINKING.filter((t) => rankItem(query, t) !== null);
   return (
     <CommandGroup heading="Thinking level">
-      {THINKING.filter((t) => rankItem(query, t) !== null).map((level) => (
-        <CommandItem
+      {setFirst(levels, query, (t) => t === current).map((level) => (
+        <ChoiceItem
           key={level}
           value={level}
+          current={level === current}
           icon={<Sparkles />}
           onSelect={() => {
             done();
@@ -461,36 +492,66 @@ function ThinkingPage({ hostId, agentId, query, done }: { hostId: string; agentI
           }}
         >
           {level}
-        </CommandItem>
+        </ChoiceItem>
       ))}
     </CommandGroup>
   );
 }
 
+/** Where the palette is: in the list of everything, or in the page a command opened, and what is typed there. */
+interface Place {
+  page: PalettePage | null;
+  query: string;
+}
+const START: Place = { page: null, query: "" };
+
 /**
  * The command palette (Ctrl+K): ranked fuzzy search over agents, workspaces, shells (existing panes), hosts, views and
- * actions; slash commands for the current session with argument pages; recents first. From two characters on, the
- * sessions of every connected host too (their session indexes, `./SessionHits`), as a Sessions group ranked among the
- * others.
+ * actions; commands for the session on screen with argument pages (Esc goes back from one); recents first. From two
+ * characters on, the sessions of every connected host too (their session indexes, `./SessionHits`), as a Sessions group
+ * ranked among the others.
  */
 export function CommandPalette() {
   const { paletteOpen, setPalette } = useUi();
+  const [open, setOpen] = useState(paletteOpen);
+  const [place, setPlace] = useState(START);
+  const [selected, select] = useState("");
+  const go = (to: Place) => {
+    setPlace(to);
+    // Another list starts on its first row.
+    if (to.page !== place.page) select("");
+  };
+  // Every time it opens it starts anew.
+  if (open !== paletteOpen) {
+    setOpen(paletteOpen);
+    setPlace(START);
+    select("");
+  }
   return (
-    <CommandDialog open={paletteOpen} onOpenChange={setPalette} commandProps={{ shouldFilter: false, loop: true }}>
-      {paletteOpen && <PaletteBody close={() => setPalette(false)} />}
+    <CommandDialog
+      open={paletteOpen}
+      onOpenChange={setPalette}
+      commandProps={{ shouldFilter: false, loop: true, value: selected, onValueChange: select }}
+      onEscapeKeyDown={(e) => {
+        if (!place.page) return;
+        e.preventDefault();
+        go(START);
+      }}
+    >
+      {paletteOpen && <PaletteBody place={place} go={go} close={() => setPalette(false)} />}
     </CommandDialog>
   );
 }
 
-function PaletteBody({ close }: { close: () => void }) {
+function PaletteBody({ place: { page, query }, go, close }: { place: Place; go(to: Place): void; close(): void }) {
   const device = useSettingsDevice();
-  const entries = useEntries(device);
+  const { entries, session } = useEntries(device);
   const recents = useRecents((s) => s.ids);
   const pushRecent = useRecents((s) => s.push);
-  const [query, setQuery] = useState("");
-  const [page, setPage] = useState<PalettePage | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const sessionHosts = usePaletteSessions(page ? "" : query);
+  // On a touch screen (More's Search) the list first; the keyboard comes up once the field is tapped.
+  const touch = useMediaQuery("(pointer: coarse)");
 
   // cmdk scrolls the newly selected first result into view before React re-orders the ranked list,
   // which left the list scrolled deep into the old order with the top match out of sight.
@@ -502,18 +563,12 @@ function PaletteBody({ close }: { close: () => void }) {
   const choose = (e: Entry) => {
     pushRecent(e.id);
     if (e.page) {
-      setPage(e.page);
-      setQuery("");
+      go({ page: e.page, query: "" });
       return;
     }
     close();
     const r = e.run?.();
     if (r instanceof Promise) r.catch((err: unknown) => toast({ title: `${e.title} failed`, description: String(err), status: "error" }));
-  };
-
-  const back = () => {
-    setPage(null);
-    setQuery("");
   };
 
   const placeholder = page
@@ -540,30 +595,22 @@ function PaletteBody({ close }: { close: () => void }) {
   return (
     <>
       <CommandInput
+        autoFocus={!touch}
         value={query}
-        onValueChange={setQuery}
+        onValueChange={(typed) => go({ page, query: typed })}
         placeholder={placeholder}
         onKeyDown={(e) => {
-          if (page && e.key === "Backspace" && query === "") {
-            e.preventDefault();
-            back();
-          }
-          if (page && e.key === "Escape") {
-            e.preventDefault();
-            e.stopPropagation();
-            back();
-          }
+          if (!page || e.key !== "Backspace" || query !== "") return;
+          e.preventDefault();
+          go(START);
         }}
       />
       {page && (
         <motion.div initial={{ opacity: 0, y: -4 }} animate={{ opacity: 1, y: 0 }} transition={spring.snappy} className="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-mute">
-          <button type="button" onClick={back} className="inline-flex items-center gap-1 rounded-xs font-bold text-ink-2 focus-ring hover:text-ink">
+          <button type="button" onClick={() => go(START)} className="inline-flex items-center gap-1 rounded-xs font-bold text-ink-2 focus-ring hover:text-ink">
             <ArrowLeft className="size-3.5" /> Back
           </button>
           <span className="kicker">{page.kind === "text" ? page.title : page.kind === "model" ? "Switch model" : "Thinking"}</span>
-          <span className="ml-auto flex items-center gap-1">
-            <Kbd>⌫</Kbd> to go back
-          </span>
         </motion.div>
       )}
       <CommandList ref={listRef}>
@@ -590,7 +637,7 @@ function PaletteBody({ close }: { close: () => void }) {
             {groups.map(([group, list], i) => (
               <Fragment key={group}>
                 {i === sessionsAt && sessionsGroup}
-                <CommandGroup heading={group}>
+                <CommandGroup heading={group === SESSION_GROUP && session ? `${group} · ${session}` : group}>
                   {list.map((e) => (
                     <CommandItem key={`${group}:${e.id}`} value={`${group}:${e.id}`} icon={e.icon} shortcut={e.shortcut} onSelect={() => choose(e)}>
                       {e.title}
@@ -613,7 +660,7 @@ function PaletteBody({ close }: { close: () => void }) {
           <Kbd>↵</Kbd> run
         </span>
         <span className="flex items-center gap-1">
-          <Kbd>Esc</Kbd> close
+          <Kbd>Esc</Kbd> {page ? "back" : "close"}
         </span>
         <span className="ml-auto">fuzzy · recents first</span>
       </div>

@@ -37,7 +37,7 @@ describe("bulkActions", () => {
   const running: BulkAgent = { key: "running", column: "running", omp: { ...live, retryable: true } };
   const asking: BulkAgent = { key: "asking", column: "needs", needs: { kind: "question" }, omp: { ...live, retryable: true } };
   const done: BulkAgent = { key: "done", column: "done", omp: live };
-  const rows = (agents: BulkAgent[], muted: string[] = [], notable: string[] = []) => bulkActions(agents, muted, 0, notable).map((a) => [a.label, a.keys]);
+  const rows = (agents: BulkAgent[], muted: string[] = [], notable: string[] = []) => bulkActions(agents, muted, notable).map((a) => [a.label, a.keys]);
 
   test("each action takes its own agents and says how many inside the phrase", () => {
     expect(rows([review, running, asking, done, stopped])).toEqual([

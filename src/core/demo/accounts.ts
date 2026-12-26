@@ -1,5 +1,5 @@
 /**
- * Demo `accounts.*`: omp's login providers (18.13's `/login` list), the credentials the demo host
+ * Demo `accounts.*`: omp's login providers (19.8.14's `/login` list), the credentials the demo host
  * stores (the accounts `host.limits` reports, an API key, an expired login) and scripted links
  * through the demo `auth.*` flows (`./auth`) on the providers' real sign-in hosts. Links, unlinks
  * and the preferred account change what `host.limits` reports too, so Usage and Accounts agree:
@@ -11,60 +11,115 @@ import { apiError } from "../errors";
 import type { DemoAuthFlows, DemoAuthScript } from "./auth";
 import { demoLimits, demoLinkedReport } from "./limits";
 
-/** `omp auth-broker list --json` of omp 18.13.3 (its `/login` order). */
+/** `omp auth-broker list --json` of omp 19.8.14 (its `/login` order). */
 export const DEMO_LOGIN_PROVIDERS: LoginProvider[] = (
   [
+    ["stencil", "Stencil"],
+    ["google-ai-ultra", "Sign in with Google (AI Ultra)"],
+    ["google", "Gemini API key"],
     ["openai-codex", "ChatGPT Plus/Pro (Codex Subscription)"],
+    ["openai-codex-device", "ChatGPT Plus/Pro (Codex, headless/device)"],
     ["anthropic", "Anthropic (Claude Pro/Max)"],
-    ["zai", "Z.AI (GLM Coding Plan)"],
+    ["anthropic-long-lived", "Anthropic (Claude Pro/Max, 1-year token)"],
+    ["zai", "Z.AI (GLM Coding Plan · API key)"],
     ["zai-coding-plan", "Z.AI (GLM Coding Plan · Sign in)"],
-    ["kimi-code", "Kimi Code"],
+    ["zhipu-coding-plan", "Zhipu Coding Plan (智谱)"],
+    ["kimi-code-global", "Kimi Code (Global)"],
+    ["kimi-code", "Kimi Code (China)"],
+    ["moonshot", "Moonshot (Kimi API)"],
     ["openrouter", "OpenRouter"],
     ["github-copilot", "GitHub Copilot"],
     ["cursor", "Cursor (Claude, GPT, etc.)"],
     ["devin", "Devin"],
-    ["google-antigravity", "Google Antigravity (Gemini, Claude, GPT-OSS)"],
-    ["google-gemini-cli", "Google Cloud Code Assist (Gemini CLI)"],
-    ["openai-codex-device", "ChatGPT Plus/Pro (Codex, headless/device)"],
+    ["devin-cli", "Devin (adopt CLI credentials)"],
+    ["devin-windsurf", "Devin (Windsurf Enterprise)"],
+    ["antigravity-cli", "Antigravity CLI (Gemini, Claude, GPT-OSS) (at your own risk)"],
     ["xai", "xAI API"],
     ["xai-oauth", "xAI Grok OAuth (SuperGrok or X Premium+)"],
+    ["kiro", "Kiro"],
     ["gitlab-duo", "GitLab Duo Non-Agentic"],
     ["gitlab-duo-agent", "GitLab Duo Agent"],
     ["alibaba-coding-plan", "Alibaba Coding Plan"],
     ["alibaba-token-plan", "QwenCloud Token Plan"],
-    ["zhipu-coding-plan", "Zhipu Coding Plan (智谱)"],
     ["qwen-portal", "Qwen Portal"],
+    ["aiand", "ai&"],
+    ["abliteration", "Abliteration"],
+    ["arkanecloud", "ArkaneCloud"],
+    ["neuralwatt", "Neuralwatt"],
+    ["refuseless", "Refuseless"],
+    ["umans", "Umans AI"],
+    ["sakana", "Sakana AI"],
+    ["sambanova", "SambaNova"],
     ["minimax-code", "MiniMax Token Plan (International)"],
     ["minimax-code-cn", "MiniMax Token Plan (China)"],
     ["xiaomi", "Xiaomi MiMo"],
+    ["xiaomi-token-plan-sgp", "Xiaomi Token Plan (Singapore)"],
+    ["xiaomi-token-plan-ams", "Xiaomi Token Plan (Europe)"],
+    ["xiaomi-token-plan-cn", "Xiaomi Token Plan (China)"],
     ["firepass", "Fire Pass (Fireworks subscription)"],
-    ["cline-pass", "ClinePass"],
-    ["factory-droid", "Factory Droid"],
-    ["deepseek", "DeepSeek"],
-    ["muse-code", "Muse Code (Subscription)"],
-    ["moonshot", "Moonshot (Kimi API)"],
-    ["cerebras", "Cerebras"],
     ["fireworks", "Fireworks"],
+    ["fireworks-nexus", "Fireworks Nexus (Pro, Team, Ultra or Enterprise)"],
+    ["cline-pass", "ClinePass"],
+    ["commandcode", "Command Code"],
+    ["charm-hyper", "Charm Hyper"],
+    ["deepseek", "DeepSeek"],
+    ["stepfun", "StepFun"],
+    ["muse-code", "Muse Code (Subscription)"],
+    ["meta", "Meta Model API"],
+    ["inception", "Inception"],
+    ["cerebras", "Cerebras"],
+    ["chutes", "Chutes"],
+    ["baseten", "Baseten"],
+    ["helmcode", "Helmcode"],
     ["together", "Together"],
     ["nvidia", "NVIDIA"],
+    ["novita", "Novita"],
     ["deepinfra", "DeepInfra"],
     ["huggingface", "Hugging Face Inference"],
     ["perplexity", "Perplexity (Pro/Max)"],
+    ["modal", "Modal"],
+    ["qianfan", "Qianfan"],
     ["venice", "Venice"],
+    ["siliconflow", "SiliconFlow (Global)"],
+    ["siliconflow-cn", "SiliconFlow (China)"],
+    ["synthetic", "Synthetic"],
+    ["nanogpt", "NanoGPT"],
+    ["wafer-serverless", "Wafer Serverless (pay-as-you-go)"],
+    ["coreweave", "CoreWeave Serverless Inference"],
     ["vercel-ai-gateway", "Vercel AI Gateway"],
     ["cloudflare-ai-gateway", "Cloudflare AI Gateway"],
     ["cloudflare-workers-ai", "Cloudflare Workers AI"],
     ["snowflake", "Snowflake Cortex"],
     ["litellm", "LiteLLM"],
+    ["bifrost", "Bifrost"],
     ["kilo", "Kilo Gateway"],
-    ["opencode-zen", "OpenCode Zen"],
+    ["zenmux", "ZenMux"],
+    ["opencode-zen", "OpenCode Console"],
     ["opencode-go", "OpenCode Go"],
     ["tavily", "Tavily"],
+    ["kagi", "Kagi"],
     ["exa", "Exa"],
+    ["parallel", "Parallel"],
+    ["typesafe", "TypeSafe"],
+    ["liquid", "Liquid AI"],
+    ["nace", "Nace"],
+    ["subq", "SubQ"],
     ["ollama", "Ollama (Local OpenAI-compatible)"],
     ["ollama-cloud", "Ollama Cloud"],
     ["lm-studio", "LM Studio (Local OpenAI-compatible)"],
+    ["llama.cpp", "llama.cpp (Local OpenAI-compatible)"],
     ["vllm", "vLLM (Local OpenAI-compatible)"],
+    ["gmi-cloud", "GMI Cloud"],
+    ["singularityapi-dev", "SingularityAPI"],
+    ["singularityapi-tech", "SingularityAPI Lanes"],
+    ["coralbricks", "CoralBricks"],
+    ["coralbricks-subscription", "CoralBricks Subscription"],
+    ["modular", "Modular"],
+    ["mistral", "Mistral"],
+    ["scaleway", "Scaleway"],
+    ["otari", "Otari"],
+    ["verda", "Verda"],
+    ["sarvam", "Sarvam"],
   ] as const
 ).map(([id, name]) => ({ id, name }));
 
@@ -74,8 +129,7 @@ const BROWSER: Record<string, [port: number, path: string, page: string]> = {
   anthropic: [54545, "/callback", "https://claude.ai/oauth/authorize"],
   openrouter: [54549, "/callback", "https://openrouter.ai/auth"],
   devin: [59653, "/callback", "https://app.devin.ai/oauth/authorize"],
-  "google-antigravity": [51121, "/oauth-callback", "https://accounts.google.com/o/oauth2/v2/auth"],
-  "google-gemini-cli": [8085, "/oauth2callback", "https://accounts.google.com/o/oauth2/v2/auth"],
+  "google-ai-ultra": [49713, "/", "https://accounts.google.com/o/oauth2/v2/auth"],
   "gitlab-duo": [8080, "/callback", "https://gitlab.com/oauth/authorize"],
 };
 /** Device-code logins: the page the code is entered on (Cursor's asks for no code). */
@@ -84,7 +138,7 @@ const DEVICE: Record<string, string> = {
   "github-copilot": "https://github.com/login/device",
   "kimi-code": "https://www.kimi.com/code/device",
   "xai-oauth": "https://auth.x.ai/device",
-  "factory-droid": "https://app.factory.ai/device",
+  kiro: "https://view.awsapps.com/start/#/device",
   kilo: "https://app.kilo.ai/device",
   cursor: "https://cursor.com/loginDeepControl",
 };
@@ -176,6 +230,9 @@ export class DemoAccounts {
       if (!c.disabled) accounts.push(demoLinkedReport(this.host.id, now, c));
       else if (withDisabled) accounts.push({ key: keyOf(c), provider: c.provider, label: c.label, org: c.org, windows: [], notes: [], error: `Disabled by omp: ${c.disabled}`, disabled: true });
     }
+    // Neuralwatt meters its API keys; omp's report of one names no account, so tf-hostd's has the provider's id for a name.
+    const metered = this.creds.find((c) => c.provider === "neuralwatt" && !c.disabled);
+    if (metered) accounts.push({ ...demoLinkedReport(this.host.id, now, metered), key: "neuralwatt|#0", label: metered.provider });
     // A session stays on its account while that one works; the preferred account is tried first
     // only for sessions that start later (and for those whose account was unlinked or expired).
     const first = !this.seeded;

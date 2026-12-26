@@ -45,7 +45,6 @@ import {
   Dialog,
   DialogClose,
   DialogContent,
-  DialogTrigger,
   DropdownMenu,
   DropdownMenuCheckboxItem,
   DropdownMenuContent,
@@ -306,18 +305,17 @@ export function FormsSection() {
 }
 
 export function OverlaysSection() {
+  const [dialog, setDialog] = useState(false);
   const [sheet, setSheet] = useState(false);
   const [palette, setPalette] = useState(false);
   return (
     <Section id="overlays" kicker="10 · Overlays" title="Dialog, sheet, popover, menus, palette, toasts">
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         <Demo label="Dialog (backdrop blur)">
-          <Dialog>
-            <DialogTrigger asChild>
-              <Button variant="primary" icon={<GitFork />}>
-                New worktree…
-              </Button>
-            </DialogTrigger>
+          <Button variant="primary" icon={<GitFork />} onClick={() => setDialog(true)}>
+            New worktree…
+          </Button>
+          <Dialog open={dialog} onOpenChange={setDialog}>
             <DialogContent
               icon={<GitFork />}
               title="New worktree"
@@ -447,7 +445,7 @@ export function OverlaysSection() {
             Search
           </Button>
           <CommandDialog open={palette} onOpenChange={setPalette}>
-            <CommandInput placeholder="Search agents, run a command…" />
+            <CommandInput autoFocus placeholder="Search agents, run a command…" />
             <CommandList>
               <CommandEmpty>No results.</CommandEmpty>
               <CommandGroup heading="Agents">

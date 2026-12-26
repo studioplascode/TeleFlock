@@ -43,14 +43,16 @@ headRef?: string, baseRef?: string,
 crossRepo: boolean, 
 /**
  * Its head's checks (GitLab: its head pipeline's jobs). Absent: none, or not read
- * (a GitLab merge request without `detail`).
+ * (`detailed`).
  */
 checks?: ChecksSummary, 
 /**
- * Absent: no review asked for or given yet, or not read (GitLab without `detail`).
+ * Absent: no review asked for or given yet, or not read (`detailed`).
  */
 review?: ForgeReview, 
 /**
- * Checks and review were read (always on GitHub; on GitLab with `detail`).
+ * Everything its hover card shows was read: the description's start, a pull or merge
+ * request's checks and review. Not so in GitHub's rows of `forge.items` (hosts ≥ 0.10.3)
+ * and for a GitLab merge request without `detail`.
  */
 detailed: boolean, };

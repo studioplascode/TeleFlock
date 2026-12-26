@@ -4,19 +4,22 @@
  */
 
 // tokens & helpers
-export { STATUS, STATUSES, MOBILE_MAX_WIDTH, radius, z } from "./tokens";
+export { STATUS, STATUSES, radius, z } from "./tokens";
 export type { Status, StatusMeta } from "./tokens";
 export { cn } from "./lib/cn";
 export { useNow, onFrame } from "./lib/clock";
 export type { FrameCallback } from "./lib/clock";
-export { useMediaQuery, useIsMobile, useFinePointer, useInView, useMinWidth, useIdleReady, useStepFit, type FitMeasure, readableText, readableWidth } from "./lib/hooks";
+export { useMediaQuery, useIsMobile, useSideways, useFinePointer, useInView, useMinWidth, useIdleReady, useStepFit, useWindowEvent, type FitMeasure, readableText, readableWidth } from "./lib/hooks";
+export { watchNear } from "./lib/inView";
 export { textZoom, unzoomed, useTextZoom } from "./lib/textZoom";
+export { openDialogs, useDialogFocus, useFocusReturn } from "./lib/focus";
+export { ownPress } from "./lib/keys";
 export { scrolledSideways, startsSwipe } from "./lib/sideways";
-export { isTauri, isAndroid, isWindows, onPhone, hasCustomWindowChrome } from "./lib/platform";
+export { isTauri, isAndroid, isWindows, onPhone, phoneLayout, hasCustomWindowChrome } from "./lib/platform";
 export { saveBlob, savesThroughDialog } from "./lib/download";
 export { isWindowActive, isWindowVisible, onWindowActive, onWindowVisible, useWindowActive, useWindowVisible } from "./lib/windowActive";
 export { formatElapsed, formatAge, formatCompact, formatUsd, formatInt } from "./lib/format";
-export { CONTEXT_HOT_PCT, contextHint, contextLabel, contextPct, formatContextPct, readContext, type ContextLike, type ContextReading } from "./lib/context";
+export { CONTEXT_HOT_PCT, contextHint, contextLabel, contextPct, formatContextPct, formatTokens, readContext, type ContextLike, type ContextReading } from "./lib/context";
 export { hashString, seededRandom } from "./lib/hash";
 export { DesignProvider } from "./DesignProvider";
 
@@ -69,9 +72,12 @@ export { AgentGlyph, agentGlyphTheme } from "./brand/AgentGlyph";
 export { Button, IconButton } from "./ui/Button";
 export type { ButtonProps, ButtonVariant, ButtonSize, IconButtonProps } from "./ui/Button";
 export { Chip, Badge, CountBadge, Kbd, StatusPill } from "./ui/Chip";
+export { CutName } from "./ui/CutName";
+export { SpareText } from "./ui/SpareText";
 export { Tile, Card } from "./ui/Tile";
 export type { TileVariant } from "./ui/Tile";
 export { Input, Textarea, Field } from "./ui/Field";
+export type { InputProps, TextareaProps } from "./ui/Field";
 export { Select } from "./ui/Select";
 export type { SelectOption } from "./ui/Select";
 export { Switch } from "./ui/Switch";
@@ -79,7 +85,7 @@ export { SegmentedControl } from "./ui/SegmentedControl";
 export type { SegmentOption } from "./ui/SegmentedControl";
 export { Tabs, TabsList, TabsTrigger, TabsContent } from "./ui/Tabs";
 export { Tooltip, TooltipProvider } from "./ui/Tooltip";
-export { Dialog, DialogTrigger, DialogClose, DialogContent, overlayClass } from "./ui/Dialog";
+export { Dialog, DialogClose, DialogContent, overlayClass } from "./ui/Dialog";
 export { BottomSheet } from "./ui/BottomSheet";
 export { Popover, PopoverTrigger, PopoverAnchor, PopoverClose, PopoverContent } from "./ui/Popover";
 export {

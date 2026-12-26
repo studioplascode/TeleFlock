@@ -1,14 +1,17 @@
 import {
+  ArchiveRestore,
   ArrowRightLeft,
   Bell,
   BellOff,
   Boxes,
   Brain,
   Check,
+  CheckCheck,
   ChevronDown,
   Columns2,
   Download,
   Focus,
+  GitCompare,
   GitFork,
   Globe,
   Layers,
@@ -62,8 +65,6 @@ import {
   CommandInput,
   CommandItem,
   CommandList,
-  Dialog,
-  DialogContent,
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuGroup,
@@ -83,10 +84,12 @@ import {
   toastWhile,
   Tooltip,
 } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { hostCall, useMute, usePending } from "../api";
 import { THINKING_LEVELS } from "../composer/slash";
 import { useSessionUi } from "../state";
 import { stopTurn } from "../stop";
+import { closeAgentPane, exitOmp, finishActions } from "./finish";
 import { useModels, useSessionRoles } from "./useModels";
 import { openFind } from "../find/store";
 import { openBoard } from "../irc/boardUi";
@@ -195,7 +198,7 @@ function ModelList({ agentKey, onDone, mobile = false }: { agentKey: string; onD
   const roleRows: ModelRow[] = roles.map((r) => ({ value: `role|${r.role}`, selector: r.model, title: `@${r.role}`, sub: r.model, role: r.role }));
 
   const q = query.trim();
-  const groups: { heading: string; rows: ModelRow[] }[] = [];
+  const groups: { heading: string; provider?: string; rows: ModelRow[] }[] = [];
   if (q) {
     // Every query word must fuzzy-match one field on its own ("ant op" → anthropic + opus).
     const words = q.split(/\s+/);
@@ -214,7 +217,7 @@ function ModelList({ agentKey, onDone, mobile = false }: { agentKey: string; onD
     };
     const scored: [number, ModelRow][] = [];
     for (const m of models) {
-      const s = score([m.label ?? m.id, m.id, m.provider]);
+      const s = score([m.label ?? m.id, m.id, m.provider, providerName(m.provider)]);
       if (s !== null) scored.push([s, modelRow("match", m)]);
     }
     for (const r of roleRows) {
@@ -233,7 +236,7 @@ function ModelList({ agentKey, onDone, mobile = false }: { agentKey: string; onD
     if (roleRows.length) groups.push({ heading: "Roles", rows: roleRows });
     const byProvider = new Map<string, ModelRow[]>();
     for (const m of models) byProvider.set(m.provider, [...(byProvider.get(m.provider) ?? []), modelRow(m.provider, m)]);
-    for (const [provider, rows] of byProvider) groups.push({ heading: provider, rows });
+    for (const [provider, rows] of byProvider) groups.push({ heading: providerName(provider), provider, rows });
   }
   const first = groups[0]?.rows[0]?.value ?? "";
   const flat = groups.flatMap((g) => g.rows);
@@ -261,7 +264,7 @@ function ModelList({ agentKey, onDone, mobile = false }: { agentKey: string; onD
         {error && <div className="px-4 py-6 text-sm text-error">{error}</div>}
         {catalog && flat.length === 0 && <div className="py-10 text-center text-sm text-mute">No model matches “{q}”</div>}
         {groups.map((g) => (
-          <CommandGroup key={g.heading} heading={g.heading}>
+          <CommandGroup key={g.provider ?? g.heading} heading={g.heading}>
             {g.rows.map((r) => {
               const isCurrent = !r.role && r.selector === current;
               return (
@@ -397,7 +400,6 @@ export function ModelThinkingChip({ agentKey }: { agentKey: string }) {
         onOpenChange={setOpen}
         title="Model & thinking"
         description="For this session only (omp /switch, /effort)"
-        autoFocus={false}
         footer={<RolesEntry agentKey={agentKey} mobile />}
       >
         {t.enabled && (
@@ -568,9 +570,10 @@ function SheetAction({ action, onPick }: { action: MenuAction; onPick: () => voi
 }
 
 /**
- * Session commands, notifications, view, stop and end-session actions. Desktop: a dropdown with a
- * description line under every item. Phone: a bottom sheet (thumb reach, no keyboard hints).
- * Close pane asks first.
+ * What a finished agent is left with (Review, Mark done, or Reopen), then session commands,
+ * notifications, view, stop and end-session actions. Desktop: a dropdown with a description line
+ * under every item. Phone: a bottom sheet (thumb reach, no keyboard hints). Exit omp and Close pane
+ * ask first.
  */
 export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?: ReactNode }) {
   const { hostId, agentId } = parseAgentKey(agentKey);
@@ -586,13 +589,21 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
   const mobile = useIsMobile();
   const hasChat = useHasAgentChat(agentKey);
   const [sheet, setSheet] = useState(false);
-  const [confirmClose, setConfirmClose] = useState(false);
   const open = (d: SessionDialog) => useSessionUi.getState().openDialog(agentKey, d);
   const working = agent?.column === "running";
   // a chat: no Move (it has no checkout to carry); Delete chat ends it
   const chat = isChat(agent);
 
   const groups: MenuGroup[] = [];
+  const { review, markDone, reopen } = finishActions(agent);
+  if (review || markDone || reopen)
+    groups.push({
+      items: [
+        ...(review ? [{ key: "review", icon: <GitCompare />, def: ACTIONS.review, run: review }] : []),
+        ...(markDone ? [{ key: "markDone", icon: <CheckCheck />, def: ACTIONS.markDone, run: markDone }] : []),
+        ...(reopen ? [{ key: "reopen", icon: <ArchiveRestore />, def: ACTIONS.reopen, run: reopen }] : []),
+      ],
+    });
   if (agent?.omp?.link === "notShared")
     groups.push({
       items: [
@@ -675,8 +686,8 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
   groups.push({
     label: "End session",
     items: [
-      { key: "exitOmp", icon: <Power />, def: ACTIONS.exitOmp, run: () => void toastWhile("Ending omp…", hostCall(hostId, "agent.stop", { agentId, mode: "exit" }, { success: "omp exited" })) },
-      { key: "closePane", icon: <X />, def: ACTIONS.closePane, danger: true, run: () => setConfirmClose(true) },
+      { key: "exitOmp", icon: <Power />, def: ACTIONS.exitOmp, run: () => agent && void exitOmp(agent) },
+      { key: "closePane", icon: <X />, def: ACTIONS.closePane, danger: true, run: () => agent && void closeAgentPane(agent) },
       ...(chat ? [{ key: "deleteChat", icon: <Trash2 />, def: ACTIONS.deleteChat, danger: true, run: () => void deleteChatAgent(agentKey) }] : []),
     ],
   });
@@ -685,34 +696,6 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
     <button type="button" aria-label="Session actions" className={cn(chipBase, "w-8 justify-center bg-ink/[0.05] px-0 text-ink-2 hover:bg-ink/[0.09] max-md:px-0")}>
       <MoreHorizontal className="size-4" />
     </button>
-  );
-
-  const confirm = (
-    <Dialog open={confirmClose} onOpenChange={setConfirmClose}>
-      <DialogContent
-        icon={<X />}
-        width={460}
-        title="Close this pane?"
-        description={`omp quits and ${agent?.name ?? "the agent"}'s herdr pane closes. The session stays saved on the host; resume it from Past sessions.`}
-        footer={
-          <>
-            <Button variant="ghost" onClick={() => setConfirmClose(false)}>
-              Cancel
-            </Button>
-            <Button
-              variant="danger"
-              icon={<X />}
-              onClick={() => {
-                setConfirmClose(false);
-                void toastWhile("Closing the pane…", hostCall(hostId, "agent.stop", { agentId, mode: "closePane" }, { success: "Pane closed" }));
-              }}
-            >
-              Close pane
-            </Button>
-          </>
-        }
-      />
-    </Dialog>
   );
 
   if (mobile)
@@ -747,30 +730,26 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
             ))}
           </div>
         </BottomSheet>
-        {confirm}
       </>
     );
 
   return (
-    <>
-      <DropdownMenu>
-        <DropdownMenuTrigger asChild>{trigger ?? defaultTrigger}</DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="w-[340px]">
-          {groups.map((g, i) => (
-            <DropdownMenuGroup key={g.label ?? i}>
-              {i > 0 && <DropdownMenuSeparator />}
-              {g.label && <DropdownMenuLabel>{g.label}</DropdownMenuLabel>}
-              {g.items.map((a) => (
-                <DropdownMenuItem key={a.key} icon={a.icon} danger={a.danger} disabled={a.disabled} onSelect={a.run} shortcut={a.def.slash ?? a.def.shortcut} className="h-auto min-h-9 py-1.5">
-                  <span className="block truncate">{a.def.label}</span>
-                  {a.def.description && <span className="block text-[11px] leading-snug font-medium whitespace-normal text-mute-2">{a.def.description}</span>}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuGroup>
-          ))}
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {confirm}
-    </>
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>{trigger ?? defaultTrigger}</DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-[340px]">
+        {groups.map((g, i) => (
+          <DropdownMenuGroup key={g.label ?? i}>
+            {i > 0 && <DropdownMenuSeparator />}
+            {g.label && <DropdownMenuLabel>{g.label}</DropdownMenuLabel>}
+            {g.items.map((a) => (
+              <DropdownMenuItem key={a.key} icon={a.icon} danger={a.danger} disabled={a.disabled} onSelect={a.run} shortcut={a.def.slash ?? a.def.shortcut} className="h-auto min-h-9 py-1.5">
+                <span className="block truncate">{a.def.label}</span>
+                {a.def.description && <span className="block text-[11px] leading-snug font-medium whitespace-normal text-mute-2">{a.def.description}</span>}
+              </DropdownMenuItem>
+            ))}
+          </DropdownMenuGroup>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

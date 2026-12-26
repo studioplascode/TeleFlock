@@ -14,7 +14,9 @@ export type InspectorTab = "overview" | "todos" | "agents" | "jobs" | "artifacts
 interface SessionUiState {
   dialog: Record<string, SessionDialog>;
   tab: Record<string, InspectorTab>;
-  /** Mobile inspector sheet open, per agent key. */
+  /** The panel asked for last: another object each time, so that it comes into view again. `item`: a row in it (a side conversation). */
+  shown: Record<string, { item?: string } | undefined>;
+  /** Inspector sheet open, per agent key (phone; desktop where the rail isn't on screen). */
   sheet: Record<string, boolean>;
   /** Composer focus requests (nonce), consumed by the composer once it has focused. */
   composerFocus: Record<string, number | undefined>;
@@ -28,8 +30,8 @@ interface SessionUiState {
   /** Subagents panel: completed group expanded, per agent key (collapsed unless set; kept while the app runs). */
   completedSubsOpen: Record<string, boolean>;
   openDialog(key: string, d: SessionDialog): void;
-  /** Show a panel (a collapsed card opens). */
-  setTab(key: string, t: InspectorTab): void;
+  /** Show a panel (a collapsed card opens), at one of its rows (`item`). */
+  setTab(key: string, t: InspectorTab, item?: string): void;
   setSheet(key: string, open: boolean): void;
   /** Focus the composer (now, or when it mounts) without touching its draft. */
   focusComposer(key: string): void;
@@ -47,14 +49,15 @@ export const useSessionUi = create<SessionUiState>()((set) => ({
   dialog: {},
   completedSubsOpen: {},
   tab: {},
+  shown: {},
   sheet: {},
   composerFocus: {},
   focus: {},
   subagent: {},
   openDialog: (key, d) => set((s) => ({ dialog: { ...s.dialog, [key]: d } })),
-  setTab: (key, t) => {
+  setTab: (key, t, item) => {
     expandCard(t);
-    set((s) => ({ tab: { ...s.tab, [key]: t } }));
+    set((s) => ({ tab: { ...s.tab, [key]: t }, shown: { ...s.shown, [key]: { item } } }));
   },
   setSheet: (key, open) => set((s) => ({ sheet: { ...s.sheet, [key]: open } })),
   focusComposer: (key) => set((s) => ({ composerFocus: { ...s.composerFocus, [key]: (s.composerFocus[key] ?? 0) + 1 } })),

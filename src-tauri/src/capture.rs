@@ -79,7 +79,7 @@ pub struct Capture {
     status: Mutex<Status>,
     /// What is registered with the OS now (unregistered before another one is).
     registered: Mutex<Option<Shortcut>>,
-    /// What the page holds, for the updater (`in_front`).
+    /// What the page holds, for the updater (`in_use`).
     draft: Mutex<Draft>,
     /// Why this session can't have a system-wide shortcut (Wayland, no display, plugin failed).
     unsupported: Option<String>,
@@ -238,7 +238,7 @@ fn apply<R: Runtime>(app: &AppHandle<R>, setting: Option<&str>) {
 
 /// Shows the window (created on first use) on the monitor under the pointer, focused.
 pub fn show<R: Runtime>(app: &AppHandle<R>) {
-    // Opening the box is the user at work: a departure being timed for an update is void.
+    // Opening the box is the user at work: an absence an update waits out starts over.
     if let Some(u) = app.try_state::<crate::update::UpdaterState>() {
         u.active();
     }
@@ -302,7 +302,7 @@ pub fn hide<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-/// What the updater needs to know about the user's use of Quick capture (`update::apply::capture_in_front`).
+/// What the updater needs to know about the user's use of Quick capture (`update::apply::capture_in_use`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub visible: bool,
@@ -351,8 +351,8 @@ pub fn capture_hide<R: Runtime>(app: AppHandle<R>) {
 }
 
 /// The page reports what it holds (`CaptureWindow.tsx`, on every change): a task (text or
-/// images), and what a restart would lose (a send in flight). The updater counts that as the user
-/// being at work (`in_front`), so it doesn't restart the app under them.
+/// images), and what a restart would lose (a send in flight). The updater counts that as the app
+/// being in use (`in_use`), so it doesn't restart it under them.
 #[tauri::command]
 pub fn capture_draft<R: Runtime>(app: AppHandle<R>, typing: bool, unsaved: bool) {
     let Some(cap) = app.try_state::<Capture>() else { return };

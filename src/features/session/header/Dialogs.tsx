@@ -1,7 +1,7 @@
 import { Layers, Pause, Pencil, Play, Send, SquarePlus, Target, Trash2 } from "lucide-react";
 import { type KeyboardEvent, useState } from "react";
 import { draftKey, drafts, getTranscript, parseAgentKey, suggestTitle, useAgent, useAiNaming, useDraft, useSession } from "@/core";
-import { Button, contextLabel, contextPct, Dialog, DialogContent, Field, formatCompact, Input, ProgressRing, Textarea } from "@/design";
+import { Button, contextLabel, contextPct, Dialog, DialogContent, Field, formatCompact, Input, ProgressRing, Textarea, useIsMobile } from "@/design";
 import { SessionRolesDialog } from "@/features/agentRoles/SessionRolesDialog";
 import { AiMark, SuggestButton } from "@/features/workspace/shared/ai";
 import { hostCall, usePending } from "../api";
@@ -38,7 +38,17 @@ export function SessionDialogs({ agentKey }: { agentKey: string }) {
   );
 }
 
+/** Enter in a one-line field and Ctrl+Enter in a longer text do what the main button does. */
+function submitKeys(submit: () => void) {
+  return (e: KeyboardEvent) => {
+    if (e.key !== "Enter" || e.nativeEvent.isComposing || !(e.ctrlKey || e.metaKey || e.target instanceof HTMLInputElement)) return;
+    e.preventDefault();
+    submit();
+  };
+}
+
 function GoalContent({ agentKey, close }: { agentKey: string; close: () => void }) {
+  const mobile = useIsMobile();
   const { hostId, agentId } = parseAgentKey(agentKey);
   const { meta } = useSession(agentKey);
   const goal = meta?.goal;
@@ -67,8 +77,13 @@ function GoalContent({ agentKey, close }: { agentKey: string; close: () => void 
     }
     close();
   };
+  const canSave = !busy && budgetValid && objective.trim() !== "";
+  const save = () => {
+    if (canSave) void act(goal && objective.trim() === goal.objective ? "budget" : "set");
+  };
   return (
     <DialogContent
+      onKeyDown={submitKeys(save)}
       icon={<Target />}
       title={goal ? "Goal" : "Set a goal"}
       description={goal ? `omp keeps working toward this objective${goal.status === "paused" ? " (paused)" : ""}.` : "omp works autonomously toward the objective until it's met or the token budget runs out."}
@@ -87,12 +102,12 @@ function GoalContent({ agentKey, close }: { agentKey: string; close: () => void 
                 Pause
               </Button>
             )}
-            <Button variant="primary" onClick={() => void act(objective.trim() !== goal.objective ? "set" : "budget")} disabled={busy || !budgetValid || !objective.trim()} loading={busy}>
+            <Button variant="primary" onClick={save} disabled={!canSave} loading={busy}>
               Save
             </Button>
           </>
         ) : (
-          <Button variant="primary" icon={<Target />} onClick={() => void act("set")} disabled={busy || !objective.trim() || !budgetValid} loading={busy}>
+          <Button variant="primary" icon={<Target />} onClick={save} disabled={!canSave} loading={busy}>
             Start goal
           </Button>
         )
@@ -111,7 +126,7 @@ function GoalContent({ agentKey, close }: { agentKey: string; close: () => void 
           </div>
         )}
         <Field label="Objective" description="Be concrete about what done looks like.">
-          {(id) => <Textarea id={id} value={objective} onChange={(e) => setObjective(e.target.value)} placeholder="e.g. Make every test in src/board pass and open a PR" autoFocus maxHeight={200} />}
+          {(id) => <Textarea id={id} value={objective} onChange={(e) => setObjective(e.target.value)} placeholder="e.g. Make every test in src/board pass and open a PR" autoFocus={!mobile} maxHeight={200} />}
         </Field>
         <Field label="Token budget" hint="optional" error={budgetValid ? undefined : "Enter a positive number of tokens"}>
           {(id) => <Input id={id} inputMode="numeric" value={budget} onChange={(e) => setBudget(e.target.value)} placeholder="e.g. 2000000 (empty = no budget)" invalid={!budgetValid} />}
@@ -136,6 +151,7 @@ function sessionAbout(agentKey: string, agent: { title: string; name: string } |
 }
 
 function RenameContent({ agentKey, close }: { agentKey: string; close: () => void }) {
+  const mobile = useIsMobile();
   const { hostId, agentId } = parseAgentKey(agentKey);
   const agent = useAgent(agentKey);
   const { meta } = useSession(agentKey);
@@ -169,11 +185,9 @@ function RenameContent({ agentKey, close }: { agentKey: string; close: () => voi
     }
     close();
   };
-  const onEnter = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") void submit();
-  };
   return (
     <DialogContent
+      onKeyDown={submitKeys(() => void submit())}
       icon={<Pencil />}
       title="Rename"
       width={480}
@@ -205,14 +219,13 @@ function RenameContent({ agentKey, close }: { agentKey: string; close: () => voi
             <Input
               id={id}
               value={title}
-              autoFocus={canTitle}
+              autoFocus={canTitle && !mobile}
               disabled={!canTitle}
               trailing={aiTitle ? <AiMark /> : undefined}
               onChange={(e) => {
                 setAiTitle(false);
                 setTitle(e.target.value);
               }}
-              onKeyDown={onEnter}
             />
           )}
         </Field>
@@ -221,14 +234,13 @@ function RenameContent({ agentKey, close }: { agentKey: string; close: () => voi
             <Input
               id={id}
               value={handle}
-              autoFocus={!canTitle}
+              autoFocus={!canTitle && !mobile}
               invalid={handleError != null}
               aria-invalid={handleError != null}
               spellCheck={false}
               autoCapitalize="none"
               className="font-mono"
               onChange={(e) => setHandle(e.target.value)}
-              onKeyDown={onEnter}
             />
           )}
         </Field>
@@ -238,17 +250,19 @@ function RenameContent({ agentKey, close }: { agentKey: string; close: () => voi
 }
 
 function CompactContent({ agentKey, handoff, close }: { agentKey: string; handoff: boolean; close: () => void }) {
+  const mobile = useIsMobile();
   const { meta } = useSession(agentKey);
   const focusKey = draftKey(handoff ? "dialog.handoff.focus" : "dialog.compact.focus", agentKey);
   const [focus, setFocus] = useDraft(focusKey);
   const [busy, run] = usePending();
   const submit = async () => {
-    if (!(await run(compactSession(agentKey, { handoff, instructions: focus })))) return;
+    if (busy || !(await run(compactSession(agentKey, { handoff, instructions: focus })))) return;
     drafts.clear(focusKey);
     close();
   };
   return (
     <DialogContent
+      onKeyDown={submitKeys(() => void submit())}
       icon={handoff ? <Send /> : <Layers />}
       title={handoff ? "Handoff" : "Compact context"}
       description={
@@ -264,7 +278,7 @@ function CompactContent({ agentKey, handoff, close }: { agentKey: string; handof
       }
     >
       <Field label="Focus" hint="optional">
-        {(id) => <Textarea id={id} value={focus} onChange={(e) => setFocus(e.target.value)} placeholder="What should the summary keep? e.g. the API decisions and open bugs" autoFocus maxHeight={160} />}
+        {(id) => <Textarea id={id} value={focus} onChange={(e) => setFocus(e.target.value)} placeholder="What should the summary keep? e.g. the API decisions and open bugs" autoFocus={!mobile} maxHeight={160} />}
       </Field>
     </DialogContent>
   );
@@ -288,7 +302,7 @@ function NewSessionContent({ agentKey, close }: { agentKey: string; close: () =>
           <Button variant="ghost" onClick={close}>
             Cancel
           </Button>
-          <Button variant="primary" onClick={() => void submit()} loading={busy}>
+          <Button variant="primary" onClick={() => void submit()} loading={busy} autoFocus>
             New session
           </Button>
         </>

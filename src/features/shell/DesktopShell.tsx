@@ -4,7 +4,7 @@ import { useUi } from "@/core";
 import { NotificationBell } from "@/features/notify/NotificationCenter";
 import { Sidebar } from "./Sidebar";
 import { SplitFrame } from "./SplitView";
-import { GlobalHeartbeat, HostLoad, HostPill, NeedsCounter, SearchField } from "./TitleBarParts";
+import { BarStatus, HostPill, NeedsCounter, SearchField } from "./TitleBarParts";
 import { ViewStage } from "./ViewStage";
 
 /**
@@ -17,13 +17,8 @@ export function DesktopShell() {
   return (
     <div className="flex h-full flex-col">
       <TitleBar
-        subtitle={
-          <span className="flex items-center gap-3">
-            <HostPill />
-            <HostLoad />
-            <GlobalHeartbeat className="hidden lg:flex" />
-          </span>
-        }
+        subtitle={<HostPill />}
+        room={<BarStatus />}
         actions={
           <>
             <SearchField />

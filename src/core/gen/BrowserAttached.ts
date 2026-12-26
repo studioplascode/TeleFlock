@@ -2,6 +2,8 @@
 
 export type BrowserAttached = { port: number, 
 /**
- * What the agent's omp uses (`http://127.0.0.1:<port>`).
+ * What the agent's omp uses (`http://127.0.0.1:<port>/<secret>`; for omp before 19.3 also
+ * as a password, `http://tf:<secret>@127.0.0.1:<port>/<secret>`). A tf-hostd before
+ * 0.10.3 leaves the secret out.
  */
 cdpUrl: string, };

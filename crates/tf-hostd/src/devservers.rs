@@ -13,8 +13,8 @@
 //! - at once after a fresh list read elsewhere (`services.list {refresh}`: Services' refresh, the
 //!   app's ownership check before Send what you see captures or sends; [`look_now`]), from that
 //!   read;
-//! - every [`LISTENING_EVERY`] while some server listens (it stops, or its agent stops it), else
-//!   every [`IDLE_EVERY`] (a process adopted with `o2ctl services add`, one restarted in omp's TUI).
+//! - every [`EVERY`] for what nothing announces (a server that closed its port and runs on, a process
+//!   adopted with `o2ctl services add`, one restarted in omp's TUI).
 //!
 //! While no app is connected it only checks, every [`WATCH_TICK`], whether one connected.
 //!
@@ -39,10 +39,8 @@ use crate::ops::Ctx;
 use crate::ops::services::{listing, live, ready_url};
 use crate::util::clip;
 
-/// While some agent's server listens, it is looked at again this often.
-const LISTENING_EVERY: Duration = Duration::from_secs(15);
-/// While none listens.
-const IDLE_EVERY: Duration = Duration::from_secs(60);
+/// Between two looks nothing asked for.
+const EVERY: Duration = Duration::from_secs(60);
 /// After a kick (a service started, an action on one): looked at at once, then after these.
 const AGAIN_AFTER: [Duration; 2] = [Duration::from_secs(3), Duration::from_secs(10)];
 /// How often the worker checks whether an app connected (a look is due at once then).
@@ -128,9 +126,9 @@ impl Board for Worker {
 }
 
 /// The worker's schedule over `board` (see the module's doc): a look when an app connects, on a
-/// `kick` (then again after [`AGAIN_AFTER`]) and on a `look`, every [`LISTENING_EVERY`] while a
-/// server listens, else every [`IDLE_EVERY`]; while no app is connected, nothing is read and it
-/// sleeps [`WATCH_TICK`] between checks. Ends when `cancel` fires or the daemon is gone.
+/// `kick` (then again after [`AGAIN_AFTER`]) and on a `look`, and [`EVERY`] after the last one; while
+/// no app is connected, nothing is read and it sleeps [`WATCH_TICK`] between checks. Ends when
+/// `cancel` fires or the daemon is gone.
 async fn watch<B: Board>(board: &B, wake: &Wake, cancel: &CancellationToken) {
     let mut found: HashMap<String, Vec<DevServer>> = HashMap::new();
     let mut next = Instant::now();
@@ -181,7 +179,7 @@ async fn watch<B: Board>(board: &B, wake: &Wake, cancel: &CancellationToken) {
             }
         }
         board.show(&sessions, &found);
-        next = Instant::now() + if found.is_empty() { IDLE_EVERY } else { LISTENING_EVERY };
+        next = Instant::now() + EVERY;
     }
 }
 
@@ -425,15 +423,17 @@ mod tests {
         let (fake, wake) = (Fake::default(), Wake::default());
         fake.connected.store(true, Ordering::SeqCst);
         alongside(&fake, &wake, async {
-            // At once, then every 60 s while nothing listens.
+            // At once, then every 60 s.
             at(130.5).await;
             assert_eq!(fake.looks.load(Ordering::SeqCst), 3);
-            // A kick: a look at once, then 3 s and 10 s later; something listens now: every 15 s.
+            // A kick: a look at once, then 3 s and 10 s later; a server listens now: every 60 s still.
             fake.listening.store(true, Ordering::SeqCst);
             wake.kick.notify_one();
             at(11.0).await;
             assert_eq!(fake.looks.load(Ordering::SeqCst), 6);
-            at(30.0).await;
+            at(50.0).await;
+            assert_eq!(fake.looks.load(Ordering::SeqCst), 6);
+            at(70.0).await;
             assert_eq!(fake.looks.load(Ordering::SeqCst), 8);
         })
         .await;

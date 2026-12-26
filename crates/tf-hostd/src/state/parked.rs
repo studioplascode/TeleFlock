@@ -149,7 +149,7 @@ pub fn parked_agent(r: &ParkedRecord) -> Agent {
         branch: r.branch.clone(),
         started_at: r.started_at,
         omp: Some(omp),
-        live: Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: r.line.clone() },
+        live: Liveness { last_event_at: None, streaming: false, thinking: false, thinking_since: None, tool: None, tps: None, tps_split: None, line: r.line.clone(), last_row: None },
         needs: None,
         diff: r.diff.clone(),
         parked: Some(Parked {

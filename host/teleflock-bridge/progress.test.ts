@@ -155,7 +155,7 @@ async function flush(): Promise<void> {
 }
 
 /** A ProgressProbe on a test clock whose side turns answer `reply(n)` (`n`: 1 for the first question). */
-function probeHarness(opts: { delays: number[]; reply?: (n: number, signal: AbortSignal) => Promise<string>; ready?: () => boolean }) {
+function probeHarness(opts: { delays: number[]; reply?: (n: number, signal: AbortSignal) => Promise<string>; ready?: () => boolean; inflight?: () => Array<{ name: string; chars: number }> }) {
 	const time = testClock();
 	const asked: Array<{ prompt: string; at: number; signal: AbortSignal }> = [];
 	const estimates: MainProgress[] = [];
@@ -167,7 +167,7 @@ function probeHarness(opts: { delays: number[]; reply?: (n: number, signal: Abor
 				asked.push({ prompt, at: time.clock.at, signal });
 				return opts.reply?.(asked.length, signal) ?? Promise.resolve(`{"pct": ${asked.length * 10}, "stage": "step ${asked.length}"}`);
 			},
-			inflight: () => [],
+			inflight: () => opts.inflight?.() ?? [],
 			estimated: p => estimates.push(p),
 			log: m => logs.push(m),
 		},
@@ -189,6 +189,7 @@ describe("the questions of a run", () => {
 			[60, 1_000],
 			[120, 1_060],
 		]);
+		h.probe.replied();
 		h.time.elapse();
 		await flush();
 		expect(h.time.timers.at(-1)).toMatchObject({ ms: 120, setAt: 1_180 });
@@ -227,6 +228,40 @@ describe("the questions of a run", () => {
 		}
 		expect(h.time.timers.map(t => t.ms)).toEqual([30, 60, 90, 90]);
 		expect(h.asked.map(a => a.at)).toEqual([1_000 + 30 + 60 + 90]);
+	});
+
+	test("an agent that has not replied since its last estimate is not asked again, unless it is writing a call", async () => {
+		const inflight: Array<{ name: string; chars: number }> = [];
+		const h = probeHarness({ delays: [20], inflight: () => inflight });
+		const next = async () => {
+			h.time.elapse();
+			await flush();
+			return h.asked.length;
+		};
+		h.probe.start();
+		expect(await next()).toBe(1); // no estimate yet
+		expect(await next()).toBe(1); // it waits on a command
+		expect(await next()).toBe(1);
+		h.probe.replied();
+		expect(await next()).toBe(2);
+		expect(await next()).toBe(2);
+		inflight.push({ name: "write", chars: 5_000 });
+		expect(await next()).toBe(3);
+		expect(h.estimates.map(e => e.pct)).toEqual([10, 20, 30]);
+	});
+
+	test("a reply that ends while a question is out is news for the next one", async () => {
+		const answer = Promise.withResolvers<string>();
+		const h = probeHarness({ delays: [20], reply: n => (n === 1 ? answer.promise : Promise.resolve('{"pct": 60}')) });
+		h.probe.start();
+		h.time.elapse();
+		await flush();
+		h.probe.replied();
+		answer.resolve('{"pct": 50}');
+		await flush();
+		h.time.elapse();
+		await flush();
+		expect(h.estimates.map(e => e.pct)).toEqual([50, 60]);
 	});
 
 	test("stop: the wait is cleared, the question in flight aborted and its late answer dropped; nothing more is asked", async () => {

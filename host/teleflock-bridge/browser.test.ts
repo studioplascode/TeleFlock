@@ -22,7 +22,9 @@ import teleflockBridge, {
 
 type Json = Record<string, unknown>;
 const SLOT = Symbol.for("teleflock.bridge");
-const URL_A = "http://127.0.0.1:45123";
+const SECRET = "0123456789abcdef0123456789abcdef";
+const URL_A = `http://127.0.0.1:45123/${SECRET}`;
+// An app before 0.10.3 lends without a secret.
 const URL_B = "http://127.0.0.1:45999";
 
 /** One omp setting: what the configs say, and the session's runtime override above them. */
@@ -60,12 +62,13 @@ function fakeBrowserSettings(init: { cdpUrl?: string; relay?: boolean; enabled?:
 function link(opts: { linked?: boolean; settings?: BrowserSettings | undefined; env?: Record<string, string | undefined> } = {}) {
 	const events: Array<[string, Json]> = [];
 	const notes: string[] = [];
+	const logged: string[] = [];
 	const state = { linked: opts.linked ?? true };
 	const b = "settings" in opts ? undefined : fakeBrowserSettings();
 	const settings = "settings" in opts ? opts.settings : b?.settings;
 	const env = opts.env ?? {};
-	const l = new BrowserLink({ settings: () => settings, emit: (e, d) => events.push([e, d]), linked: () => state.linked, env, log: () => {}, tell: t => notes.push(t) });
-	return { l, events, notes, state, b, env };
+	const l = new BrowserLink({ settings: () => settings, emit: (e, d) => events.push([e, d]), linked: () => state.linked, env, log: m => logged.push(m), tell: t => notes.push(t) });
+	return { l, events, notes, logged, state, b, env };
 }
 
 /** The bridge error `f` throws: its protocol code and message. */
@@ -80,11 +83,32 @@ const thrown = (f: () => unknown): Json => {
 };
 
 describe("the override of omp's browser settings", () => {
-	test("only http://127.0.0.1:<port>", () => {
-		expect(isLoopbackCdp(URL_A)).toBe(true);
-		expect(isLoopbackCdp("http://127.0.0.1:1")).toBe(true);
-		for (const bad of ["http://localhost:9222", "https://127.0.0.1:9222", "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://127.0.0.1:9222/json", "http://10.0.0.2:9222", "http://127.0.0.1"]) {
+	test("only http://127.0.0.1:<port>, with the lending app's secret", () => {
+		for (const good of [URL_A, URL_B, "http://127.0.0.1:1", `http://tf:${SECRET}@127.0.0.1:45123/${SECRET}`]) expect(isLoopbackCdp(good)).toBe(true);
+		for (const bad of [
+			"http://localhost:9222",
+			"https://127.0.0.1:9222",
+			"http://127.0.0.1:0",
+			"http://127.0.0.1:65536",
+			"http://127.0.0.1:9222/json",
+			"http://10.0.0.2:9222",
+			"http://127.0.0.1",
+			`http://10.0.0.2:9222/${SECRET}`,
+			`http://127.0.0.1:9222/${SECRET}/json`,
+			`http://tf:${SECRET}@example.com:80/${SECRET}`,
+			`http://${SECRET}@127.0.0.1:9222/${SECRET}`,
+		]) {
 			expect(isLoopbackCdp(bad)).toBe(false);
+		}
+	});
+
+	test("the log names the port, never the secret", () => {
+		for (const url of [URL_A, `http://tf:${SECRET}@127.0.0.1:45123/${SECRET}`]) {
+			const { l, logged } = link();
+			l.override({ cdpUrl: url });
+			l.override({ cdpUrl: null });
+			expect(logged[0]).toContain("http://127.0.0.1:45123 ");
+			expect(logged.join("\n")).not.toContain(SECRET);
 		}
 	});
 
@@ -540,7 +564,7 @@ describe("the TeleFlock Browser against a fake hostd", () => {
 	test("hello says caps.browser; Allow once: request, override, answer, then the turn's end releases it", async () => {
 		const hostd = await startHostd();
 		const omp = await bridgedOmp(hostd);
-		expect((hostd.lines.find(l => l.t === "hello")!.caps as Json).browser).toBe(true);
+		expect(hostd.lines.find(l => l.t === "hello")!.caps).toMatchObject({ browser: true, browserSecret: true });
 		const call = omp.useBrowser("to read the release checklist on the intranet");
 		await until(() => hostd.events("browser_request").length === 1);
 		const req = hostd.events("browser_request")[0]!;

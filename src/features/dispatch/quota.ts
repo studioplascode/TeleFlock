@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { LIMITS_EVERY_MS, useAccountLimits } from "@/core";
 import { providerQuota, type QuotaReading } from "@/core/workload";
 import { useNow, useWindowActive } from "@/design";
-import { fetchModels } from "@/features/session/header/useModels";
+import { fetchModels, useCatalogs } from "@/features/session/header/useModels";
 import { roleOf } from "@/features/agentRoles/mainModel";
 import { splitLevel } from "@/core/refusal";
 
@@ -28,27 +28,18 @@ export function useAutoQuotas(hostIds: readonly string[], choice: string): Recor
   const key = hostIds.join("|");
   const limits = useAccountLimits(key ? key.split("|") : [], useWindowActive() ? LIMITS_EVERY_MS : null);
   const role = choice === "default" ? "default" : roleOf(choice);
-  const [bound, setBound] = useState<Record<string, string | undefined>>({});
+  const catalogs = useCatalogs();
   useEffect(() => {
     if (!role || !key) return;
-    let alive = true;
-    for (const h of key.split("|")) {
-      fetchModels(h).then(
-        (c) => alive && setBound((d) => ({ ...d, [`${h}\u0000${role}`]: c.roles.find((r) => r.role === role)?.model })),
-        () => {},
-      );
-    }
-    return () => {
-      alive = false;
-    };
+    for (const h of key.split("|")) fetchModels(h).catch(() => undefined);
   }, [key, role]);
   const now = useNow(60_000);
   return useMemo(() => {
     const out: Record<string, QuotaReading | null | undefined> = {};
     for (const h of key ? key.split("|") : []) {
-      const model = modelOf(role ? bound[`${h}\u0000${role}`] : choice);
+      const model = modelOf(role ? catalogs[h]?.catalog?.roles.find((r) => r.role === role)?.model : choice);
       out[h] = model ? providerQuota(limits[h]?.data, model, now) : undefined;
     }
     return out;
-  }, [key, choice, role, bound, limits, now]);
+  }, [key, choice, role, catalogs, limits, now]);
 }

@@ -1,6 +1,6 @@
 import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, StickyNote, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { navigate, useAgent, useCore } from "@/core";
+import { navigate, useAgent, useCore, useLastEventAt } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Column } from "@/core/gen";
 import {
@@ -64,6 +64,7 @@ function useItems(agentKey: string, lane: Column, mobile: boolean, note: () => v
   const canDecide = useCanDecide(agentKey);
   const takesNote = useTakesNote(agentKey);
   const rename = useRenameAgain(agentKey);
+  const lastEventAt = useLastEventAt(agentKey);
   if (!agent) return [];
   const { openSession, terminal, answer, review, markDone, markDoneRemove, deleteWorktree: deleteWt, reopen, resume, stopTurn, mute, unmute, select } = ACTIONS;
   const items: Item[] = [];
@@ -81,7 +82,7 @@ function useItems(agentKey: string, lane: Column, mobile: boolean, note: () => v
     items.push({ id: "noAutoResume", label: ticket.cancel, description: ticket.cancelHint, icon: ticket.dismiss ? <X /> : <TimerOff />, run: () => void cancelAutoResume(agentKey, ticket.dismiss) });
   }
   // omp's F5 without opening the session: its stopped turn, or a request that sends nothing
-  const f5 = f5Offer(agent, Date.now());
+  const f5 = f5Offer(agent, lastEventAt, Date.now());
   if (f5) {
     const def = f5 === "resume" ? ACTIONS.resumeTurn : ACTIONS.restartRequest;
     items.push({ id: "resumeTurn", label: def.label, description: def.description, shortcut: mobile ? undefined : def.shortcut, icon: <RotateCw />, run: () => void retryTurn(agentKey) });

@@ -142,8 +142,28 @@ function pdfjsAssets(): Plugin {
   };
 }
 
+/**
+ * The CSS minifier drops `backdrop-filter` when `-webkit-backdrop-filter` comes after it in the rule, and Chromium
+ * (WebView2, Android) ignores the prefixed one: floating pills lose their blur, and the text under them shows through, in
+ * builds alone. `vite build` fails when a rule would ship like that; write the prefixed one first.
+ */
+function blurGuard(): Plugin {
+  return {
+    name: "teleflock:blur-guard",
+    apply: "build",
+    enforce: "post",
+    generateBundle(_options, bundle) {
+      for (const file of Object.values(bundle)) {
+        if (file.type !== "asset" || !file.fileName.endsWith(".css")) continue;
+        const lost = String(file.source).match(/[^{}]*\{[^{}]*-webkit-backdrop-filter:[^{}]*\}/g)?.filter((rule) => !/(?<!-webkit-)backdrop-filter:/.test(rule));
+        if (lost?.length) this.error(`${file.fileName}: only -webkit-backdrop-filter is left of the blur in ${lost.join(" ").slice(0, 400)}`);
+      }
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [katexWoff2Only(), pdfjsAssets(), react(), compiler.guard, babel({ presets: [compiler.preset] }), tailwindcss()],
+  plugins: [katexWoff2Only(), pdfjsAssets(), blurGuard(), react(), compiler.guard, babel({ presets: [compiler.preset] }), tailwindcss()],
   resolve: {
     alias: { "@": fileURLToPath(new URL("./src", import.meta.url)) },
   },

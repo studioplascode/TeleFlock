@@ -286,7 +286,11 @@ pub async fn report(ctx: &Ctx, agents: &[Agent], reports: &mut Reports, now: Mil
                 Outcome::Kept
             }
             Err(e) if e.is("resume_not_accepted") => {
-                info!(agent = %a.id, pane = %a.pane_id, "herdr keeps its own restore for this pane (another reporter holds it): {}", e.message);
+                // Asked again every ten minutes for as long as the agent lives: said once.
+                let known = reports.by_agent.get(&a.id).is_some_and(|r| r.outcome == Outcome::Refused && r.pane == a.pane_id && r.pid == Some(pid));
+                if !known {
+                    info!(agent = %a.id, pane = %a.pane_id, "herdr keeps its own restore for this pane (another reporter holds it): {}", e.message);
+                }
                 Outcome::Refused
             }
             Err(e) => {

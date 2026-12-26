@@ -19,7 +19,10 @@ export function RamblerRows() {
         help={
           <>
             <p>When you stop dictating, it drops the filler and false starts, applies your corrections and keeps your language. The prompt then fills the box, with “Use raw transcript” and Undo.</p>
-            <p>What you said goes to that host's omp and its model provider.</p>
+            <p>
+              To know which word you meant and what “the second one” is, it is told the newest messages, the question that waits with its options, what the box holds already and your project's names; in Dispatch, what the repository is and who works on what in it.
+            </p>
+            <p>All of it goes with what you said to that host's omp and its model provider, a secret by its name alone.</p>
           </>
         }
       >

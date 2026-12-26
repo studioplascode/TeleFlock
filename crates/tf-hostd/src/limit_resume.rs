@@ -267,6 +267,7 @@ fn blocked(a: &mut LimitAccount, until: Millis) {
             status: LimitStatus::Exhausted,
             amount: None,
             limit: None,
+            remaining: None,
             unit: "unknown".into(),
             notes: vec![],
             samples: vec![],
@@ -326,44 +327,50 @@ pub async fn on_turn_error(ctx: &Ctx, root_sid: &str, e: &TurnError) {
         _ => (Usage::Unknown, Vec::new()),
     };
     let kind = if usage.out() && !refused { AutoResumeKind::UsageLimit } else { kind };
-    let prev = r.ticket(&ctx.herdr_session, root_sid).filter(|t| t.kind != AutoResumeKind::Restart);
+    let session_file = ctx.bridge.by_session(root_sid).and_then(|b| b.session_file).or_else(|| e.main.then(|| e.session_file.clone()).flatten());
     let now = now_ms();
-    // Resumed and stopped again soon after: wait at least a backoff step, growing per repeat.
-    let streak = if prev.is_none() { restop_streak(root_sid, now) } else { 0 };
-    let (mut at, mut basis) = due(usage, e.retry_at.filter(|_| limit), prev.as_ref().map_or(0, |t| t.attempts), now);
-    if streak > 0 {
-        let floor = now + BACKOFF_MS[(streak as usize - 1).min(BACKOFF_MS.len() - 1)];
-        if floor > at {
-            (at, basis) = (floor, ResumeBasis::Backoff);
+    let mut streak = 0;
+    r.open_on(&ctx.herdr_session, root_sid, |there| {
+        let prev = there.filter(|t| t.kind != AutoResumeKind::Restart);
+        let (mut at, mut basis) = due(usage, e.retry_at.filter(|_| limit), prev.map_or(0, |t| t.attempts), now);
+        // Resumed and stopped again soon after: wait at least a backoff step, growing per repeat.
+        if prev.is_none() {
+            streak = restop_streak(root_sid, now);
         }
-    }
-    let mut subagent_ids = prev.as_ref().map(|t| t.subagent_ids.clone()).unwrap_or_default();
-    if !e.main && !subagent_ids.contains(&e.agent_id) {
-        subagent_ids.push(e.agent_id.clone());
-    }
-    let kind = match prev.as_ref() {
-        Some(t) if rank(t.kind) > rank(kind) => t.kind,
-        _ => kind,
-    };
-    let (resume_at, basis) = match prev.as_ref().and_then(|t| t.resume_at.zip(t.basis)) {
-        Some((p, pb)) if p > at => (p, pb),
-        _ => (at, basis),
-    };
-    let init = TicketInit {
-        reason: reason(kind, e),
-        session_file: ctx.bridge.by_session(root_sid).and_then(|b| b.session_file).or_else(|| e.main.then(|| e.session_file.clone()).flatten()),
-        root: e.main || prev.as_ref().is_some_and(|t| t.root),
-        subagent_ids,
-        provider: e.provider.clone(),
-        model: e.model.clone(),
-        resume_at: Some(resume_at),
-        basis: Some(basis),
-        no_access: no_access.clone(),
-        refused_model: refused,
-        refused_by: (refused && !e.main).then(|| crate::recovery::RefusedBy { agent_id: e.agent_id.clone(), session_id: own_sid.clone() }),
-    };
-    info!(session = %root_sid, agent = %e.agent_id, ?kind, resume_at, ?basis, streak, "auto-resume: the provider stopped the turn");
-    r.open(&ctx.herdr_session, kind, root_sid, init);
+        if streak > 0 {
+            let floor = now + BACKOFF_MS[(streak as usize - 1).min(BACKOFF_MS.len() - 1)];
+            if floor > at {
+                (at, basis) = (floor, ResumeBasis::Backoff);
+            }
+        }
+        let mut subagent_ids = prev.map(|t| t.subagent_ids.clone()).unwrap_or_default();
+        if !e.main && !subagent_ids.contains(&e.agent_id) {
+            subagent_ids.push(e.agent_id.clone());
+        }
+        let kind = match prev {
+            Some(t) if rank(t.kind) > rank(kind) => t.kind,
+            _ => kind,
+        };
+        let (resume_at, basis) = match prev.and_then(|t| t.resume_at.zip(t.basis)) {
+            Some((p, pb)) if p > at => (p, pb),
+            _ => (at, basis),
+        };
+        info!(session = %root_sid, agent = %e.agent_id, ?kind, resume_at, ?basis, streak, "auto-resume: the provider stopped the turn");
+        let init = TicketInit {
+            reason: reason(kind, e),
+            session_file,
+            root: e.main || prev.is_some_and(|t| t.root),
+            subagent_ids,
+            provider: e.provider.clone(),
+            model: e.model.clone(),
+            resume_at: Some(resume_at),
+            basis: Some(basis),
+            no_access: no_access.clone(),
+            refused_model: refused,
+            refused_by: (refused && !e.main).then(|| crate::recovery::RefusedBy { agent_id: e.agent_id.clone(), session_id: own_sid.clone() }),
+        };
+        (kind, init)
+    });
     if usage == Usage::NoAccess {
         r.hold(&ctx.herdr_session, root_sid, no_access_reason(e.provider.as_deref().unwrap_or("provider"), e.model.as_deref(), &no_access));
     } else if streak >= MAX_RESTOPS {
@@ -810,7 +817,7 @@ fn went_on(file: &Path, at: Millis) -> bool {
                     _ => false,
                 }
             }
-            Some("custom_message") => e.get("customType").and_then(Value::as_str).is_some_and(|c| c.starts_with("irc")),
+            Some("custom_message") => e.get("customType").and_then(Value::as_str).is_some_and(|c| c.starts_with("irc") || c == tf_collab::replica::BTW_INJECT),
             _ => false,
         };
         if prompt {
@@ -862,9 +869,9 @@ pub fn follow(ctx: &Arc<Ctx>) {
 }
 
 /// The daemon's part (`daemon::async_main`): every 2.1.0 bridge learns whether its `context` guard
-/// is on when it says hello and whenever the host setting changes; a limit stop reported before any
-/// board was built (no app connected since hostd started) brings up the contexts of the herdr
-/// sessions this host knows, whose [`follow`] then reconciles it.
+/// is on when it says hello and whenever the host setting changes; a limit stop that no board shows
+/// (no app connected since hostd started) brings up the contexts of the herdr sessions this host
+/// knows and whose server runs; their [`follow`] then reconciles it.
 pub fn start(daemon: &Arc<Daemon>) {
     let weak = Arc::downgrade(daemon);
     let bridge = daemon.bridge.clone();
@@ -893,14 +900,11 @@ pub fn start(daemon: &Arc<Daemon>) {
                     Ok(BridgeEvent::Connected { session } | BridgeEvent::SessionSwitch { session, .. }) if session.caps.limit_guard => {
                         push_guard(&bridge, session.session_id, crate::recovery::get().is_some_and(|r| r.enabled()));
                     }
-                    Ok(BridgeEvent::TurnError { .. }) => {
+                    Ok(BridgeEvent::TurnError { session_id, .. }) => {
                         let Some(d) = weak.upgrade() else { return };
-                        let known: Vec<String> = d.persist.read(|p| p.sessions.keys().cloned().collect());
                         tokio::spawn(async move {
-                            for name in known {
-                                if let Err(e) = d.ctx_for(&name).await {
-                                    warn!(session = %name, "auto-resume: herdr session not available: {}", e.message);
-                                }
+                            if !d.all_ctxs().await.iter().any(|c| shows(c, &session_id)) {
+                                crate::refusal::open_known(&d).await;
                             }
                         });
                     }
@@ -991,6 +995,7 @@ mod tests {
             used: Some(if status == LimitStatus::Exhausted { 1.0 } else { 0.4 }),
             amount: None,
             limit: None,
+            remaining: None,
             unit: "percent".into(),
             notes: vec![],
             samples: vec![],
@@ -1366,6 +1371,9 @@ mod tests {
         let prompt = format!("{LAB_ROOT}{}\n", r#"{"type":"message","id":"u2","timestamp":"2026-10-29T16:10:00.000Z","message":{"role":"user","content":[{"type":"text"}]}}"#);
         std::fs::write(&root, prompt).unwrap();
         assert!(went_on(&root, failed), "a prompt");
+        let from_btw = format!("{LAB_ROOT}{}\n", r#"{"type":"custom_message","id":"b1","timestamp":"2026-10-29T16:12:00.000Z","customType":"btw-inject"}"#);
+        std::fs::write(&root, from_btw).unwrap();
+        assert!(went_on(&root, failed), "a message the user sent on from a side answer");
         assert!(went_on(&dir.path().join("missing.jsonl"), failed), "unreadable: went on");
         // More than the window happened since: went on.
         let pad = "x".repeat(1000);

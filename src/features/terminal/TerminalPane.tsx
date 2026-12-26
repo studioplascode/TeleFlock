@@ -32,6 +32,7 @@ import { openTunnel, showPreview } from "@/features/preview/store";
 import { useHerdrHealth, useHostName } from "@/features/hosts/HerdrControls";
 import { herdrDown } from "@/features/hosts/herdrHealth";
 import { haptic } from "@/features/shell/haptics";
+import { leavesTerminal } from "@/features/shell/keyboard";
 import { PHASE_LABEL } from "@/features/shell/status";
 import { localhostUrlRanges } from "./frames";
 import { ImeCommits } from "./imeCommit";
@@ -95,7 +96,7 @@ const FONT_WAIT_MS = 120;
  * Smallest grid a pane's box can mean. Less is the box collapsing, not a layout: a closing split
  * squeezes its terminal to zero width for the exit animation. Applying that would resize the real
  * PTY, and herdr keeps the size after we let go, so the agent would re-wrap at 2 columns for every
- * later viewer (the board's live tile shows the pane at its driver's size).
+ * later viewer (a Wall tile shows the pane at its driver's size).
  */
 const MIN_COLS = 10;
 const MIN_ROWS = 2;
@@ -319,7 +320,7 @@ export function TerminalPane({
     [],
   );
 
-  /* ---------- renderer: WebGL unless the user opted out (board tiles stay on DOM: browsers cap live WebGL contexts) ---------- */
+  /* ---------- renderer: WebGL unless the user opted out (Wall tiles stay on DOM: browsers cap live WebGL contexts) ---------- */
   useEffect(() => {
     const term = termRef.current;
     if (!inst || !term || compact || renderer !== "webgl" || webglBroken) return;
@@ -794,8 +795,7 @@ export function TerminalPane({
         setFont(k === "0" ? DEFAULT_FONT_SIZE : fontSizeRef.current + (k === "-" ? -1 : 1));
         return false;
       }
-      // App shortcuts that must stay reachable from inside the terminal (palette, views).
-      if (ctrl && (k === "k" || /^[1-6]$/.test(k))) return false;
+      if (leavesTerminal(e)) return false;
       if (ctrl && e.shiftKey) return false;
       if ((e.key === "PageUp" || e.key === "PageDown") && !ctrl && !e.altKey) {
         e.preventDefault();

@@ -50,7 +50,6 @@ session="tf-lab-$lab"
 mock_port=18741
 dev_port=7441
 relay=47741
-token="renamectx-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -71,6 +70,7 @@ lab_path="$("$run" "$lab" --print-env | sed -n 's/^PATH=//p')"
 for rc in .profile .bashrc; do printf 'export PATH="%s:%s"\n' "$root/bin" "$lab_path" >"$home/$rc"; done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 agent="$root/omp-agent"
 logs="$root/logs"
 data="$root/devserver"
@@ -115,7 +115,7 @@ fi
 start mock "$logs/mock.out" env "MOCK_LOG=$logs/mock.log" "MOCK_REC=$logs/requests.jsonl" bun "$here/mock.ts"
 wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 
-start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token "$token"
+start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" --token-file "$root/devserver.token"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 cat >"$root/lab.env" <<EOT

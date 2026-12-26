@@ -59,13 +59,24 @@ export function label(item: PrFeedbackItem): string {
   return `💬 ${writer(item)} · ${place(item)}`;
 }
 
-/** The first line of what it says, for a tooltip or a row (HTML comments, which bots leave, skipped). */
+/** A line of Markdown as it reads: its links' and pictures' words, no marks for headings, quotes, lists, emphasis and code. */
+function unmarked(line: string): string {
+  return line
+    .replace(/^(?:\s*(?:#{1,6}|>|[-*+]|\d+[.)])\s+)+/, "")
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+    .replace(/(\*\*|__|~~|`+)(.+?)\1/g, "$2")
+    .replace(/(?<![\w*])([*_])(?=\S)([^*_]+?)(?<=\S)\1(?![\w*])/g, "$2")
+    .trim();
+}
+
+/** The first line of what it says, for a tooltip or a row (HTML comments, which bots leave, and rules skipped). */
 export function excerpt(text: string, max = 160): string {
   const line =
     text
       .split("\n")
-      .map((l) => l.trim())
-      .find((l) => l && !l.startsWith("<!--")) ?? "";
+      .filter((l) => !/^\s*(<!--|```|~~~|([-*_]\s*){3,}$)/.test(l))
+      .map(unmarked)
+      .find(Boolean) ?? "";
   return line.length > max ? `${line.slice(0, max - 1)}…` : line;
 }
 

@@ -236,9 +236,9 @@ export function Heartbeat({
     wakeRef.current = wake;
 
     const resize = () => {
-      const rect = wrap.getBoundingClientRect();
       dpr = Math.min(window.devicePixelRatio || 1, 2);
-      width = Math.max(1, Math.round(rect.width));
+      // As laid out: a layout animation around it stretches what getBoundingClientRect reads.
+      width = Math.max(1, wrap.offsetWidth);
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       canvas.style.width = `${width}px`;

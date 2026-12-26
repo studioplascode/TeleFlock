@@ -5,7 +5,7 @@ import { observeTransform } from "./observeScale";
 const TILE_MAX = Number.POSITIVE_INFINITY;
 
 describe("observeTransform", () => {
-  test("tail: a board tile is filled edge to edge, the grid's top cut, its bottom rows kept", () => {
+  test("tail: a Wall tile is filled edge to edge, the grid's top cut, its bottom rows kept", () => {
     // 110×32 pane at 7px (461×333 px) in a wide 569×148 tile
     const s = 569 / 461;
     expect(observeTransform({ width: 569, height: 148 }, { width: 461, height: 333 }, TILE_MAX, "tail")).toBe(

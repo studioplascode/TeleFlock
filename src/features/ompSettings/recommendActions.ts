@@ -43,11 +43,12 @@ export async function declineRecommendations(hostId: string, host: string, items
     }
   }
   const own = items.every((r) => r.source === "own");
+  const [s, that, its] = items.length === 1 ? ["", "that default", "its recommendation"] : ["s", "one of them", "its recommendations"];
   toast({
-    title: own ? `Kept your setting on ${host}` : `Kept omp's default on ${host}`,
+    title: own ? `Kept your setting${s} on ${host}` : `Kept omp's default${s} on ${host}`,
     description: own
-      ? "TeleFlock won't ask again unless it recommends another value. omp settings still shows its recommendation."
-      : "TeleFlock asks again only if omp changes that default. omp settings still shows its recommendation.",
+      ? `TeleFlock won't ask again unless it recommends another value. omp settings still shows ${its}.`
+      : `TeleFlock asks again only if omp changes ${that}. omp settings still shows ${its}.`,
     status: "done",
   });
   return true;

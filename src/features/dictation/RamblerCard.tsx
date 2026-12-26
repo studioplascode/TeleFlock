@@ -16,6 +16,8 @@ export interface RamblerCardProps {
   listening: boolean;
   /** The role asked to tidy (Settings → Dictation), named until the host says what runs. */
   role: string;
+  /** What shows before the first word. */
+  say?: string;
   /** While tidying: stop waiting and put the words in the box as dictated. */
   onUseRaw(): void;
   /** While tidying: stop, and put nothing in the box. */
@@ -43,7 +45,7 @@ function useTicking(on: boolean): number {
  * works on it: who tidies (role, model, thinking level), what it is doing and for how long, with "Use as dictated" and
  * "Cancel". A transcript too long to tidy says it stays as dictated.
  */
-export function RamblerCard({ state, interim, listening, role, onUseRaw, onCancel, mobile, tone }: RamblerCardProps) {
+export function RamblerCard({ state, interim, listening, role, say = "Say what you want done…", onUseRaw, onCancel, mobile, tone }: RamblerCardProps) {
   const heard = interim.trim();
   const sun = tone === "sun";
   const now = useTicking(state.thinking);
@@ -59,12 +61,12 @@ export function RamblerCard({ state, interim, listening, role, onUseRaw, onCance
       <div className="flex items-center gap-2">
         <Sparkles className="size-3.5 shrink-0 text-accent-hi" aria-hidden />
         <span className="kicker">Rambler</span>
-        <span className="ml-auto flex min-w-0 items-center gap-1.5 text-2xs font-bold text-mute">
+        <span className={cn("ml-auto flex min-w-0 items-center gap-1.5 text-2xs font-bold", sun ? "text-on-sun/85" : "text-mute")}>
           {state.error ? (
             <span className={sun ? "text-on-sun" : "text-warn"}>{state.error}</span>
           ) : state.thinking ? (
             <>
-              <Spinner size={12} />
+              <Spinner size={12} className={sun ? "[&_path]:stroke-current" : undefined} />
               <span className="truncate" data-testid="rambler-tidying">
                 {tidyingStatus(state.progress, role)}
               </span>
@@ -72,8 +74,8 @@ export function RamblerCard({ state, interim, listening, role, onUseRaw, onCance
             </>
           ) : listening ? (
             <>
-              <span className="tf-loop size-1.5 shrink-0 animate-breathe rounded-full bg-accent-hi [--tf-breath:1.1s]" aria-hidden />
-              <span>Listening · tidies when you stop</span>
+              <span className={cn("tf-loop size-1.5 shrink-0 animate-breathe rounded-full [--tf-breath:1.1s]", sun ? "bg-white" : "bg-accent-hi")} aria-hidden />
+              <span className="truncate">Listening · tidies when you stop</span>
             </>
           ) : null}
         </span>
@@ -92,8 +94,8 @@ export function RamblerCard({ state, interim, listening, role, onUseRaw, onCance
         )}
         data-testid="rambler-live"
       >
-        {state.raw || (!heard && <span className={sun ? "opacity-80" : "text-mute"}>Say what you want done…</span>)}
-        {heard && <span className="text-mute-2 italic">{`${state.raw ? " " : ""}${heard}`}</span>}
+        {state.raw || (!heard && <span className={sun ? "opacity-80" : "text-mute"}>{say}</span>)}
+        {heard && <span className={cn("italic", sun ? "text-on-sun/75" : "text-mute-2")}>{`${state.raw ? " " : ""}${heard}`}</span>}
       </div>
       {state.thinking && (
         <div className="mt-1 flex items-center justify-end gap-0.5">
@@ -159,12 +161,12 @@ export function RamblerResult({ cleaned, usingRaw, canSwap, error, role, model, 
     <div className={cn(tone === "sun" ? sunShell : shell, "flex flex-wrap items-center gap-x-2 gap-y-1 px-2.5 py-1.5", mobile && "text-[13px]")} role="status" aria-label="Rambler">
       <Sparkles className="size-3.5 shrink-0 text-accent-hi" aria-hidden />
       <span className="min-w-0 flex-1 basis-40">
-        {cleaned ? (usingRaw ? "Raw transcript in the box" : model ? <>Tidied by {rambleWho(role, model)}</> : <>Tidied by the {role} model</>) : <>Kept as dictated{error ? <span className="font-medium text-mute"> · {error}</span> : null}</>}
+        {cleaned ? (usingRaw ? "Raw transcript in the box" : model ? <>Tidied by {rambleWho(role, model)}</> : <>Tidied by the {role} model</>) : <>Kept as dictated{error ? <span className={cn("font-medium", tone === "sun" ? "text-on-sun/85" : "text-mute")}> · {error}</span> : null}</>}
       </span>
       <span className="ml-auto flex shrink-0 items-center gap-0.5">
         {canSwap && (
           <Button size="sm" variant="ghost" onClick={onSwap}>
-            {usingRaw ? "Use tidied prompt" : "Use raw transcript"}
+            {usingRaw ? "Use tidied text" : "Use raw transcript"}
           </Button>
         )}
         <Button size="sm" variant="ghost" onClick={onUndo}>

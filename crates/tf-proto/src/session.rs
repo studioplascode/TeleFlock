@@ -137,6 +137,17 @@ wire_struct! {
         /// (TeleFlock's bridge ≥ 2.5.0 in omp's TUI).
         #[serde(default)]
         pub shell: bool,
+        /// `agent.btwInject` works: the message a side answer drafted goes to the agent as omp sends
+        /// it (hosts ≥ 0.10.3, bridge ≥ 2.13.0, omp ≥ 19.8.2).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub btw_inject: bool,
+        /// omp has a side conversation of its own for what is asked while the agent works
+        /// (`agent.btw` with `aside`; hosts ≥ 0.10.3, bridge ≥ 2.13.0, omp ≥ 19.8.2): a question
+        /// asked while another is answered waits for it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub btw_aside: bool,
     }
 }
 
@@ -218,6 +229,11 @@ wire_struct! {
         pub steering: bool,
         /// Synthetic/system-originated user turn (todo reminders, async results, …).
         pub synthetic: bool,
+        /// A message a `/btw` side answer drafted and the user sent on (omp's `btw-inject`, hosts
+        /// ≥ 0.10.3). Older hosts report it as synthetic, `btw-inject` its author.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub from_btw: bool,
     }
 }
 
@@ -272,6 +288,10 @@ wire_struct! {
         pub since: Option<Millis>,
         /// Provider returned encrypted/redacted thinking only.
         pub redacted: bool,
+        /// What the model is thinking about, where the provider writes short titles in place of a
+        /// summary (omp ≥ 19.8 with `thinkingTitles`): the newest one. `text` then holds them all,
+        /// one per line (hosts ≥ 0.10.3).
+        pub title: Option<String>,
     }
 }
 
@@ -543,6 +563,19 @@ wire_struct! {
         pub question: String,
         pub options: Vec<String>,
         pub answer: Option<String>,
+        /// The notes on it (omp's `OptionNote`s, hosts ≥ 0.10.3).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<AskNote>>", optional)]
+        pub notes: Vec<AskNote>,
+    }
+}
+
+wire_struct! {
+    /// A note the user wrote on an option of an ask form, picked or not, or on a deck's card.
+    pub struct AskNote {
+        /// The option's label; a card's side, or `Skip`.
+        pub option: String,
+        pub text: String,
     }
 }
 
@@ -727,8 +760,51 @@ wire_struct! {
         /// the row as a call of the model's.
         pub user_run: Option<UserRun>,
         /// A failed call of an MCP tool (hosts ≥ 0.10.0): its server and why it failed, from omp's
-        /// result. Apps before 0.10.0 ignore it and show the generic failed card.
+        /// result; an `eval` call names the MCP call that failed it (hosts ≥ 0.10.3). Apps before
+        /// 0.10.0 ignore it and show the generic failed card.
         pub mcp: Option<McpFailure>,
+        /// What to call the tool where its name isn't it: `server/tool` for an MCP tool (hosts
+        /// ≥ 0.10.3).
+        pub label: Option<String>,
+        /// Background jobs the call left running (omp's `details.backgroundJobs`, and an `eval` call
+        /// omp moved to the background itself), as `jobs.list` names them (hosts ≥ 0.10.3). A bash
+        /// call's own job is [`BashView::job`].
+        pub jobs: Option<Vec<ToolJob>>,
+        /// A `write` to omp's settings (`cfg://…`, hosts ≥ 0.10.3): what it changed, in place of a
+        /// view. Older hosts send it as a new file.
+        pub setting: Option<SettingChange>,
+    }
+}
+
+wire_struct! {
+    /// A background job a call left running ([`ToolItem::jobs`]).
+    pub struct ToolJob {
+        /// omp's job id (`Job.id`).
+        pub id: String,
+        /// omp's words for what it runs; absent where the call itself is the job.
+        pub label: Option<String>,
+    }
+}
+
+wire_struct! {
+    /// What a `write` to `cfg://<setting>` did (omp's `CfgWriteDetails`): its words, values as omp
+    /// prints them (credentials hidden).
+    pub struct SettingChange {
+        /// The setting (`task.perCallModel`).
+        pub path: String,
+        /// Its value before.
+        pub previous: Option<String>,
+        pub value: String,
+        /// `applied`, `declined` (the user said no) or `unchanged` (it already had the value).
+        /// Absent while the call runs, and for one that failed.
+        pub outcome: Option<String>,
+        /// Written to omp's settings file; else it holds for this session.
+        pub saved: bool,
+        /// Saved, but the session goes by this other value: a project's settings or the
+        /// environment decide it.
+        pub effective: Option<String>,
+        /// The model preset a save changed in place of the settings file.
+        pub preset: Option<String>,
     }
 }
 
@@ -758,11 +834,52 @@ wire_struct! {
 }
 
 wire_struct! {
+    /// omp made room in the model's context: a compaction, a handoff, a pass that only cut old
+    /// output out (a shake, a spotlight), or a branch the session left summed up. Hosts before
+    /// 0.10.3 send `summary` (omp's short one) and `tokens_before` alone.
     pub struct CompactionItem {
         pub id: String,
         pub at: Millis,
+        /// The summary the model goes on with, as Markdown; with `no_summary` a sentence on what
+        /// became of the older messages instead.
         pub summary: String,
+        /// The context's tokens before it, and right after.
         pub tokens_before: Option<u64>,
+        pub tokens_after: Option<u64>,
+        /// The tokens it took out, where omp counted those and not what was left.
+        pub tokens_freed: Option<u64>,
+        /// How, in omp's word: `remote`, `snapcompact`, `handoff`, `soft`, `spotlight`, `shake`,
+        /// `smolscan` ([`crate::compaction_words`]).
+        pub method: Option<String>,
+        /// When omp did it with no turn running, in its word: `idle-timer` (the session rested),
+        /// `cold-resume` (it came back to a cold cache), `model-switch`.
+        pub trigger: Option<String>,
+        /// The method omp tried before this one and gave up.
+        pub fallback_from: Option<String>,
+        /// Nobody can read a summary: there is none, or only the model can.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub no_summary: bool,
+        /// omp's warning about it (it freed too little).
+        pub warning: Option<String>,
+        /// The files omp noted the summed-up part worked with.
+        pub files: Option<CompactionFiles>,
+        /// Not the session's own past: a branch it left (`/tree`), summed up where it went on.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub branch: bool,
+    }
+}
+
+wire_struct! {
+    /// The files a compaction's summary names ([`CompactionItem::files`]): the first of each kind,
+    /// as omp wrote them, and how many there are.
+    pub struct CompactionFiles {
+        pub changed: Vec<String>,
+        pub changed_count: u32,
+        /// Read, not changed.
+        pub read: Vec<String>,
+        pub read_count: u32,
     }
 }
 
@@ -901,6 +1018,27 @@ wire_struct! {
         /// A `<booldeck>` card of an ask form (omp ≥ 19.4, bridge ≥ 2.9.0): a yes / no question
         /// to draw as a card, answered with one of its two sides; `Answer.skip` leaves it out.
         pub card: Option<SwipeCard>,
+        /// The question takes a note along with whatever answers it, a skip too: `Answer.note`
+        /// (a card of omp ≥ 19.7, bridge ≥ 2.13.0, hosts ≥ 0.10.3).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        pub can_note: bool,
+        /// The note it has (Back brought it up again).
+        pub note: Option<String>,
+        /// A text field of an ask form (bridge ≥ 2.13.0, hosts ≥ 0.10.3): what it takes. Absent for
+        /// other questions and from older bridges: any text, on several lines.
+        pub input: Option<AskInput>,
+    }
+}
+
+wire_struct! {
+    /// The control behind a text question ([`AskStep::input`], omp's `TextField`).
+    pub struct AskInput {
+        /// Its `<input type>` (`text`, `number`, `date`, `email`, `url`, …), or `textarea`. A type
+        /// the app doesn't know is a line of text.
+        #[serde(rename = "type")]
+        pub kind: String,
+        pub placeholder: Option<String>,
     }
 }
 
@@ -930,6 +1068,8 @@ wire_struct! {
         pub ui: Option<UiRequest>,
         /// Present when the client passed `have` (`sessionSync` feature).
         pub sync: Option<SessionSync>,
+        /// The app's own copy: the host's newest rows are still on their way (set by the app core).
+        pub cached: Option<bool>,
     }
 }
 

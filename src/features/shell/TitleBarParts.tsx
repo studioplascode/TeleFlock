@@ -13,97 +13,103 @@ import {
   Kbd,
   NumberTicker,
   popIn,
-  Sparkline,
   StatusOrb,
   type Status,
   Tooltip,
   useNow,
 } from "@/design";
-import { navigate, useHostStates, useHosts, useUi } from "@/core";
-import type { HostHealth } from "@/core/gen";
+import { navigate, useCore, useHosts, useUi } from "@/core";
+import type { HostProfile } from "@/core/gen";
 import { connAction, connect, disconnect } from "@/features/hosts/ConnStatusCard";
+import { HostVitals, MetricLines } from "@/features/hosts/HostMetrics";
+import { describeVitals } from "@/features/hosts/metrics";
 import { hostAccent } from "@/features/hosts/kinds";
 import { useHealthHistory } from "./healthHistory";
 import { useFlockCounts, useGlobalMood, useGlobalPulse } from "./liveness";
 import { connSummary, hostsHealth, orbPhase, PHASE_LABEL, PHASE_STATUS } from "./status";
 import { ACTIONS } from "./vocab";
 
-/** CPU sparkline and RAM bar for an online host, under its row in the host menu. */
+/** An online host's first metrics under its row in the host menu. */
 function HostHealthLine({ hostId, name }: { hostId: string; name: string }) {
-  const { health, cpu } = useHealthHistory(hostId);
-  if (!health) return null;
-  const cpuPct = Math.round(health.cpuPct);
-  const mem = health.memTotal ? Math.round((health.memUsed / health.memTotal) * 100) : 0;
+  const view = useHealthHistory(hostId);
+  if (!view.health) return null;
   return (
-    <span className="flex items-center gap-1.5 text-[10px] font-semibold text-mute-2" title={`${name}: CPU ${cpuPct}% · RAM ${mem}% · load ${health.load1.toFixed(2)}`}>
-      <span>cpu</span>
-      <Sparkline values={cpu.length > 1 ? cpu : [health.cpuPct, health.cpuPct]} height={12} status="idle" live={false} className="min-w-0 flex-1" aria-label={`${name} CPU`} />
-      <span className="w-7 text-right font-mono tabular">{cpuPct}%</span>
-      <span className="ml-1">ram</span>
-      <span className="relative h-1 w-8 shrink-0 overflow-hidden rounded-full bg-ink/8" aria-hidden>
-        <span className={cn("tf-glide-width absolute inset-y-0 left-0 rounded-full", mem >= 90 ? "bg-warn" : "bg-ink/47")} style={{ width: `${mem}%` }} />
-      </span>
-      <span className="w-7 text-right font-mono tabular">{mem}%</span>
+    // a menu item makes every svg in it an icon's size; the CPU's line is as wide as its meter
+    <span title={`${name}: ${describeVitals(view.health)}`} className="[&_svg]:size-full!">
+      <MetricLines view={view} className="text-[10px] font-semibold text-mute-2 [--line:14px]" />
     </span>
   );
 }
 
-const gb = (bytes: number) => (bytes / 2 ** 30).toFixed(1);
-/** Hosts shown in the title bar at 2xl (in the hosts' own order, so values never reorder); a narrower window shows the first only. */
+/** Hosts shown in the title bar where it has the room (in the hosts' own order, so values never reorder); else the first only. */
 const LOAD_SHOWN = 3;
+/** From this width of the bar's free room the hosts after the first show, and "+k" counts what is past them. */
+const OTHERS = "hidden @min-[37rem]/bar:flex";
+/**
+ * From which width of the free room the rest shows beside the hosts' numbers, by how many hosts there are (none, one, two,
+ * more): the heartbeat, its words, the numbers' meters. CPU, memory and disk of each host shown come first: they take
+ * 184 px, 304 with meters; the heartbeat takes 122, its words as much, "+k" 22.
+ */
+const BESIDE = [
+  { heart: "hidden @min-[8rem]/bar:flex", words: "hidden @min-[15.5rem]/bar:block", meter: "" },
+  { heart: "hidden @min-[19.25rem]/bar:flex", words: "hidden @min-[41.5rem]/bar:block", meter: "hidden @min-[26.75rem]/bar:block" },
+  { heart: "hidden @min-[20.5rem]/bar:flex", words: "hidden @min-[38.5rem]/bar:block", meter: "hidden @min-[28rem]/bar:block @min-[37rem]/bar:hidden @min-[53.5rem]/bar:block" },
+  {
+    heart: "hidden @min-[20.5rem]/bar:flex @min-[37rem]/bar:hidden @min-[43.5rem]/bar:flex",
+    words: "hidden @min-[51.5rem]/bar:block",
+    meter: "hidden @min-[28rem]/bar:block @min-[37rem]/bar:hidden @min-[74rem]/bar:block",
+  },
+] as const;
 
-/** One host's live numbers: swatch, CPU sparkline + %, RAM bar. Fixed widths and tabular digits, so values never shift the bar. */
-function HostLoadItem({ hostId, name, color, health, latencyMs, first }: { hostId: string; name: string; color: string | null | undefined; health: HostHealth; latencyMs?: number; first: boolean }) {
-  const { cpu } = useHealthHistory(hostId);
-  const cpuPct = Math.round(health.cpuPct);
-  const mem = health.memTotal ? Math.round((health.memUsed / health.memTotal) * 100) : 0;
-  const tip = `${name} · CPU ${cpuPct}% (${health.cores} cores) · RAM ${gb(health.memUsed)}/${gb(health.memTotal)} GB (${mem}%) · load ${health.load1.toFixed(2)}${latencyMs !== undefined ? ` · ${Math.round(latencyMs)} ms` : ""}`;
+/** One host in the title bar: its swatch and its metrics, as many as fit its share of the room. */
+function HostLoadItem({ host, first, meter }: { host: HostProfile; first: boolean; meter: string }) {
+  const view = useHealthHistory(host.id);
+  if (!view.health) return null;
   return (
-    <Tooltip content={tip}>
+    <Tooltip content={<HostVitals hostId={host.id} />} className="max-w-none">
       <button
         type="button"
         onClick={() => navigate({ name: "hosts" })}
-        aria-label={tip}
-        className={cn("h-7 shrink-0 items-center gap-1.5 rounded-full px-1.5 text-[10px] font-semibold text-mute-2 focus-ring hover:bg-ink/6", first ? "flex" : "hidden 2xl:flex")}
+        aria-label={`${host.name}: ${describeVitals(view.health)}`}
+        className={cn("h-7 max-w-max min-w-0 flex-1 items-center rounded-full px-1.5 focus-ring hover:bg-ink/6", first ? "flex" : OTHERS)}
       >
-        <span className="size-2 shrink-0 rounded-[2px]" style={{ background: hostAccent(color) }} aria-hidden />
-        <Sparkline values={cpu.length > 1 ? cpu : [health.cpuPct, health.cpuPct]} height={12} status="idle" live={false} className="w-9 shrink-0" aria-label={`${name} CPU`} />
-        <span className="w-6 text-right font-mono tabular">{cpuPct}%</span>
-        <span className="relative h-1 w-7 shrink-0 overflow-hidden rounded-full bg-ink/8" aria-hidden>
-          <span className={cn("tf-glide-width absolute inset-y-0 left-0 rounded-full", mem >= 90 ? "bg-warn" : "bg-ink/47")} style={{ width: `${mem}%` }} />
-        </span>
+        <MetricLines
+          view={view}
+          meter={meter}
+          className="text-[10px] font-semibold text-mute-2 [--line:28px]"
+          lead={<span className="mr-0.5 size-2 shrink-0 rounded-[2px]" style={{ background: hostAccent(host.color) }} aria-hidden />}
+        />
       </button>
     </Tooltip>
   );
 }
 
 /**
- * Live host utilization in the title bar (from xl up): CPU sparkline and RAM bar of the filtered host, or with "All hosts"
- * of the online hosts (the first below 2xl, three from 2xl, then "+k"). Hosts that aren't online show no numbers;
- * a filtered host that is down says so. Hover/focus gives CPU, RAM, load and latency; click opens Hosts.
+ * The title bar's free room: how loaded the hosts are, then the global heartbeat. The filtered host, or with "All hosts"
+ * the online ones (the first, where there is room three, then "+k"), each with as many of its metrics as fit, in their
+ * order (`hostMetrics`); its tooltip lists them all, a click opens Hosts. Hosts that aren't online show no numbers; a
+ * filtered host that is down says so.
  */
-export function HostLoad({ className }: { className?: string }) {
+export function BarStatus() {
   const { profiles, status, filter } = useHosts();
-  const states = useHostStates();
-  const shown = profiles
-    .flatMap((p) => {
-      const health = states[p.id]?.health;
-      return status[p.id]?.phase === "online" && health ? [{ p, health }] : [];
-    })
-    .filter(({ p }) => filter === "all" || p.id === filter);
-  const extra = shown.length - LOAD_SHOWN;
-  if (shown.length === 0) {
-    const down = filter === "all" ? undefined : profiles.find((p) => p.id === filter);
-    return down ? <span className={cn("hidden w-28 shrink-0 truncate font-mono text-2xs text-mute-2 xl:block", className)}>{down.name} offline</span> : null;
-  }
+  const measured = useCore((s) => profiles.flatMap((p) => (s.hosts[p.id]?.state.health ? [p.id] : [])).join("\n")).split("\n");
+  const shown = profiles.filter((p) => status[p.id]?.phase === "online" && measured.includes(p.id) && (filter === "all" || p.id === filter));
+  const beside = BESIDE[Math.min(shown.length, LOAD_SHOWN)] ?? BESIDE[0];
+  const down = shown.length === 0 && filter !== "all" ? profiles.find((p) => p.id === filter) : undefined;
   return (
-    <div role="group" aria-label="Host utilization" className={cn("hidden items-center xl:flex", className)}>
-      {shown.slice(0, LOAD_SHOWN).map(({ p, health }, i) => (
-        <HostLoadItem key={p.id} hostId={p.id} name={p.name} color={p.color} health={health} latencyMs={status[p.id]?.latencyMs} first={i === 0} />
-      ))}
-      {shown.length > 1 && <span className="ml-0.5 font-mono text-2xs text-mute-2 tabular 2xl:hidden">+{shown.length - 1}</span>}
-      {extra > 0 && <span className="ml-0.5 hidden font-mono text-2xs text-mute-2 tabular 2xl:inline">+{extra}</span>}
-    </div>
+    <>
+      {down && <span className="hidden max-w-28 shrink-0 truncate font-mono text-2xs text-mute-2 @min-[8rem]/bar:block">{down.name} offline</span>}
+      {shown.length > 0 && (
+        <div role="group" aria-label="Host utilization" className="hidden min-w-0 items-center @min-[6rem]/bar:flex">
+          {shown.slice(0, LOAD_SHOWN).map((p, i) => (
+            <HostLoadItem key={p.id} host={p} first={i === 0} meter={beside.meter} />
+          ))}
+          {shown.length > 1 && <span className="ml-0.5 shrink-0 font-mono text-2xs text-mute-2 tabular @min-[37rem]/bar:hidden">+{shown.length - 1}</span>}
+          {shown.length > LOAD_SHOWN && <span className={cn("ml-0.5 shrink-0 font-mono text-2xs text-mute-2 tabular", OTHERS)}>+{shown.length - LOAD_SHOWN}</span>}
+        </div>
+      )}
+      <GlobalHeartbeat className={beside.heart} words={beside.words} />
+    </>
   );
 }
 
@@ -133,11 +139,12 @@ export function HostPill() {
         >
           <StatusOrb status={orb} size={8} label={null} />
           <span className="max-w-[140px] truncate">{label}</span>
-          <span className="font-mono text-2xs font-semibold text-mute tabular">{detail}</span>
+          {/* room for "999 ms": a ping must not move what follows the pill */}
+          <span className="min-w-[6ch] text-right font-mono text-2xs font-semibold text-mute tabular">{detail}</span>
           <ChevronDown className="size-3.5 text-mute" />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" className="w-80">
+      <DropdownMenuContent align="start" className="w-[344px]">
         <DropdownMenuLabel>Hosts</DropdownMenuLabel>
         {profiles.length > 1 && (
           <DropdownMenuItem icon={filter === "all" ? <Check /> : <PlugZap />} onSelect={() => setFilter("all")}>
@@ -199,8 +206,8 @@ export function HostPill() {
   );
 }
 
-/** Aggregated ECG of every agent: spikes on any pulse, flatlines when the whole flock is quiet. */
-export function GlobalHeartbeat({ className }: { className?: string }) {
+/** Aggregated ECG of every agent: spikes on any pulse, flatlines when the whole flock is quiet. `words`: classes of its age beside it. */
+function GlobalHeartbeat({ className, words }: { className: string; words: string }) {
   const { beat, lastAt } = useGlobalPulse();
   const mood = useGlobalMood();
   const { running } = useFlockCounts();
@@ -210,9 +217,9 @@ export function GlobalHeartbeat({ className }: { className?: string }) {
   const stale = running > 0 && lastAt !== undefined && now - lastAt > 120_000;
   return (
     <Tooltip content={running ? `${running} agent${running === 1 ? "" : "s"} running · ${age}` : `The flock is resting · ${age}`}>
-      <div className={cn("flex items-center gap-2", className)} role="img" aria-label={`Global heartbeat: ${running} running, ${age}`}>
+      <div className={cn("shrink-0 items-center gap-2", className)} role="img" aria-label={`Global heartbeat: ${running} running, ${age}`}>
         <Heartbeat beat={beat} lastEventAt={lastAt} status={status} height={22} showAge={false} staleAfterMs={120_000} className="w-[110px]" />
-        <span className={cn("shrink-0 font-mono text-2xs tabular transition-colors", stale ? "text-warn" : "text-mute")}>{age}</span>
+        <span className={cn("min-w-[18ch] font-mono text-2xs tabular transition-colors", words, stale ? "text-warn" : "text-mute")}>{age}</span>
       </div>
     </Tooltip>
   );
@@ -226,7 +233,7 @@ export function SearchField() {
     <button
       type="button"
       onClick={() => setPalette(true)}
-      className="group flex h-7 w-[220px] items-center gap-2 rounded-full bg-bg-deep/75 pr-1.5 pl-3 text-xs text-mute-2 shadow-[inset_0_0_0_1px_var(--color-line-2)] transition-[box-shadow,background-color] focus-ring hover:bg-bg-deep/90 hover:shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_45%,transparent)] max-[959px]:w-7 max-[959px]:justify-center max-[959px]:px-0 lg:w-[300px]"
+      className="group flex h-7 w-[220px] items-center gap-2 rounded-full bg-bg-deep/75 pr-1.5 pl-3 text-xs text-mute-2 shadow-[inset_0_0_0_1px_var(--color-line-2)] transition-[box-shadow,background-color] focus-ring hover:bg-bg-deep/90 hover:shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_45%,transparent)] max-[959px]:w-7 max-[959px]:justify-center max-[959px]:px-0 xl:w-[300px]"
       aria-label="Search and commands (Ctrl+K)"
       title="Search and commands (Ctrl+K)"
     >
@@ -261,8 +268,8 @@ export function NeedsCounter() {
               {/* The glow as its own layer, keyed like the ping: replays without remounting the focusable button. Inline position: `sun-pulse` sets `relative`. */}
               <span key={needs} aria-hidden className="sun-pulse pointer-events-none rounded-[inherit]" style={{ position: "absolute", inset: 0 }} />
               <span className="relative grid size-4 place-items-center">
-                <span key={needs} className="tf-loop absolute inset-0 animate-ping rounded-full bg-white/60" />
-                <span className="size-2 rounded-full bg-white" />
+                <span key={needs} className="tf-loop absolute inset-0 animate-ping rounded-full bg-on-sun/60" />
+                <span className="size-2 rounded-full bg-on-sun" />
               </span>
               <NumberTicker value={needs} />
               <span>need{needs === 1 ? "s" : ""} you</span>

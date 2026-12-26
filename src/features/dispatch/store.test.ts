@@ -91,6 +91,21 @@ describe("hosts, images and workload", () => {
   });
 });
 
+describe("what the hosts' remotes cost", () => {
+  test("remotes it knows already save nothing: every update of any host brings them again", async () => {
+    // Dynamic, as above: the store hydrates from localStorage at module load, so it must load after the stub.
+    const { useDispatch } = await import("./store");
+    const { learnRemotes } = useDispatch.getState();
+    learnRemotes({ "h\u0000/r/app": "github.com/acme/app" });
+    delete mem["tf.dispatch"];
+    learnRemotes({ "h\u0000/r/app": "github.com/acme/app" });
+    learnRemotes({});
+    expect(mem["tf.dispatch"]).toBeUndefined();
+    learnRemotes({ "h\u0000/r/app": "github.com/acme/app", "h\u0000/r/new": "github.com/acme/new" });
+    expect(JSON.parse(mem["tf.dispatch"] ?? "{}").state.remotes).toMatchObject({ "h\u0000/r/app": "github.com/acme/app", "h\u0000/r/new": "github.com/acme/new" });
+  });
+});
+
 describe("the Quick capture webview", () => {
   test("is told apart from the main window by its page", async () => {
     const { isCaptureWebview } = await import("./store");

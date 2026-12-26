@@ -1,3 +1,22 @@
+/**
+ * The pager's order: the lanes one after the other (who needs you, running, to review), and the open agent always
+ * somewhere in it. One that left them (marked done) keeps the place it had in `before`, so what comes next is still what
+ * came after it; one that was in none of them stands first.
+ */
+export function pagerKeys(lanes: readonly (readonly string[])[], current: string, before: readonly string[]): string[] {
+  const keys = [...new Set(lanes.flat())];
+  if (keys.includes(current)) return keys;
+  const ahead = before.slice(0, Math.max(0, before.indexOf(current))).findLast((k) => keys.includes(k));
+  keys.splice(ahead === undefined ? 0 : keys.indexOf(ahead) + 1, 0, current);
+  return keys;
+}
+
+/** The pager's agents from the one after `current` on, around to the one before it. */
+export function comingUp(keys: readonly string[], current: string): string[] {
+  const at = keys.indexOf(current);
+  return [...keys.slice(at + 1), ...keys.slice(0, at)];
+}
+
 /** A pager dot's tap target (px): every dot is a 32 px button, the dot drawn in its middle. */
 export const DOT_PX = 32;
 

@@ -2,7 +2,7 @@ import { FilePlus2, ListTodo, Send, X } from "lucide-react";
 import { type ReactNode, type SyntheticEvent, useState } from "react";
 import { useAgent } from "@/core";
 import type { FollowUp, FollowUpSource } from "@/core/gen";
-import { BottomSheet, Button, cn, Popover, PopoverContent, PopoverTrigger, Spinner } from "@/design";
+import { BottomSheet, Button, cn, ownPress, Popover, PopoverContent, PopoverTrigger, Spinner } from "@/design";
 import { Ticks } from "@/features/shell/Ticks";
 import { doNow, draftInDispatch, followUpsDone } from "./actions";
 import { followUpsLabel, followUpsOf } from "./replies";
@@ -14,7 +14,7 @@ const stop = (e: SyntheticEvent) => e.stopPropagation();
 
 function Shield({ children, className }: { children: ReactNode; className?: string }) {
   return (
-    <div className={className} onClick={stop} onPointerDown={stop} onKeyDown={stop}>
+    <div className={className} onClick={stop} onPointerDown={stop} onKeyDown={ownPress}>
       {children}
     </div>
   );

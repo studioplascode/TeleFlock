@@ -1,20 +1,23 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { create } from "zustand";
 import { type CoreState, core, toApiError, useCore, useHosts } from "@/core";
 import { isChat } from "@/core/chats";
 import { forgeWords, glabUnavailable } from "@/core/forge";
-import type { ApiError, Forge, PrStatusResult } from "@/core/gen";
+import type { ApiError, Forge, PrInfo, PrStatusResult } from "@/core/gen";
+import { coreStore } from "@/core/store/store";
 import { useInView } from "@/design";
-import { useShipMemo } from "./shipMemo";
+import { mergeChecking } from "@/features/review/fix";
+import { type ShipMemo, useShipMemo } from "./shipMemo";
 
 /*
- * Whether a Review/Done card's linked worktree has a merged or closed pull request, so the card can offer
- * "Delete worktree". Review's memo (`useShipMemo`) only knows worktrees Review has shown, so visible cards
- * ask `gh.prStatus` themselves: lazily (after a moment on screen), queued per host, cached per worktree and
- * branch, re-asked only when an answer expires. Never toasts: a host whose gh is missing or signed out just
- * gets no button (and is left alone for a while). A GitLab repository's merge request comes the same way
- * (the host asks glab, hosts ≥ 0.10.0): the quiet period is per host and forge, so a missing glab never stops
- * the GitHub cards of that host, nor a missing gh its GitLab ones.
+ * The pull request of a Review/Done card's linked worktree: merged or closed, the card can offer "Delete worktree";
+ * green or red, Next up knows what is left to do (`nextUp/`). Review's memo (`useShipMemo`) only knows worktrees Review
+ * has shown, so visible cards ask `gh.prStatus` themselves: lazily (after a moment on screen), queued per host, cached
+ * per worktree and branch, re-asked only when an answer expires or the agent ended another turn (it may have opened,
+ * pushed to or merged it). Never toasts: a host whose gh is missing or signed out just gets no button (and is left
+ * alone for a while). A GitLab repository's merge request comes the same way (the host asks glab, hosts ≥ 0.10.0): the
+ * quiet period is per host and forge, so a missing glab never stops the GitHub cards of that host, nor a missing gh its
+ * GitLab ones.
  */
 
 const MIN = 60_000;
@@ -25,9 +28,11 @@ export const PR_TTL = {
   shipped: 30 * MIN,
   /** Open: it may be merged on GitHub (or GitLab) any time. */
   open: 5 * MIN,
+  /** Open, and its checks run: what they say decides what is left to do on it. */
+  checks: 2 * MIN,
   /** No pull request yet. */
   none: 10 * MIN,
-  /** Timeouts, a host still connecting. */
+  /** Timeouts, a host still connecting, a forge that still works out whether it merges (GitHub begins when it is asked). */
   retry: MIN,
   /** No GitHub remote, gh (or glab) missing or signed out, …: nothing to offer for a while. */
   never: 60 * MIN,
@@ -42,10 +47,9 @@ const MERGED_STAGE = 4;
 
 /** What `gh.prStatus` last said about a linked worktree's branch. */
 export interface WorktreePr {
-  /** `OPEN` | `MERGED` | `CLOSED`; null = no pull request, or gh can't tell. */
-  state: string | null;
-  number?: number;
-  /** The forge that answered (`gitlab`: a merge request, `number` its iid); absent: GitHub, or not known. */
+  /** null = no pull request, or gh can't tell. */
+  pr: PrInfo | null;
+  /** The forge that answered (`gitlab`: a merge request, its number the iid); absent: GitHub, or not known. */
   forge?: Forge;
   /** Ask again after this (epoch ms). */
   until: number;
@@ -58,9 +62,10 @@ export interface ShippedPr {
   forge?: Forge;
 }
 
-export function prFromResult(r: PrStatusResult, now: number): WorktreePr {
-  if (!r.pr) return { state: null, forge: r.forge, until: now + PR_TTL.none };
-  return { state: r.pr.state, number: r.pr.number, forge: r.pr.forge ?? r.forge, until: now + (r.pr.state === "OPEN" ? PR_TTL.open : PR_TTL.shipped) };
+export function prFromResult({ pr, forge }: PrStatusResult, now: number): WorktreePr {
+  if (!pr) return { pr: null, forge, until: now + PR_TTL.none };
+  const ttl = pr.state !== "OPEN" ? PR_TTL.shipped : mergeChecking(pr) ? PR_TTL.retry : pr.checks?.pending ? PR_TTL.checks : PR_TTL.open;
+  return { pr, forge: pr.forge ?? forge, until: now + ttl };
 }
 
 /**
@@ -77,13 +82,17 @@ export function unavailableFor(e: ApiError): Forge[] {
 
 /** A failed check: transient failures keep what was known and retry soon; anything else hides the button for a while. */
 export function prFromError(e: ApiError, prev: WorktreePr | undefined, now: number): WorktreePr {
-  if (e.retryable || e.code === "timeout" || e.code === "not_connected") return { state: prev?.state ?? null, number: prev?.number, forge: prev?.forge, until: now + PR_TTL.retry };
+  if (e.retryable || e.code === "timeout" || e.code === "not_connected") return { pr: prev?.pr ?? null, forge: prev?.forge, until: now + PR_TTL.retry };
   // glab answers for GitLab repositories only: the worktree's forge is known from now on
-  return { state: null, forge: e.code === "glab_error" ? "gitlab" : e.code === "gh_error" ? "github" : prev?.forge, until: now + PR_TTL.never };
+  return { pr: null, forge: e.code === "glab_error" ? "gitlab" : e.code === "gh_error" ? "github" : prev?.forge, until: now + PR_TTL.never };
 }
 
-export function isShipped(pr: WorktreePr | undefined): pr is WorktreePr & { state: ShippedPr["state"] } {
-  return pr?.state === "MERGED" || pr?.state === "CLOSED";
+/** The worktree's pull request once it is merged or closed: as last answered, else as Review's memo has it. */
+export function shippedOf(known: WorktreePr | undefined, memo: ShipMemo | undefined, forge?: Forge): ShippedPr | null {
+  const pr = known?.pr;
+  if (pr?.state === "MERGED" || pr?.state === "CLOSED") return { state: pr.state, number: pr.number, forge: known?.forge ?? forge };
+  if (memo?.stage === MERGED_STAGE) return { state: "MERGED", number: memo.pr, forge };
+  return null;
 }
 
 /** "PR #96 is merged", "PR #12 was closed"; on GitLab "MR !96 is merged". */
@@ -92,7 +101,14 @@ export function shippedWords(pr: ShippedPr): string {
   return `${pr.number !== undefined ? `${w.short} ${w.ref(pr.number)}` : `Its ${w.noun}`} ${pr.state === "MERGED" ? "is merged" : "was closed"}`;
 }
 
-const usePrCache = create<{ byKey: Record<string, WorktreePr> }>()(() => ({ byKey: {} }));
+interface PrCache {
+  /** By worktree and branch (`Target.key`). */
+  byKey: Record<string, WorktreePr>;
+  /** What was last asked for each agent (`stampOf`). */
+  asked: Record<string, string>;
+}
+
+const usePrCache = create<PrCache>()(() => ({ byKey: {}, asked: {} }));
 
 const SEP = "\u0000";
 
@@ -125,6 +141,9 @@ function selectTarget(s: CoreState, agentKey: string): string | null {
   return [a.hostId, "", parked.path, a.branch ?? "", forge ?? ""].join(SEP);
 }
 
+/** The agent's worktree after its latest turn: an answer to a question asked before that says nothing about it. */
+const stampOf = (t: Target, turns: number) => `${t.key}${SEP}${turns}`;
+
 function parseTarget(t: string): Target {
   const [hostId = "", workspaceId = "", path = "", branch = "", forge = ""] = t.split(SEP);
   return { hostId, workspaceId, path, forge: forge === "github" || forge === "gitlab" ? forge : undefined, key: [hostId, path, branch].join(SEP) };
@@ -136,6 +155,8 @@ interface Job {
   hostId: string;
   key: string;
   cwd: string;
+  agentKey: string;
+  stamp: string;
 }
 
 const queue: Job[] = [];
@@ -194,14 +215,24 @@ async function ask(job: Job): Promise<void> {
     for (const f of unavailableFor(e)) quietUntil.set(`${job.hostId}${SEP}${f}`, now + PR_TTL.never);
     next = prFromError(e, usePrCache.getState().byKey[job.key], now);
   }
-  usePrCache.setState((s) => ({ byKey: { ...s.byKey, [job.key]: next } }));
+  usePrCache.setState((s) => ({ byKey: { ...s.byKey, [job.key]: next }, asked: { ...s.asked, [job.agentKey]: job.stamp } }));
 }
 
-function request(t: Target): void {
-  if (queued.has(t.key) || quiet(t.hostId, t.forge ?? usePrCache.getState().byKey[t.key]?.forge, Date.now())) return;
+/** No answer comes for this worktree for a while: its forge's CLI can't give one there. */
+const silent = (t: Target) => quiet(t.hostId, t.forge ?? usePrCache.getState().byKey[t.key]?.forge, Date.now());
+
+function request(t: Target, agentKey: string, turns: number): void {
+  if (queued.has(t.key) || silent(t)) return;
   queued.add(t.key);
-  queue.push({ hostId: t.hostId, key: t.key, cwd: t.path });
+  queue.push({ hostId: t.hostId, key: t.key, cwd: t.path, agentKey, stamp: stampOf(t, turns) });
   pump();
+}
+
+/** Asks about the agent's pull request again now: it was just merged from here. */
+export function recheckPr(agentKey: string): void {
+  const s = coreStore.getState();
+  const raw = selectTarget(s, agentKey);
+  if (raw) request(parseTarget(raw), agentKey, s.agents[agentKey]?.turns ?? 0);
 }
 
 /* ───────────── hooks ───────────── */
@@ -217,15 +248,49 @@ export function useShippedPr(agentKey: string, enabled = true): ShippedPr | null
   const online = useHosts((h) => !!t && h.status[t.hostId]?.phase === "online");
   const memo = useShipMemo((s) => (t ? s.byWorkspace[`${t.hostId}/${t.workspaceId}`] : undefined));
   const pr = usePrCache((s) => (t ? s.byKey[t.key] : undefined));
-  if (!t || !online) return null;
-  if (isShipped(pr)) return { state: pr.state, number: pr.number, forge: pr.forge ?? t.forge };
-  if (memo?.stage === MERGED_STAGE) return { state: "MERGED", number: memo.pr, forge: t.forge };
-  return null;
+  return t && online ? shippedOf(pr, memo, t.forge) : null;
+}
+
+/** What is known of the pull request of an agent's linked worktree. */
+export interface AgentPr {
+  /** As the forge last said it; absent without one. */
+  pr?: PrInfo;
+  /** It is merged or closed. */
+  shipped?: ShippedPr;
+  /** Asked since the agent's last turn (or there is nothing to ask): this is how it is now. */
+  sure: boolean;
+}
+
+/**
+ * What the board's cache holds of these agents' pull requests, by agent key. It asks nothing itself: mount a `PrProbe`
+ * for each agent whose answer matters.
+ */
+export function useAgentPrs(keys: readonly string[]): Readonly<Record<string, AgentPr>> {
+  const targets = useCore((s) => keys.map((k) => `${s.agents[k]?.turns ?? 0}\t${selectTarget(s, k) ?? ""}`).join("\n"));
+  const { byKey, asked } = usePrCache();
+  const memos = useShipMemo((s) => s.byWorkspace);
+  return useMemo(() => {
+    const out: Record<string, AgentPr> = {};
+    targets.split("\n").forEach((line, i) => {
+      const key = keys[i];
+      if (key === undefined) return;
+      const [turns, raw] = line.split("\t");
+      if (!raw) {
+        out[key] = { sure: true };
+        return;
+      }
+      const t = parseTarget(raw);
+      const known = byKey[t.key];
+      const shipped = shippedOf(known, memos[`${t.hostId}/${t.workspaceId}`], t.forge);
+      out[key] = { pr: known?.pr ?? undefined, shipped: shipped ?? undefined, sure: asked[key] === stampOf(t, Number(turns)) || silent(t) };
+    });
+    return out;
+  }, [keys, targets, byKey, asked, memos]);
 }
 
 /**
  * Invisible probe for a Review/Done card (mount inside its positioned surface): once the card has been
- * on screen for a moment, asks whether its linked worktree's PR (or GitLab MR) is merged or closed. Renders nothing
+ * on screen for a moment, asks what became of its linked worktree's PR (or GitLab MR). Renders nothing
  * without a linked worktree, while the host isn't online, or once Review already saw the PR merged.
  */
 export function PrProbe({ agentKey }: { agentKey: string }) {
@@ -238,18 +303,21 @@ export function PrProbe({ agentKey }: { agentKey: string }) {
   });
   if (!raw || !online || merged) return null;
   // keyed: a new worktree (or branch) gets a fresh observer
-  return <Probe key={raw} target={raw} />;
+  return <Probe key={raw} target={raw} agentKey={agentKey} />;
 }
 
-function Probe({ target }: { target: string }) {
+function Probe({ target, agentKey }: { target: string; agentKey: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   const inView = useInView(ref, "0px");
+  const turns = useCore((s) => s.agents[agentKey]?.turns ?? 0);
   const until = usePrCache((s) => s.byKey[parseTarget(target).key]?.until ?? 0);
+  const current = usePrCache((s) => s.asked[agentKey] === stampOf(parseTarget(target), turns));
   useEffect(() => {
     if (!inView) return;
-    // first ask after a short dwell; afterwards when the answer expires, if the card is still on screen
-    const timer = window.setTimeout(() => request(parseTarget(target)), Math.max(DWELL_MS, until - Date.now()));
+    // first ask, and the one after another turn, once the card is on screen for a moment; then when the answer expires, if
+    // it still is. Dropped while another agent's question about the same worktree is out, it goes once that is answered.
+    const timer = window.setTimeout(() => request(parseTarget(target), agentKey, turns), Math.max(DWELL_MS, current ? until - Date.now() : 0));
     return () => window.clearTimeout(timer);
-  }, [inView, until, target]);
+  }, [inView, until, current, target, agentKey, turns]);
   return <span ref={ref} aria-hidden className="pointer-events-none absolute inset-0" />;
 }

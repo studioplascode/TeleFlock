@@ -12,4 +12,8 @@ roles: Array<RoleBinding>,
  * The omp model preset new sessions start on (omp ≥ 19.6.1 `modelPreset`, set by
  * `/modelpreset switch`), when it exists (hosts ≥ 0.10.0).
  */
-preset?: string, };
+preset?: string, 
+/**
+ * This is the last catalog; the host reads a newer one now (only for an ask with `waitMs`).
+ */
+refreshing?: boolean, };

@@ -1,6 +1,6 @@
 import { ChevronDown } from "lucide-react";
 import { type CSSProperties, useLayoutEffect, useRef, useState } from "react";
-import { cn } from "@/design";
+import { cn, ownPress } from "@/design";
 import { Markdown } from "../markdown/Markdown";
 
 /** Where the context is drawn: the session ask card, Inbox/HUD panels, desktop board cards, phone Flock cards. */
@@ -8,7 +8,7 @@ export type AgentSaidVariant = "ask" | "panel" | "card" | "phone";
 
 const VARIANT: Record<AgentSaidVariant, { box: string; text: string; lines: number; kicker?: string }> = {
   ask: {
-    box: "rounded-[16px] bg-[rgb(45_0_22/0.2)] px-3 pt-2 pb-2.5 shadow-[inset_0_0_0_1px_var(--color-line)]",
+    box: "rounded-[16px] bg-sun-well/20 px-3 pt-2 pb-2.5 shadow-[inset_0_0_0_1px_var(--color-line)]",
     text: "text-[13px] leading-[1.5]",
     lines: 4,
     kicker: "text-[10px] font-extrabold tracking-[0.12em] text-mute-2 uppercase",
@@ -18,12 +18,12 @@ const VARIANT: Record<AgentSaidVariant, { box: string; text: string; lines: numb
   phone: { box: "border-l-2 border-line-2 pl-2.5", text: "text-[13px] leading-[1.45] text-mute", lines: 2 },
 };
 
-/** Text tokens re-mapped to the sunset's own text colour (the session ask card, the board's hero card). */
+/** Text tokens re-mapped to the sunset's own text colour (the session ask card, the board's hero card), as `card-sunset` does. */
 const ON_SUN = {
   "--color-ink": "var(--color-on-sun)",
-  "--color-ink-2": "color-mix(in srgb, var(--color-on-sun) 94%, transparent)",
-  "--color-mute": "color-mix(in srgb, var(--color-on-sun) 84%, transparent)",
-  "--color-mute-2": "color-mix(in srgb, var(--color-on-sun) 72%, transparent)",
+  "--color-ink-2": "var(--color-on-sun)",
+  "--color-mute": "var(--color-on-sun)",
+  "--color-mute-2": "color-mix(in srgb, var(--color-on-sun) 94%, transparent)",
   "--color-line": "color-mix(in srgb, var(--color-on-sun) 20%, transparent)",
   "--color-line-2": "color-mix(in srgb, var(--color-on-sun) 28%, transparent)",
   "--color-accent": "var(--color-on-sun)",
@@ -81,7 +81,7 @@ export function AgentSaid({ text, variant, sunset = false, lines, imageSrc, clas
             setOpen((o) => !o);
           }}
           onPointerDown={(e) => e.stopPropagation()}
-          onKeyDown={(e) => e.stopPropagation()}
+          onKeyDown={ownPress}
           className={cn("focus-ring relative mt-0.5 inline-flex touch-hit items-center gap-1 rounded-xs text-[11px] font-bold", sun ? "text-ink hover:underline" : "text-accent-hi hover:text-ink")}
         >
           <ChevronDown className={cn("size-3 transition-transform", open && "rotate-180")} aria-hidden />

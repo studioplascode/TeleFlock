@@ -1244,13 +1244,10 @@ impl Worker {
             herdr::report(&ctx, &snap.agents, &mut self.reports, now).await;
         }
         self.sync_keepalive();
-        let mut book = ledger::open(&self.book);
-        if book.is_dirty() {
-            // An ended entry's card is in state.json before the ledger says the agent ended: a crash
-            // in between leaves a card without an entry, never an entry without its card.
-            self.ctx.state.persist_now();
-        }
-        book.save(now, true, SAVE_EVERY_MS);
+        // An ended entry's card is in state.json before the ledger says the agent ended: a crash in
+        // between leaves a card without an entry, never an entry without its card.
+        let book = self.book.clone();
+        let _ = tokio::task::spawn_blocking(move || ledger::save_unlocked(&book, now, SAVE_EVERY_MS, || ctx.state.persist_due())).await;
     }
 
     /// Every live omp agent into the ledger.
@@ -2575,6 +2572,7 @@ pub(crate) async fn wait_live_until(ctx: &Ctx, agent_id: &str, session_id: Optio
             if idle && o.link == LinkState::Live && ctx.bridge.by_session(sid).is_some() && now_ms() - a.state_since >= 1_500 {
                 return Some(a.clone());
             }
+            ctx.omp.awaited(sid);
         }
         if tokio::time::Instant::now() >= deadline {
             return None;

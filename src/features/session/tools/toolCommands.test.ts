@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { BashView, ToolCommand, ToolItem } from "@/core/gen";
-import { argsLine, bashFacts, commandItem, soleCommand } from "./toolCommands";
+import { argsLine, callFacts, commandItem, soleCommand } from "./toolCommands";
 
 const call: ToolItem = { id: "t:c1", at: 5, callId: "c1", tool: "bash", title: "x", args: {}, status: "ok", truncated: false };
 const bash = (over: Partial<BashView> = {}): BashView => ({ command: "mcp__github_get_issue --number 7", output: "", background: false, timedOut: false, ...over });
@@ -28,8 +28,9 @@ describe("tool commands in a bash card", () => {
     expect(commandItem(running, mcp, 1, 2).status).toBe("running");
   });
 
-  test("the footer's facts: what the run did through omp's shell, the background job it became", () => {
-    expect(bashFacts(bash({ access: "execute", job: "bg-3" }))).toEqual(["execute", "Job bg-3"]);
-    expect(bashFacts(bash())).toEqual([]);
+  test("the footer's facts: what the run did through omp's shell, the background job it became, those it left running", () => {
+    expect(callFacts({ ...call, view: { type: "bash", ...bash({ access: "execute", job: "bg-3" }) }, jobs: [{ id: "bg-4", label: "vite" }] })).toEqual({ access: "execute", jobs: [{ id: "bg-3" }, { id: "bg-4", label: "vite" }] });
+    expect(callFacts({ ...call, tool: "eval", jobs: [{ id: "eval-1" }] })).toEqual({ access: undefined, jobs: [{ id: "eval-1" }] });
+    expect(callFacts(call).jobs).toEqual([]);
   });
 });

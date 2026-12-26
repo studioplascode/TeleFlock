@@ -47,9 +47,9 @@ export function BentoHero({ stream, tier }: { stream: SimStream; tier: ActivityT
         <Tile variant="sunset" className="flex h-full min-h-56 flex-col overflow-hidden p-5">
           <div className="pointer-events-none absolute -top-16 -right-16 size-60 rounded-full border-[38px] border-white/8" />
           <div className="relative flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-[rgb(40_0_20/0.28)] py-1 pr-2.5 pl-2 font-display text-2xs font-bold tracking-[0.12em] uppercase">
-              <span className="relative size-[7px] rounded-full bg-white">
-                <span className="tf-loop absolute inset-0 animate-ping-soft rounded-full bg-white" />
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-sun-well/28 py-1 pr-2.5 pl-2 font-display text-2xs font-bold tracking-[0.12em] uppercase">
+              <span className="relative size-[7px] rounded-full bg-on-sun">
+                <span className="tf-loop absolute inset-0 animate-ping-soft rounded-full bg-on-sun" />
               </span>
               Needs you · 1 of 2
             </span>
@@ -71,7 +71,7 @@ export function BentoHero({ stream, tier }: { stream: SimStream; tier: ActivityT
                   "truncate rounded-md px-2.5 py-2 text-left text-xs font-bold pressable lift focus-ring",
                   answer === o
                     ? "bg-white text-[#d21a5a] shadow-[0_8px_20px_-6px_rgb(80_0_30/0.5)]"
-                    : "bg-[rgb(40_0_20/0.24)] text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.18)] hover:bg-[rgb(40_0_20/0.36)]",
+                    : "bg-sun-well/24 text-on-sun shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_18%,transparent)] hover:bg-sun-well/36",
                 )}
               >
                 {o}
@@ -364,7 +364,7 @@ export function SharedLayoutSection() {
                 <div className="flex items-center gap-2 px-1.5 py-1">
                   <StatusOrb status={lane} size={8} label={null} />
                   <h3 className="text-md font-semibold">{STATUS[lane].label}</h3>
-                  <motion.span layout className={cn("grid h-5 min-w-[22px] place-items-center rounded-full px-1.5 text-[11px] font-extrabold", lane === "needs-you" ? "bg-sun text-white" : "bg-tile-3 text-mute")}>
+                  <motion.span layout className={cn("grid h-5 min-w-[22px] place-items-center rounded-full px-1.5 text-[11px] font-extrabold", lane === "needs-you" ? "bg-sun text-on-sun" : "bg-tile-3 text-mute")}>
                     {inLane.length}
                   </motion.span>
                 </div>

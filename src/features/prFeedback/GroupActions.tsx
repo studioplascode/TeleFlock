@@ -4,10 +4,9 @@ import { agentKey } from "@/core";
 import type { PrFeedbackItem } from "@/core/gen";
 import { Button, cn, readableText, useStepFit } from "@/design";
 import { openAgent } from "@/features/board/agentActions";
-import { confirmAction } from "@/features/workspace/shared/overlays";
-import { dismissFeedback, sendFeedback } from "./api";
+import { dismissFeedback, maySend, sendFeedback } from "./api";
 import { FullTextDialog } from "./FullText";
-import { asideLine, excerpt, GROUP_ROWS, groupSendLabel, label, untrustedConfirm, type WaitingGroup } from "./model";
+import { asideLine, excerpt, GROUP_ROWS, groupSendLabel, label, type WaitingGroup } from "./model";
 
 /**
  * One agent's waiting comments with what to do about them: the Inbox's rows and the card's 💬 list. Send (a
@@ -33,9 +32,7 @@ export function GroupActions({ g, className }: { g: WaitingGroup; className?: st
     }
   };
   const send = async () => {
-    const ask = untrustedConfirm(listed, g.agentName);
-    if (ask && !(await confirmAction({ ...ask, confirmLabel: "Send" }))) return;
-    await run("send", () => sendFeedback(g.hostId, g.agentId, ids, g.parked));
+    if (await maySend(listed, g.agentName)) await run("send", () => sendFeedback(g.hostId, g.agentId, ids, g.parked));
   };
   return (
     <div className={cn("flex min-w-0 flex-col gap-2", className)}>

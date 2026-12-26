@@ -30,7 +30,7 @@
   5. herdr omp integration installed
   6. TeleFlock relay running
   7. omp session sharing enabled (with an explanation of what it changes)
-- **Host health.** CPU, RAM, load, disk, uptime, plus herdr and omp versions.
+- **Host health.** CPU, RAM, disk, load, swap, disk wait, traffic, temperature, uptime, plus herdr and omp versions.
 - **Tool updates.** Every host's tf-hostd keeps omp and herdr current by itself (on by default, a per-host switch turns it off): it checks 2 minutes after it starts and every 6 hours, installs with `omp update` / plain `herdr update` (never a live herdr handoff, never a channel switch; running herdr servers and agents keep running). The host card shows the versions, an available update, the last check, a spinner while it runs, notes (package-manager installs, a herdr server that switches on its next restart) and errors, plus **Check now** / **Update now**.
 
 ## 3. Information architecture
@@ -40,7 +40,7 @@
   - **＋ New task** (D → Dispatch), then the start launchers New worktree (N) · New agent · Fan out · Open folder · Past sessions, labelled from 240 px with their one-line descriptions in tooltips
   - nav: Board · Inbox · Activity · Usage (Ctrl+1–4); the Inbox badge is the needs-you count, a dot marks unread updates
   - HOSTS ("Manage ›" → Hosts, Ctrl+5): one row per host with status, latency, CPU and RAM, and its connection action (Connect / Retry / Sign in / Verify) when it isn't online; a row click filters to that host
-  - the workspace tree (repo → worktrees → agents with orbs and state words) takes the remaining height
+  - the workspace tree (repo → worktrees → agents with orbs and state words) takes the remaining height; a name too long for its row gives way in its middle, since names that start alike differ at the end
   - footer: Settings (Ctrl+6) and collapse
 - **Views**
   - **Board** (home)
@@ -66,7 +66,9 @@
 - **Session**
   - Full-screen transcript with a sticky ask card.
   - Composer with mic.
-  - **Swipe horizontally between agents** (pager ordered: needs-you first, then running); a **Next** chip above the composer jumps to the next agent waiting on you.
+  - **Swipe horizontally between agents** (pager ordered: needs-you first, then running, then to review); a **Next** chip above the composer jumps to the next agent waiting on you, and from a finished one, when nobody waits, to the next one to review. Mark done and Review stand beside it.
+  - With the keyboard up only the top bar, the transcript, the question in one line and the composer stay.
+  - Turned sideways the phone's layout stays, the control chips move into the top bar.
   - A status pill in the composer (ctx · $ · todos) and the header both open the inspector sheet.
 - **Terminal.** xterm with an extra-keys row; pinch to zoom the font.
 - **Sheets.** New worktree wizard, model+thinking picker, session ⋯ menu, card actions.
@@ -118,10 +120,10 @@ P0 is required for v1, P1 is strongly wanted, P2 is a stretch.
 - Above the lanes (P0), a summary row (one ~72 px strip on windows ≤ 820 px tall):
   - First steps (demo and new hosts only; retires itself)
   - today's cost and tokens with the tightest subscription window (→ Usage)
-  - hosts: one row per host with status, latency, CPU, RAM and load (→ Hosts)
-  - a live mini-terminal tile showing the most active agent's output
-  - strips for offline hosts (snapshot age, read-only) and for setup gaps (Fix… → Host setup)
-- Filters (host via the title-bar pill, repo, kind), search, group by status or repo, J/K and H/L navigation, multi-select (P1).
+  - hosts: one row per host with status, latency, CPU, RAM and disk, then load, swap, disk wait, traffic and temperature as far as they fit (→ Hosts)
+  - Next up / Next two hours, one card with two sides: the finished or stuck agent to deal with next, with its button; and who is back when, limits and what goes on by itself
+  - notices in two lines at most until opened: a host that needs the user first, then what can wait; hosts that are merely offline share one line (snapshot age, read-only; Connect all), setup gaps (Fix… → Host setup)
+- Filters (host via the title-bar pill, repo, kind), search (gone after a restart; empty lanes name it), group by status or repo (agents outside a repository and chats have columns of their own), J/K and H/L navigation, multi-select (P1).
 - **Queue for all** (Running lane header, palette): one message queued as a follow-up (or sent as a steer) to every running agent of the filters, with recipients to tick, the reason an agent can't take it, and a retry for the ones that failed.
 
 ### Session: omp agents (P0)
@@ -153,7 +155,7 @@ P0 is required for v1, P1 is strongly wanted, P2 is a stretch.
   - background jobs (output, Stop) and the session's documents (plans, reports, handoffs, subagent outputs)
   - changed files ± (→ Review)
   - agent chat, BTW (omp's own `/btw`: the same conversations as the TUI and its `/btw` history, including ones asked in the terminal, each with follow-ups and cancel), session tree (fork / branch from any message)
-  - actions (⋯ menu, each with a one-line description): compact, hand off, fork, rename, export, new session, mute, stop turn, end session (exit omp / close pane, which asks first)
+  - actions (⋯ menu, each with a one-line description): compact, hand off, fork, rename, export, new session, mute, stop turn, end session (exit omp / close pane, both ask first; the page left behind offers Resume and the pane's terminal). A finished agent has Review and Mark done first here, and as buttons in the header
 - **Fresh agents** show starter prompts (they fill the composer; nothing is sent) and a one-line legend of the header controls.
 - **Non-omp agents.** A terminal-first session view: herdr state plus the embedded terminal plus quick send-keys.
 
@@ -235,7 +237,7 @@ A single-agent zen view: just the stream and the composer.
 ### Hosts (P1)
 - **Move an agent to another host** with its branch, uncommitted changes, session, subagents and documents; a failed step rolls everything back.
 - **Make this host like that one:** omp settings, model roles and MCP servers after a diff, sign-ins sealed end to end only on request.
-- **Settings sync:** the app's own settings saved on a host the user chooses, one set for their computers and one for their phones. Off until it is turned on, per device; the first time it asks whose settings to use. The later change of a setting wins, and one made offline follows. Hosts, sign-ins and what belongs to one device (its name, microphone, window sizes) stay on it.
+- **Settings sync:** the app's own settings saved on a host the user chooses: the words, templates, presets, themes and defaults for new agents one set for all their devices, look, alerts and views one for their computers and one for their phones. Off until it is turned on; then the other devices share the first set by themselves, and say so. For the second it asks the first time whose settings to use. When devices come together nobody loses what they wrote: where a template, preset or theme differs, both stay. From then on the later change of a setting wins, and one made offline follows. Hosts, sign-ins and what belongs to one device (its name, microphone, window sizes) stay on it.
 - **Clean up:** every worktree with pull request state, size and age, bulk removal with the safety checks, omp storage cleanup that never touches sessions, a low-disk notice; the last report shows at once and survives app and host restarts.
 - **Stays responsive:** tf-hostd, herdr's server, the agents' omp, the SSH server and Tailscale run above the agents' work (systemd weights, else process priority), the host card says what it could raise.
 - **Accounts:** an expired login can be unlinked as well as linked again.
@@ -253,7 +255,7 @@ A single-agent zen view: just the stream and the composer.
 ## 6. Keyboard map (desktop)
 - `Ctrl+K` palette
 - `Ctrl+J` answer next
-- `Ctrl+1…6` views: Board · Inbox · Activity · Usage · Hosts · Settings
+- `Ctrl+1…8` views: Board · Inbox · Activity · Usage · Hosts · Settings · Automations · omp settings
 - `D` new task (Dispatch), `N` new worktree
 - `J/K` move between cards, `H/L` between lanes
 - `Enter` open session
@@ -272,7 +274,7 @@ A single-agent zen view: just the stream and the composer.
 
 ## 7. Visual language
 - Bento (Draft 10) with omp purple `#a35cf0`. omp gradient `#f053d0 → #a15eef → #7fa2e7`.
-- Status: running = animated purple→blue, needs-you = sunset `#ff7a18 → #ff3d77`, review = cyan `#22d3ee`, done = lime `#a3e635`, warn/quiet = amber. **These hues mean state and nothing else.** Host identity uses a muted palette that shares no hue with them (`HOST_COLORS`), always next to the host's name; meters stay neutral until they reach a warning level.
+- Status: running = animated purple→blue, needs-you = sunset `#ff7a18 → #ff3d77` (under text the deeper `#c8420d → #d7145e`, at least 4.5:1, with the sunset itself glowing along the rim), review = cyan `#22d3ee`, done = lime `#a3e635`, warn/quiet = amber. **These hues mean state and nothing else.** Host identity uses a muted palette that shares no hue with them (`HOST_COLORS`), always next to the host's name; meters stay neutral until they reach a warning level.
 - Vocabulary: one word per lane, state and action (`src/features/shell/vocab.ts`); terms that need explaining carry a dotted underline (`<Term>`, `glossary.ts`).
 - Type: Sora (display), Manrope (UI), JetBrains Mono (code).
 - Motion: springs everywhere; cards fly between lanes; pointer tilt with a specular highlight; Calm by default (only change and needs-you move), Lively on request; reduced-motion fallbacks that keep the meaning (static color plus text) without the motion.

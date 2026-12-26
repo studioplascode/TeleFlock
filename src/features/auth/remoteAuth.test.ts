@@ -90,11 +90,11 @@ describe("remote auth", () => {
 
   test("a busy callback port makes the pasted address primary; a wrong paste is refused where it was made", async () => {
     const r = rig();
-    const { ctl } = r.make({ start: r.link("google-gemini-cli") });
+    const { ctl } = r.make({ start: r.link("gitlab-duo") });
     ctl.retain();
     const busy = await r.until(ctl, (s) => s.tunnel.state === "busy");
-    expect(busy.tunnel.port).toBe(8085);
-    expect(busy.tunnel.message).toContain("8085");
+    expect(busy.tunnel.port).toBe(8080);
+    expect(busy.tunnel.message).toContain("8080");
     expect(busy.paste).toBe("primary");
     expect(busy.stage).toBe("paste");
 
@@ -104,7 +104,7 @@ describe("remote auth", () => {
     ctl.clearSubmitError();
     expect(ctl.getSnapshot().submitError).toBeNull();
 
-    expect(await r.drive(ctl.submit("http://localhost:8085/oauth2callback?code=abc123&state=s"))).toBe(true);
+    expect(await r.drive(ctl.submit("http://localhost:8080/callback?code=abc123&state=s"))).toBe(true);
     expect(ctl.getSnapshot().stage).toBe("working");
     expect((await r.until(ctl, (s) => s.stage === "done")).stage).toBe("done");
   });

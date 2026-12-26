@@ -77,6 +77,8 @@ describe("a presented document's notification", () => {
   });
 
   test("opens the agent's session with that document: beside it on desktop, full screen on a phone", () => {
+    const g = globalThis as { matchMedia?: unknown };
+    const realMedia = g.matchMedia;
     const realWindow = globalThis.window;
     const realApp = core.app;
     core.app = (() => Promise.resolve({})) as never;
@@ -84,7 +86,8 @@ describe("a presented document's notification", () => {
     try {
       // Desktop, the session loaded: its card of the call says what the document is, and that the
       // session's agent presented it (as the card's own Open says it, for its forms' answers).
-      globalThis.window = { location: { hash: "" }, innerWidth: 1280 } as never;
+      g.matchMedia = () => ({ matches: false });
+      globalThis.window = { location: { hash: "" } } as never;
       const card = { kind: "tool", id: "t:c1", at: 1, callId: "c1", tool: "present", title: "Q3 revenue report", args: {}, status: "ok", truncated: false, artifact };
       coreStore.setState({ sessions: { "forge::docs": { items: { "t:c1": card }, itemIds: ["t:c1"], hasMore: false } } as never });
       openNotification(presented(artifact.name));
@@ -95,7 +98,8 @@ describe("a presented document's notification", () => {
       // A phone, the session not loaded yet (a subagent presented it): full screen, by its name.
       useUi.getState().setSplit(null);
       coreStore.setState({ sessions: {} });
-      globalThis.window = { location: { hash: "" }, innerWidth: 412 } as never;
+      g.matchMedia = () => ({ matches: true });
+      globalThis.window = { location: { hash: "" } } as never;
       openNotification(presented("presented/board-test-report-v3.md"));
       expect(getRoute()).toEqual({ name: "agent", hostId: "forge", agentId: "docs" });
       expect(useFullscreenDoc.getState().doc).toEqual({ agentKey: "forge::docs", kind: "local", name: "presented/board-test-report-v3.md" });
@@ -107,6 +111,8 @@ describe("a presented document's notification", () => {
       coreStore.setState({ sessions: {} });
       if (realWindow === undefined) Reflect.deleteProperty(globalThis, "window");
       else globalThis.window = realWindow;
+      if (realMedia === undefined) Reflect.deleteProperty(globalThis, "matchMedia");
+      else g.matchMedia = realMedia;
     }
   });
 

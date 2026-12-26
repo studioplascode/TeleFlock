@@ -547,6 +547,22 @@ mod tests {
         assert_eq!(parent_of(&r, "Lab.Ui.Shots").as_deref(), Some("Lab.Ui"));
     }
 
+    /// Every step of a subagent sends the list of all of them again, assignments included: 20 with
+    /// 14 KB each made 341 KB twice a second.
+    #[test]
+    fn the_list_carries_the_start_of_an_assignment_only() {
+        let mut r = rebuilt(vec![main_agent()], vec![]);
+        let long = format!("# Target\n{}", "Read the parser and say what it drops. ".repeat(400));
+        for (id, assignment) in [("Long", long.as_str()), ("Short", "Explore the router")] {
+            frame(&mut r, json!({ "t": "bus", "channel": "task:subagent:progress", "data": { "assignment": assignment, "progress": { "id": id, "status": "running" } } }));
+        }
+        let shown = |id: &str| r.meta().subagents.iter().find(|s| s.id == id).unwrap().description.clone().unwrap();
+        assert_eq!(shown("Short"), "Explore the router");
+        let cut = shown("Long");
+        assert_eq!(cut.chars().count(), 300);
+        assert!(long.starts_with(cut.strip_suffix('…').unwrap()), "{cut}");
+    }
+
     /// The bridge relays the bus frames of subagents at every depth, before omp's debounced roster
     /// lists them and after it dropped one: the parent then comes from omp's naming (`Lab.Ui.Shots`
     /// under `Lab.Ui`), never from the frames' `parentToolCallId`, which is the spawning tool call.

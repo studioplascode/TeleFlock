@@ -1,11 +1,12 @@
 import { AnimatePresence, motion } from "motion/react";
 import { Bot, Columns2, FolderOpen, FolderPlus, Layers, PanelTop, Rows2, Sparkles, TriangleAlert, X } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { core, draftKey, drafts, suggestAgentName, useAiNaming, useAiSuggestion, useDraft, useHostIds, useHostState, useHosts, useSettings, useUi } from "@/core";
+import { core, draftKey, drafts, suggestAgentName, useAiNaming, useAiSuggestion, useDraft, useHostIds, useHosts, useHostState, useSettings, useUi } from "@/core";
 import type { Split, Started, StartTarget, Workspace, WorkspaceRef } from "@/core/gen";
 import { Button, Chip, EmptyState, Field, IconButton, Input, Kbd, SegmentedControl, StatusOrb, type Status, Switch, cn, spring, useIsMobile } from "@/design";
 import { hostTakesRoles } from "@/features/agentRoles/roles";
 import { hostDecides } from "@/features/autoAnswer/format";
+import { HostSegments } from "@/features/hosts/HostSegments";
 import { ACTIONS } from "@/features/shell/vocab";
 import { FolderBrowser, type FolderPick } from "../worktree/FolderBrowser";
 import { within } from "./shared/ai";
@@ -18,6 +19,7 @@ import { OpsOverlayHost } from "./shared/overlays";
 import { agentNameFromBranch, basename, shellQuote, tildify, uniqueAgentName } from "./shared/paths";
 import { ResponsiveDialog } from "./shared/ResponsiveDialog";
 import { useDialogSession } from "./shared/useDialogSession";
+import { useWizardKey } from "./shared/useWizardKey";
 
 export type NewAgentMode = "workspace" | "folder";
 
@@ -62,7 +64,6 @@ const place = (scope: string, hostId: string | undefined, workspaceId: string | 
 function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { open: boolean; initialHostId?: string; initialWorkspaceId?: string; onClose: () => void }) {
   const mobile = useIsMobile();
   const hostIds = useHostIds();
-  const profiles = useHosts((s) => s.profiles);
   const openDialog = useUi((s) => s.openDialog);
   const settings = useSettings();
   // Read in the initializer (pure), cleared after commit so StrictMode's double init sees the same value.
@@ -77,6 +78,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
   const openFolder = back?.form.openFolder ?? !!intent?.openFolder;
   const [hostId, setHostId] = useState<string | undefined>(back?.hostId ?? initialHostId ?? hostIds[0]);
   const host = useHostState(hostId ?? "");
+  const hostName = useHosts((s) => s.profiles.find((p) => p.id === hostId)?.name ?? hostId);
   const home = host?.info.home;
   const decides = hostDecides(host?.info);
   const takesRoles = hostTakesRoles(host?.info);
@@ -121,6 +123,9 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
   const target: StartTarget | null =
     mode === "workspace" ? (workspaceId ? { kind: "workspace", workspaceId, split } : null) : folder ? { kind: "cwd", cwd: folder.path, label: label.trim() || null } : null;
   const valid = !!hostId && !!target && (!startAgent || !agentNameError(name, takenNames));
+  // Said beside the title: with the focus in the prompt the list of workspaces may be scrolled out of sight.
+  const branch = ws?.worktree?.branch ?? ws?.repo?.branch;
+  const startsIn = mode === "folder" ? folder && tildify(folder.path, home) : ws && (branch ? `${ws.label} · ${branch}` : ws.label);
 
   const run = () => {
     if (!valid || !hostId || !target || busy) return;
@@ -183,6 +188,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
       },
     });
   };
+  useWizardKey(open, valid, run);
   // A folder opened without an agent has nothing more to show here: its toast offers to start one.
   const over = open && launch?.phase === "started" && !started;
   useEffect(() => {
@@ -242,26 +248,20 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
 
   return (
     <ResponsiveDialog
+      wizard
       open={open}
       onOpenChange={(o) => !o && onClose()}
       title={openFolder && !agent.start ? "Open folder" : "New agent"}
-      description={openFolder && !agent.start ? ACTIONS.openFolder.description : ACTIONS.newAgent.description}
+      description={
+        openFolder && !agent.start ? ACTIONS.openFolder.description : startsIn ? `Starts in ${startsIn}${hostIds.length > 1 ? ` on ${hostName}` : ""}` : ACTIONS.newAgent.description
+      }
       icon={<Bot />}
       width={720}
       maxHeight="94dvh"
       tall
       footer={footer}
     >
-      <div
-        className="flex min-h-full flex-col gap-4"
-        onKeyDownCapture={(e) => {
-          if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && valid) {
-            e.preventDefault();
-            e.stopPropagation();
-            run();
-          }
-        }}
-      >
+      <div className="flex min-h-full flex-col gap-4">
         {hostIds.length === 0 ? (
           <EmptyState compact icon={<TriangleAlert />} title="No host connected" action={<Button onClick={() => openDialog({ kind: "hostEditor" })}>Add a host</Button>} />
         ) : started && hostId ? (
@@ -311,20 +311,15 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
                 aria-label="Where to start"
                 fill={mobile}
               />
-              {hostIds.length > 1 && (
-                <SegmentedControl
-                  size="sm"
-                  value={hostId ?? ""}
-                  onValueChange={(id) => {
-                    setHostId(id);
-                    setWorkspaceId(undefined);
-                    setFolder(null);
-                  }}
-                  options={hostIds.map((id) => ({ value: id, label: profiles.find((p) => p.id === id)?.name ?? id }))}
-                  aria-label="Host"
-                  className="md:ml-auto"
-                />
-              )}
+              <HostSegments
+                value={hostId ?? ""}
+                onPick={(id) => {
+                  setHostId(id);
+                  setWorkspaceId(undefined);
+                  setFolder(null);
+                }}
+                className="md:ml-auto"
+              />
             </div>
 
             <AnimatePresence mode="popLayout" initial={false}>
@@ -375,7 +370,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
                   </>
                 ) : hostId ? (
                   <>
-                    <FolderBrowser hostId={hostId} mode="folder" value={folder?.path} initialPath={folder?.path} onSelect={setFolder} onConfirm={(p) => setFolder(p)} autoFocus={!mobile} />
+                    <FolderBrowser key={hostId} hostId={hostId} mode="folder" value={folder?.path} initialPath={folder?.path} onSelect={setFolder} onConfirm={(p) => setFolder(p)} autoFocus={!mobile} />
                     <div className="grid grid-cols-1 items-end gap-3 md:grid-cols-2">
                       <Field label="Workspace label" hint="optional">
                         {(id) => <Input id={id} value={label} onChange={(e) => setLabel(e.target.value)} placeholder={folder ? basename(folder.path) : "folder name"} />}
@@ -392,7 +387,15 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
                 <AnimatePresence initial={false}>
                   {startAgent && hostId && (
                     <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: "auto" }} exit={{ opacity: 0, height: 0 }} transition={spring.smooth} className="overflow-clip">
-                      <AgentFields hostId={hostId} draft={agent} onChange={patchAgent} derivedName={derived} suggestedName={auto.ai ? auto.name : null} takenNames={takenNames} />
+                      <AgentFields
+                        hostId={hostId}
+                        draft={agent}
+                        onChange={patchAgent}
+                        derivedName={derived}
+                        suggestedName={auto.ai ? auto.name : null}
+                        takenNames={takenNames}
+                        promptFocus={!mobile && mode === "workspace"}
+                      />
                     </motion.div>
                   )}
                 </AnimatePresence>

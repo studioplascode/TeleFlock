@@ -125,6 +125,10 @@ wire_struct! {
         pub retry_at: Option<Millis>,
         /// The last failed start or load attempt.
         pub error: Option<String>,
+        /// `unresponsive` for want of memory on the host: what takes it up, in words (hosts
+        /// ≥ 0.10.3). herdr answers again once there is some; restarting it would end every agent
+        /// and change nothing.
+        pub out_of_memory: Option<String>,
         pub config: HerdrGuardConfig,
         pub update: Option<HerdrUpdate>,
     }
@@ -155,6 +159,7 @@ impl HerdrHealth {
             config_edited: false,
             retry_at: None,
             error: None,
+            out_of_memory: None,
             config,
             update: None,
         }

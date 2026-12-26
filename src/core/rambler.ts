@@ -8,8 +8,9 @@
  * long to send leaves the raw transcript with the reason. Nothing said, or a cancelled session: no call at all.
  */
 import type { AiProgress } from "./gen";
-import type { RambleFix, RambleInput, RambleOutcome } from "./ai";
+import type { RambleOutcome } from "./ai";
 import { RAMBLE_GIVE_UP_MS, RAMBLE_MAX_CHARS, rambleWho } from "./ai";
+import type { RambleFix, RambleInput } from "./ramblePrompt";
 
 /** What the rewrite is told besides the transcript and `about`: the target, its agent's work, the vocabulary. */
 export type RambleContext = Omit<RambleInput, "transcript" | "about">;

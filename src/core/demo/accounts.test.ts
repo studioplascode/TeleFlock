@@ -32,7 +32,7 @@ describe("demo accounts", () => {
   test("lists omp's providers and the stored accounts", async () => {
     const r = rig();
     const s = await r.call<AccountsSnapshot>("forge", "accounts.list", {});
-    expect(s.providers[0]?.id).toBe("openai-codex");
+    expect(s.providers[0]?.id).toBe("stencil");
     expect(s.providers.some((p) => p.id === "anthropic")).toBe(true);
     const claude = s.accounts.filter((a) => a.provider === "anthropic");
     expect(claude[0]?.preferred).toBe(true);
@@ -61,15 +61,15 @@ describe("demo accounts", () => {
 
   test("a busy device port falls back to the pasted address", async () => {
     const r = rig();
-    const started = await r.call<AuthFlow>("forge", "accounts.link", { provider: "google-gemini-cli" });
+    const started = await r.call<AuthFlow>("forge", "accounts.link", { provider: "gitlab-duo" });
     const waiting = await r.until(started.flowId, (f) => f.state === "waiting");
-    expect(waiting.callbackPort).toBe(8085);
-    await expect(r.call(null, "tunnel.open", { hostId: "forge", port: 8085, localPort: 8085 })).rejects.toMatchObject({ code: "port_in_use" });
+    expect(waiting.callbackPort).toBe(8080);
+    await expect(r.call(null, "tunnel.open", { hostId: "forge", port: 8080, localPort: 8080 })).rejects.toMatchObject({ code: "port_in_use" });
     await r.call(null, "app.openExternal", { url: waiting.url });
     r.clock.advance(3000);
     expect((await r.call<AuthFlow>("forge", "auth.wait", { flowId: started.flowId })).state).toBe("waiting");
     await expect(r.call("forge", "auth.submit", { flowId: started.flowId, text: "http://localhost:1455/auth/callback?code=x" })).rejects.toMatchObject({ code: "invalid_params" });
-    await r.call("forge", "auth.submit", { flowId: started.flowId, text: "http://localhost:8085/oauth2callback?code=abc123&state=s" });
+    await r.call("forge", "auth.submit", { flowId: started.flowId, text: "http://localhost:8080/callback?code=abc123&state=s" });
     expect((await r.until(started.flowId, (f) => f.state === "done")).state).toBe("done");
   });
 
@@ -148,7 +148,7 @@ describe("demo accounts", () => {
       return w.url ? `${new URL(w.url).host}${new URL(w.url).pathname}` : undefined;
     };
     expect(await host("openai-codex")).toBe("auth.openai.com/oauth/authorize");
-    expect(await host("google-gemini-cli")).toBe("accounts.google.com/o/oauth2/v2/auth");
+    expect(await host("google-ai-ultra")).toBe("accounts.google.com/o/oauth2/v2/auth");
     expect(await host("openai-codex-device")).toBe("auth.openai.com/codex/device");
     expect(await host("github-copilot")).toBe("github.com/login/device");
     expect(await host("deepseek")).toBe("platform.deepseek.com/api_keys");

@@ -11,6 +11,7 @@ import type {
   HostProfile,
   HostState,
   HostsListResult,
+  Liveness,
   Notification,
   SessionMeta,
   Settings,
@@ -21,8 +22,20 @@ import type {
 import type { Backend } from "@/core/transport/types";
 import type { Expected } from "./expected";
 
+/**
+ * What moves with every event of an agent at work, many times a second. It lives beside the agents
+ * (`CoreState.beats`): only what shows some of it follows it (`useLastEventAt`, `useTps`).
+ */
+export type AgentBeat = Pick<Liveness, "lastEventAt" | "tps" | "tpsSplit">;
+
+/** An agent as the store keeps it: as its host says it, its beat apart. */
+export type HeldAgent = Omit<Agent, "live"> & { live: Omit<Liveness, keyof AgentBeat> };
+
+/** A host's state as the store keeps it. */
+export type HeldHostState = Omit<HostState, "agents"> & { agents: HeldAgent[] };
+
 /** An agent with its host attached. `key` = `${hostId}::${id}`. */
-export type AgentView = Agent & { hostId: string; key: string };
+export type AgentView = HeldAgent & { hostId: string; key: string };
 
 /**
  * `read`: seen or acted on (here, in the OS, or by opening the agent). `resolved`: the needs-you
@@ -35,7 +48,7 @@ export type HostActivityEvent = ActivityEvent & { hostId: string };
 export interface HostEntry {
   /** Last applied revision; `null` = unknown (accept and adopt the next patch's rev). */
   rev: number | null;
-  state: HostState;
+  state: HeldHostState;
 }
 
 export type SessionStatus = "idle" | "loading" | "live" | "ended" | "error";
@@ -61,6 +74,8 @@ export interface SessionEntry {
   /** Transcript row ids, oldest first. Replaced only when order/membership changes. */
   itemIds: string[];
   items: Record<string, TranscriptItem>;
+  /** The rows are the app's own copy: the host's newest are on their way. */
+  cached?: boolean;
   /** `undefined` until loaded, then the pending dialog or `null`. */
   ui?: UiRequest | null;
   hasMore: boolean;
@@ -84,6 +99,8 @@ export interface CoreState {
   hosts: Record<string, HostEntry>;
   /** As shown: the hosts' agents with what the user just did laid over (`expected`). `hosts` keeps what they say. */
   agents: Record<string, AgentView>;
+  /** The agents' beats, by the same keys. */
+  beats: Record<string, AgentBeat>;
   /** What the user just did to agents and their host doesn't say yet, oldest first (`showAtOnce`). */
   expected: Record<string, Expected[]>;
   sessions: Record<string, SessionEntry>;
@@ -116,13 +133,14 @@ export interface Departed {
 /** Synthetic events the client feeds through the same ordered pipeline as AppEvents. */
 export type InternalEvent =
   | { type: "$hostsList"; result: HostsListResult }
-  /** `state.get` result (resync / refresh). Keeps the tracked revision. */
-  | { type: "$stateGet"; hostId: string; state: HostState }
+  /** `state.get` result (resync / refresh), asked for at revision `asked`. Keeps the tracked revision. */
+  | { type: "$stateGet"; hostId: string; state: HostState; asked: number | null }
   | { type: "$history"; hostId: string; agentId: string; page: HistoryPage }
   | { type: "$sessionLoading"; hostId: string; agentId: string }
   | { type: "$sessionError"; hostId: string; agentId: string; error: ApiError }
   | { type: "$sessionDrop"; hostId: string; agentId: string }
-  | { type: "$activity"; hostId: string; page: ActivityPage; append: boolean }
+  /** The newest page of a host's activity, or (`older`) the one before what is loaded. */
+  | { type: "$activity"; hostId: string; page: ActivityPage; older: boolean }
   /** `showAtOnce`: shown from now on; its call succeeded; no longer (the call failed, or the host took too long to tell it). */
   | { type: "$expect"; key: string; expected: Expected }
   | { type: "$expectMet"; key: string; id: number }
@@ -140,7 +158,7 @@ export type Effect =
   /** Agents changed lanes on this host (activity refresh trigger). */
   | { kind: "lanes"; hostId: string }
   | { kind: "openAgent"; hostId: string; agentId: string }
-  /** An agent's collab link became live while its open session is in error: reopen it. */
+  /** An agent's link became live while its open session was in error, over, or shown without it: reopen it. */
   | { kind: "relink"; hostId: string; agentId: string }
   | { kind: "answerNext" };
 
@@ -152,6 +170,7 @@ export function initialCoreState(backend: Backend): CoreState {
     status: {},
     hosts: {},
     agents: {},
+    beats: {},
     expected: {},
     sessions: {},
     notifications: [],

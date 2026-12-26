@@ -93,7 +93,7 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
           <b className="text-ink">
             {host.name} {PHASE_TEXT[phase]}
           </b>
-          <span className="block">
+          <span className="block kb:hidden">
             {session.itemIds.length > 0 ? "Showing the copy saved on this device" : "The session shows here then"}: what you send goes out once {host.name} is online.
           </span>
         </p>
@@ -144,7 +144,7 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
           <Spinner size={14} label="Reconnecting" />
           <p className="min-w-0 flex-1 text-mute">
             <b className="text-ink">{w.title}</b> {waited >= 2000 && <span className="tabular">· {waitWords(waited)}</span>}
-            <span className="block truncate" title={cause ?? w.explain}>
+            <span className="block truncate kb:hidden" title={cause ?? w.explain}>
               {stuck && w.stuck ? w.stuck : (cause ?? w.explain)}
             </span>
           </p>

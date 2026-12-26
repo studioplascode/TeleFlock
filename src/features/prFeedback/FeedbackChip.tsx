@@ -1,7 +1,7 @@
 import { MessageSquareText } from "lucide-react";
 import { type SyntheticEvent, useState } from "react";
 import { useAgent } from "@/core";
-import { BottomSheet, cn, Popover, PopoverContent, PopoverTrigger, Tooltip, useIsMobile } from "@/design";
+import { BottomSheet, cn, ownPress, Popover, PopoverContent, PopoverTrigger, Tooltip, useIsMobile } from "@/design";
 import { useAgentFeedback } from "./api";
 import { GroupActions } from "./GroupActions";
 import { label, stripTitle, waitingOf, whereLine } from "./model";
@@ -37,7 +37,7 @@ export function FeedbackChip({ agentKey, className }: { agentKey: string; classN
         if (mobile) setOpen(true);
       }}
       onPointerDown={stop}
-      onKeyDown={stop}
+      onKeyDown={ownPress}
       className={cn(
         "pressable focus-ring relative inline-flex shrink-0 touch-hit-tight items-center gap-1 rounded-full px-1.5 py-px text-[9.5px] font-bold",
         items.some((i) => !i.trusted) ? "bg-warn/14 text-ink-2 hover:bg-warn/22" : "bg-accent/14 text-accent-ink hover:bg-accent/22",
@@ -50,7 +50,7 @@ export function FeedbackChip({ agentKey, className }: { agentKey: string; classN
   );
   // Its clicks bubble through the portal to the card underneath otherwise.
   const panel = (
-    <div onClick={stop} onPointerDown={stop} onKeyDown={stop}>
+    <div onClick={stop} onPointerDown={stop}>
       <GroupActions g={g} />
     </div>
   );

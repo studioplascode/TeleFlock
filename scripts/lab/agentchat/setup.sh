@@ -71,7 +71,6 @@ mock_port=18791
 dev_port=7471
 vite_port=1471
 relay=47791
-token="agentchat-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -94,6 +93,7 @@ for rc in .profile .bashrc; do printf 'export PATH="%s:%s"\n' "$root/bin" "$lab_
 git -C "$repo" show v0.8.1:host/teleflock-bridge/teleflock-bridge.ts >"$root/old-bridge.ts"
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 agent="$root/omp-agent"
 logs="$root/logs"
 data="$root/devserver"
@@ -139,7 +139,7 @@ start mock "$logs/mock.out" env "MOCK_LOG=$logs/mock.log" bun "$here/mock.ts"
 wait_for "mock (127.0.0.1:$mock_port)" 20 port_busy "$mock_port"
 
 start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" \
-  --token "$token" --allow-origin "http://127.0.0.1:$vite_port"
+  --token-file "$root/devserver.token" --allow-origin "http://127.0.0.1:$vite_port"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 TF_LAB_CWD="$repo" start vite "$logs/vite.log" bunx vite --host 127.0.0.1 --port "$vite_port" --strictPort

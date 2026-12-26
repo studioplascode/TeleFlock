@@ -16,7 +16,8 @@
 //!   there arrives as a `fwd` stream of kind `browser`, served by the DevTools proxy, which shows
 //!   the agent its own tabs, the ones the user lent it and, while `shareTabs` is on, the user's
 //!   tabs (never another agent's; a tab the user locked with `browser.lockTab` stays on its page).
-//!   At most `cap` agents at once; further allowed requests wait for a slot.
+//!   The address the agent gets carries the attachment's secret: the host's other agents reach the
+//!   port, not the browser. At most `cap` agents at once; further allowed requests wait for a slot.
 //! * **Requests**: agents' `use_user_browser` requests come from host state (`Agent.browser`);
 //!   `browser.answer` (or an `agent.answer` of such a request, routed here) allows or denies.
 //! * `AppEvent::Browser` carries the status after every change.
@@ -45,9 +46,9 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use tf_proto::{
-    AnswerParams, ApiError, AppEvent, AppMethod, BrowserAnswerParams, BrowserAttached, BrowserAttachment, BrowserBlocked, BrowserClearWhat,
-    BrowserConfig, BrowserConfigSetParams, BrowserDownload, BrowserEngine, BrowserFallback, BrowserInstall, BrowserRequest, BrowserScope,
-    BrowserStaged, BrowserState, BrowserStatus, Empty, ForwardKind, FwdEv, HostState, Millis, Notification, NotifyKind,
+    AnswerParams, ApiError, AppEvent, AppMethod, BrowserAnswerParams, BrowserAttachParams, BrowserAttached, BrowserAttachment, BrowserBlocked,
+    BrowserClearWhat, BrowserConfig, BrowserConfigSetParams, BrowserDownload, BrowserEngine, BrowserFallback, BrowserInstall, BrowserRequest,
+    BrowserScope, BrowserStaged, BrowserState, BrowserStatus, Empty, ForwardKind, FwdEv, HostKind, HostState, Millis, Notification, NotifyKind,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -68,6 +69,9 @@ const CAP_MAX: u32 = 16;
 const START_WAIT: Duration = Duration::from_secs(60);
 /// Proxy changes (tab owners, activity) reach the UI at most this often.
 const CHANGES_EVERY: Duration = Duration::from_millis(250);
+/// An attached agent is at work in the browser for this long after it was attached or last sent it
+/// a command ([`in_use`]).
+const AGENT_AT_WORK: Millis = 5 * 60_000;
 
 /// `<data_dir>/browser/config.json` (`browser.configSet`; `blocked` and `microsoftSignInSet` are the
 /// app core's).
@@ -220,6 +224,11 @@ impl Browser {
 
     fn engine_dir(&self) -> PathBuf {
         self.dir.join("engine")
+    }
+
+    /// Where agents' downloads go, each attachment's in a folder of its own.
+    fn agent_downloads(&self) -> PathBuf {
+        self.dir.join("agent-downloads")
     }
 
     /// Origins allowed on the browser's DevTools WebSockets.
@@ -435,6 +444,20 @@ pub(crate) fn status(inner: &Inner) -> BrowserStatus {
     s
 }
 
+/// What the browser is used for right now, if anything ([`Engine::in_use`](crate::Engine::in_use)):
+/// TeleFlock's own is being downloaded, it is shown in its own window, or an attached agent drives
+/// it, which would have to ask for it again.
+pub(crate) fn in_use(s: &BrowserStatus, now: Millis) -> Option<&'static str> {
+    if s.install.as_ref().is_some_and(|i| i.error.is_none()) {
+        return Some("the download of TeleFlock's own browser");
+    }
+    if s.headed && matches!(s.state, BrowserState::Starting | BrowserState::Running) {
+        return Some("the TeleFlock Browser, open in its own window");
+    }
+    let last = |a: &BrowserAttachment| a.active_at.map_or(a.since, |t| t.max(a.since));
+    s.attachments.iter().any(|a| now - last(a) < AGENT_AT_WORK).then_some("an agent at work in the TeleFlock Browser")
+}
+
 /// `AppEvent::Browser` when the status changed since the last one sent.
 pub(crate) fn emit(inner: &Inner) {
     let _g = inner.emit_lock.lock().unwrap();
@@ -482,6 +505,7 @@ fn proxy_of(inner: &Inner) -> Option<Arc<CdpProxy>> {
 /// TeleFlock's own browser because the organization's policy blocked the engine it was to run
 /// (the notice and why, said once).
 fn running(inner: &Arc<Inner>, p: &launch::Proc, engine: BrowserEngine, switched: Option<(BrowserBlocked, String)>) {
+    let origins = inner.browser.origins();
     let (px, fresh) = {
         let mut st = inner.browser.st.lock().unwrap();
         st.run = Run::Running { headed: p.headed, port: p.port, ws_url: p.ws_url.clone(), engine };
@@ -491,7 +515,7 @@ fn running(inner: &Arc<Inner>, p: &launch::Proc, engine: BrowserEngine, switched
         match &st.proxy {
             Some(px) => (px.clone(), false),
             None => {
-                let px = CdpProxy::new(p.port, p.headed, st.config.share_tabs);
+                let px = CdpProxy::new(p.port, p.headed, st.config.share_tabs, &origins, inner.browser.agent_downloads());
                 st.proxy = Some(px.clone());
                 (px, true)
             }
@@ -514,7 +538,7 @@ fn running(inner: &Arc<Inner>, p: &launch::Proc, engine: BrowserEngine, switched
         });
     } else {
         // A new browser process: new DevTools port, new targets, maybe the other mode.
-        px.set_upstream(p.port, p.headed);
+        px.set_upstream(p.port, p.headed, &origins);
     }
     emit(inner);
 }
@@ -778,13 +802,16 @@ async fn stop_browser(inner: &Arc<Inner>) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The app core shuts down: the browser stops.
+/// The app core shuts down: the browser stops, and what attached agents downloaded goes.
 pub(crate) async fn shutdown(inner: &Arc<Inner>) {
     if !inner.browser.available {
         return;
     }
     if tokio::time::timeout(Duration::from_secs(20), stop_browser(inner)).await.is_err() {
         log::warn!("browser: it did not stop within 20 s");
+    }
+    for d in proxy_of(inner).map(|px| px.download_dirs()).unwrap_or_default() {
+        let _ = tokio::fs::remove_dir_all(d).await;
     }
 }
 
@@ -831,16 +858,29 @@ async fn attach(inner: &Arc<Inner>, key: AttachKey, scope: BrowserScope, over_ca
     attach_claimed(inner, key, link, name, scope).await
 }
 
+/// Asks `key`'s host to point the agent at this app's browser (on `port` when it is free): the
+/// port it listens on. The address the agent gets carries the attachment's `secret`: a tf-hostd
+/// that leaves it out would give the agent one that is refused here, so it lets go again.
+async fn host_attach(link: &Link, key: &AttachKey, port: Option<u16>, scope: BrowserScope, secret: String) -> Result<u16, ApiError> {
+    let params = to_value(&BrowserAttachParams { agent_id: key.agent_id.clone(), port, scope: Some(scope), secret: Some(secret.clone()) })?;
+    let r = link.request("agent.browserAttach", params, timeout_for("agent.browserAttach")).await?;
+    let r: BrowserAttached = serde_json::from_value(r).map_err(|e| ApiError::new("internal", format!("agent.browserAttach: {e}")))?;
+    if !r.cdp_url.contains(&secret) {
+        let _ = link.request("agent.browserDetach", json!({ "agentId": key.agent_id }), timeout_for("agent.browserDetach")).await;
+        return Err(ApiError::new("unsupported", "The host runs a tf-hostd older than 0.10.3, which can't keep its other agents out of the browser")
+            .with_hint("TeleFlock updates it when it connects to the host again"));
+    }
+    Ok(r.port)
+}
+
 /// [`attach`] once the slot is claimed (`Agents::begin`).
 async fn attach_claimed(inner: &Arc<Inner>, key: AttachKey, link: Arc<Link>, name: String, scope: BrowserScope) -> Result<(), ApiError> {
     let before = inner.browser.st.lock().unwrap().agents.get(&key).cloned();
     let attached = async {
         let proxy = ensure_running(inner).await?;
-        proxy.attach(&key);
-        let params = json!({ "agentId": key.agent_id, "port": before.as_ref().map(|a| a.host_port), "scope": scope });
-        let r = link.request("agent.browserAttach", params, timeout_for("agent.browserAttach")).await?;
-        let r: BrowserAttached = serde_json::from_value(r).map_err(|e| ApiError::new("internal", format!("agent.browserAttach: {e}")))?;
-        Ok::<_, ApiError>(r.port)
+        let local = inner.profile(&key.host_id).is_some_and(|p| p.kind == HostKind::Local);
+        let secret = proxy.attach(&key, local);
+        host_attach(&link, &key, before.as_ref().map(|a| a.host_port), scope, secret).await
     }
     .await;
     let result = match attached {
@@ -1075,15 +1115,15 @@ pub(crate) fn link_up(inner: &Arc<Inner>, host_id: &str, link: &Arc<Link>) {
     let (inner, link) = (inner.clone(), link.clone());
     tokio::spawn(async move {
         for a in again {
-            let params = json!({ "agentId": a.key.agent_id, "port": a.host_port, "scope": a.scope });
-            let attached = match link.features.browser {
-                true => link.request("agent.browserAttach", params, timeout_for("agent.browserAttach")).await,
-                false => Err(ApiError::new("unsupported", "the host's tf-hostd has no TeleFlock Browser any more")),
+            let attached = match proxy_of(&inner).and_then(|px| px.secret(&a.key)) {
+                Some(secret) if link.features.browser => host_attach(&link, &a.key, Some(a.host_port), a.scope, secret).await,
+                Some(_) => Err(ApiError::new("unsupported", "the host's tf-hostd has no TeleFlock Browser any more")),
+                None => Err(ApiError::new("not_found", "it was detached meanwhile")),
             };
-            match attached.and_then(|r| serde_json::from_value::<BrowserAttached>(r).map_err(|e| ApiError::new("internal", e.to_string()))) {
-                Ok(r) => {
+            match attached {
+                Ok(port) => {
                     if let Some(x) = inner.browser.st.lock().unwrap().agents.attached.iter_mut().find(|x| x.key == a.key) {
-                        x.host_port = r.port;
+                        x.host_port = port;
                         x.link = link.id;
                     }
                     log::info!("browser: {} on {} attached again", a.key.agent_id, a.key.host_id);

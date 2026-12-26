@@ -39,7 +39,15 @@ describe("demo TeleFlock-recommended omp settings", () => {
     await expect(call("forge", "omp.recommendApply", { key: "theme.dark" })).rejects.toMatchObject({ code: "invalid_params" });
   });
 
-  test("studio-pc kept omp's default", async () => {
+  test("forge has three to decide on and two in place", async () => {
+    const { call } = rig();
+    const items = (await call<HostState>("forge", "state.get")).info.ompRecommendations?.items ?? [];
+    const keys = (status: string) => items.filter((r) => r.status === status).map((r) => r.key);
+    expect(keys("open")).toEqual([DEPTH, "task.softRequestBudget", "title.refreshAfterPrompts"]);
+    expect(keys("inPlace")).toEqual(["startup.setupWizard", "task.isolation.enabled"]);
+  });
+
+  test("studio-pc kept omp's defaults", async () => {
     const { clock, engine, call } = rig();
     // studio-pc asks to trust its host key first.
     let fingerprint: string | undefined;
@@ -51,6 +59,7 @@ describe("demo TeleFlock-recommended omp settings", () => {
     await engine.callApp("hosts.trustKey", { hostId: "studio-pc", fingerprint });
     clock.advance(2000);
     const recs = (await call<HostState>("studio-pc", "state.get")).info.ompRecommendations;
-    expect(recs?.items).toEqual([expect.objectContaining({ key: DEPTH, status: "declined", source: "default", declinedAt: expect.any(Number) })]);
+    expect(recs?.items.filter((r) => r.status === "open")).toEqual([]);
+    expect(recs?.items[0]).toMatchObject({ key: DEPTH, status: "declined", source: "default", declinedAt: expect.any(Number) });
   });
 });

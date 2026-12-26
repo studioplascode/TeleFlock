@@ -47,6 +47,9 @@ export function rowTexts(item: TranscriptItem): string[] {
       break;
     case "compaction":
       add(item.summary);
+      add(item.warning);
+      for (const p of item.files?.changed ?? []) add(p);
+      for (const p of item.files?.read ?? []) add(p);
       break;
     case "mode":
       add(item.text);
@@ -67,6 +70,11 @@ function toolTexts(t: ToolItem, add: (s: string | null | undefined) => void): vo
   // The header shows the title, except bash (the command's first line) and task (a count) cards.
   if (v?.type !== "bash" && v?.type !== "task") add(t.title);
   add(t.intent);
+  // A change of omp's settings: the values, whichever its card can name.
+  if (t.setting) {
+    for (const s of [t.setting.value, t.setting.previous, t.setting.effective, t.setting.preset, t.error]) add(s);
+    return;
+  }
   const cells = shownEvalCells(t);
   if (cells.length > 0) {
     // The eval card: each cell's code (under its title when there are several), the output, a screenshot's caption.
@@ -159,6 +167,7 @@ function toolTexts(t: ToolItem, add: (s: string | null | undefined) => void): vo
           add(q.question);
           for (const o of q.options ?? []) add(o);
           add(q.answer);
+          for (const n of q.notes ?? []) add(n.text);
         }
         break;
       case "markdown":

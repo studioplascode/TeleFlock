@@ -8,8 +8,9 @@ import { PAGES, SETTINGS, type SettingsDevice, type SettingsGroup, worded } from
 import { useSettingsDevice } from "./device";
 import { showHostSettings, useSettingsHost } from "./host";
 import { openFound } from "./links";
+import { pageReach } from "./parts";
 import { type Hit, searchSettings } from "./search";
-import { useSettingsSync } from "./sync";
+import { devices, useSettingsSync } from "./sync";
 
 /** What is searched for: kept while Settings is open, so a phone comes back from a result to the others. */
 const useQuery = create<{ query: string }>(() => ({ query: "" }));
@@ -20,11 +21,15 @@ export function useGroupName(): (group: SettingsGroup) => string {
   return (group) => (group === "device" ? worded("This {device}") : `On ${host?.name ?? "your host"}`);
 }
 
-/** Where this device's settings are kept: here, or shared with the user's other devices of its kind. */
-export function useDeviceScope(): string {
-  const { on, kind, hostName } = useSettingsSync();
-  if (!on) return worded("Saved on this {device}");
-  return `Synced with your other ${kind === "mobile" ? "phones" : "computers"}${hostName ? ` through ${hostName}` : ""}`;
+/** Where this device's settings, or those of one page, are kept: here, or shared with the user's other devices, all of them or those of its kind. */
+export function useDeviceScope(page?: SettingsPage): string {
+  const sync = useSettingsSync();
+  const { on, shared, own, kind, hostName } = sync;
+  const reach = page ? pageReach(page, sync) : shared ? "all" : on ? "kind" : null;
+  if (!reach) return worded("Saved on this {device}");
+  // What it joined by itself is not all there is.
+  const partly = !page && !own ? "Partly synced" : "Synced";
+  return `${partly} with your other ${reach === "all" ? "devices" : devices(kind)}${hostName ? ` through ${hostName}` : ""}`;
 }
 
 /** The one choice of whose settings the host pages show; nothing to choose with just one host. */

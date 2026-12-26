@@ -46,7 +46,8 @@ export interface FilterDraft extends GithubFilter {
   key: number;
 }
 
-let keys = 0;
+// Counted from the clock: triggers kept as a draft since an earlier run of the app keep their keys.
+let keys = Date.now();
 const nextKey = () => ++keys;
 
 /** The kinds in the order the editor offers them. */

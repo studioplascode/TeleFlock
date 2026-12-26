@@ -77,6 +77,8 @@ export interface AssignInput {
   hidden: readonly string[];
   /** Fill unpinned tiles automatically (off: they stay empty until you pick an agent). */
   auto: boolean;
+  /** The agent whose note is being written on its tile: it keeps the tile until that is done. */
+  held?: string | null;
   now: number;
   lingerMs?: number;
 }
@@ -85,9 +87,9 @@ export interface AssignInput {
  * What each tile shows: its pin, else (with `auto`) the agent it showed before if that one is still a
  * candidate, else the most important candidate not on the wall yet. A candidate that outranks an
  * auto-filled agent takes its tile: at once when it needs you, otherwise once that agent has been
- * in its current state for `lingerMs`. Pinned tiles never change by themselves.
+ * in its current state for `lingerMs`. Pinned tiles never change by themselves, nor does the `held` one.
  */
-export function assignTiles({ size, pins, prev, candidates, hidden, auto, now, lingerMs = LINGER_MS }: AssignInput): (string | null)[] {
+export function assignTiles({ size, pins, prev, candidates, hidden, auto, held = null, now, lingerMs = LINGER_MS }: AssignInput): (string | null)[] {
   const tiles: (string | null)[] = Array.from({ length: size }, () => null);
   const pinned: boolean[] = tiles.map(() => false);
   const used = new Set<string>();
@@ -104,7 +106,7 @@ export function assignTiles({ size, pins, prev, candidates, hidden, auto, now, l
   const byKey = new Map(candidates.map((c, order) => [c.key, { ...c, order }]));
   for (let i = 0; i < size; i++) {
     const was = prev[i];
-    if (pinned[i] || was == null || used.has(was) || skip.has(was) || !byKey.has(was)) continue;
+    if (pinned[i] || was == null || used.has(was) || skip.has(was) || (!byKey.has(was) && was !== held)) continue;
     tiles[i] = was;
     used.add(was);
   }
@@ -123,7 +125,7 @@ export function assignTiles({ size, pins, prev, candidates, hidden, auto, now, l
     let worst: { rank: number; order: number } | null = null;
     for (let i = 0; i < size; i++) {
       const key = tiles[i];
-      if (pinned[i] || key == null) continue;
+      if (pinned[i] || key == null || key === held) continue;
       const o = byKey.get(key);
       if (!o || o.rank <= p.rank) continue;
       if (p.rank !== RANK.needs && now - o.since < lingerMs) continue;

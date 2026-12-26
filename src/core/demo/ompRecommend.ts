@@ -1,7 +1,7 @@
 /**
  * Demo `HostInfo.ompRecommendations`, `omp.recommendApply` and `omp.recommendDecline` (tf-hostd's
- * `ops/omp_recommend.rs`): TeleFlock's recommendation compared with the demo's omp settings, declines kept in
- * memory. forge runs on omp's default (open); studio-pc kept it (declined).
+ * `ops/omp_recommend.rs`): TeleFlock's recommendations compared with the demo's omp settings, declines kept in
+ * memory. forge has two in place and three open; studio-pc kept omp's defaults for those three (declined).
  */
 import type { OmpRecommendation, OmpRecommendations, OmpSetting, OmpSettings } from "../gen";
 import { apiError } from "../errors";
@@ -37,6 +37,30 @@ const REGISTRY: { key: string; value: unknown; title: string; why: string }[] = 
     value: -1,
     title: "Subagents can start their own subagents",
     why: "omp 19.4.8 lowered the default to 1, so a subagent can't start subagents of its own and an agent can't fan work out through its helpers. TeleFlock follows nested subagents at every depth.",
+  },
+  {
+    key: "startup.setupWizard",
+    value: false,
+    title: "Setup steps don't hold up new agents",
+    why: "After some updates omp shows setup steps, or asks about a changed default, before it takes the first message, and waits for a key in its terminal. An agent started from TeleFlock stands still until then. `omp setup` still shows the steps.",
+  },
+  {
+    key: "task.softRequestBudget",
+    value: 0,
+    title: "Long subagents finish their work",
+    why: "omp asks a subagent to wrap up after 200 requests and stops it at 300, wherever its work stands. TeleFlock shows each subagent's progress and cost, and you can stop one at any time.",
+  },
+  {
+    key: "task.isolation.enabled",
+    value: true,
+    title: "Subagents can work in a copy of their own",
+    why: "An agent may then give a subagent its own copy of the checkout and take the changes back when it is done, so subagents that edit the same files at once don't get in each other's way. Without being asked for one, a subagent still works in the shared checkout.",
+  },
+  {
+    key: "title.refreshAfterPrompts",
+    value: 10,
+    title: "Names follow what an agent works on",
+    why: "omp names a session after its first messages, and TeleFlock's cards show that name long after the work has moved on. Every 10 of your messages omp then checks whether the name still fits, and picks a new one if not. A name you gave stays.",
   },
 ];
 

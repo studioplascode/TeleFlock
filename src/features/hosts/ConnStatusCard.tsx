@@ -183,7 +183,7 @@ function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: strin
       initial={{ opacity: 0, scale: 0.97 }}
       animate={{ opacity: 1, scale: 1 }}
       transition={spring.bouncy}
-      className="sun-pulse relative overflow-hidden rounded-xl p-4 text-on-sun [background:radial-gradient(120%_130%_at_100%_0%,color-mix(in_srgb,var(--color-sun-2)_95%,transparent)_0%,transparent_60%),radial-gradient(90%_120%_at_0%_100%,var(--color-sun-1)_0%,transparent_70%),linear-gradient(135deg,var(--color-sun-1),var(--color-sun-2))]"
+      className="sun-pulse surface-sun relative overflow-hidden rounded-xl p-4 text-on-sun"
       role="alert"
     >
       <div className="flex items-start gap-3">
@@ -192,7 +192,7 @@ function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: strin
         </span>
         <div className="min-w-0 flex-1">
           <h4 className="font-display text-lg font-bold">{appTailnet ? "Sign in to Tailscale in TeleFlock" : "Sign in to continue"}</h4>
-          <p className="mt-0.5 text-sm text-on-sun/85">
+          <p className="mt-0.5 text-sm">
             {appTailnet
               ? "TeleFlock reaches this host through its own Tailscale connection, which needs you to sign in. Open the sign-in page, sign in, and come back: TeleFlock connects on its own."
               : "Your tailnet asks you to confirm SSH logins for this host (Tailscale check mode). Open the browser, approve, and TeleFlock continues."}
@@ -200,7 +200,7 @@ function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: strin
         </div>
       </div>
       {url && (
-        <div className="mt-3 flex items-center gap-2 rounded-md bg-black/25 py-1.5 pr-1.5 pl-3">
+        <div className="mt-3 flex items-center gap-2 rounded-md bg-sun-well/30 py-1.5 pr-1.5 pl-3">
           <code className="min-w-0 flex-1 truncate font-mono text-xs" title={url}>
             {url}
           </code>
@@ -232,15 +232,15 @@ function AuthRequired({ hostId, url, appTailnet }: { hostId: string; url?: strin
           {appTailnet ? "Open sign-in page" : "Open browser"}
         </Button>
         {appTailnet ? (
-          <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<Network />} onClick={() => openSetting("tailscale")}>
+          <Button size="sm" variant="ghost" className="text-on-sun hover:bg-sun-well/25 hover:text-on-sun" icon={<Network />} onClick={() => openSetting("tailscale")}>
             Tailscale settings
           </Button>
         ) : (
-          <Button size="sm" variant="ghost" className="text-on-sun/90 hover:bg-white/15 hover:text-on-sun" icon={<RefreshCw />} onClick={() => connect(hostId)}>
+          <Button size="sm" variant="ghost" className="text-on-sun hover:bg-sun-well/25 hover:text-on-sun" icon={<RefreshCw />} onClick={() => connect(hostId)}>
             I've approved it
           </Button>
         )}
-        <span className="ml-auto flex items-center gap-1.5 text-xs text-on-sun/80">
+        <span className="ml-auto flex items-center gap-1.5 text-xs">
           <span className="size-1.5 animate-pulse rounded-full bg-white tf-loop" />
           {appTailnet ? "Waiting for your sign-in" : "Waiting for approval"}
         </span>

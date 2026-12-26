@@ -6,6 +6,9 @@ use tf_client::{Engine, EngineConfig};
 use tf_devserver::access::{self, Access};
 use tf_devserver::{DevPlatform, Keepalive, router, serve};
 
+/// Holds the access token when no `--token-file` does.
+const TOKEN_VAR: &str = "TF_DEVSERVER_TOKEN";
+
 /// WebSocket bridge exposing the TeleFlock app core to a browser, plus the built UI.
 #[derive(Parser, Debug)]
 #[command(name = "tf-devserver", version)]
@@ -17,9 +20,10 @@ struct Args {
     /// controls every host.
     #[arg(long)]
     allow_remote: bool,
-    /// Access token for /ws (default: random per launch). At least 22 chars of [A-Za-z0-9_-].
-    #[arg(long)]
-    token: Option<String>,
+    /// File with the access token for /ws, at least 22 chars of [A-Za-z0-9_-], that only you can
+    /// read. Default: the variable TF_DEVSERVER_TOKEN, else a random token per launch.
+    #[arg(long, value_name = "FILE")]
+    token_file: Option<PathBuf>,
     /// Extra accepted Host header: `name` (any port) or `name:port`. Repeatable. The bind
     /// address, localhost and loopback IPs on the bound port are always accepted.
     #[arg(long = "allow-host", value_name = "NAME[:PORT]")]
@@ -45,19 +49,28 @@ fn fail(msg: impl std::fmt::Display) -> ! {
     std::process::exit(2);
 }
 
-#[tokio::main]
-async fn main() -> std::io::Result<()> {
+fn main() -> std::io::Result<()> {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    // Never on the command line, which every account of this computer can read. The variable goes:
+    // tf-hostd, its agents and the browser inherit this process's environment.
+    let var = std::env::var(TOKEN_VAR);
+    // SAFETY: no other thread runs yet, the runtime starts its own below.
+    unsafe { std::env::remove_var(TOKEN_VAR) };
+    let token = match (&args.token_file, var) {
+        (Some(f), _) => access::read_token(f).unwrap_or_else(|e| fail(e)),
+        (None, Ok(t)) => t,
+        (None, Err(_)) => access::generate_token().unwrap_or_else(|e| fail(format!("cannot generate a token: {e}"))),
+    };
+    tokio::runtime::Builder::new_multi_thread().enable_all().build()?.block_on(run(args, token))
+}
+
+async fn run(args: Args, token: String) -> std::io::Result<()> {
     if let Some(dir) = &args.static_dir
         && !dir.join("index.html").is_file()
     {
         log::warn!("{} has no index.html (build the UI with `bun run build`)", dir.display());
     }
-    let token = match args.token.clone() {
-        Some(t) => t,
-        None => access::generate_token().unwrap_or_else(|e| fail(format!("cannot generate a token: {e}"))),
-    };
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     let addr = listener.local_addr()?;
     if let Err(e) = access::check_bind(addr, args.allow_remote) {

@@ -107,7 +107,7 @@ async fn look(ctx: &Ctx, svc: &Pulls, u: Unfinished) {
         .into_iter()
         .filter_map(|(_, r)| r.ok().map(|f| f.pr))
         .collect();
-    note(ctx, svc, repo, &pulls, repo.words().site());
+    note(ctx, svc, repo, &pulls, repo.words().site()).await;
 }
 
 /// The numbers of the repository's open pull requests (merge requests).

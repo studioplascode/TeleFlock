@@ -553,18 +553,21 @@ with `null` params, which `settings.get` rejects, and took that as "off". They u
 the user presses **Check for updates** in Settings → Updates and help (which installs right away while
 Automatic updates is on); releases after v0.6.1 check by themselves.
 
-What an automatic check does with a found release on Windows and Linux (the first unattended
-update of an installed app must not surprise anyone): it downloads and verifies the package in
-the background, then waits as **Update ready · Restart now** while the user is in front: the main
-window shown, not minimized and focused, or Quick capture in use (focused, text typed in it, or
-holding pasted images or a send in flight, which live in memory only). Once the user has been
-away for 20 s *without a break* (and Automatic updates is still on) it installs and restarts:
-returning to either window or touching capture during those 20 s starts the count over, so a quick
-alt-tab, or away, back and away again, never installs early. The AppImage also
-installs when the app quits. The `.deb` runs `pkexec dpkg -i` (a polkit password prompt), so it
-never installs unattended: it stays **Update ready · Install** until the user clicks. A manual
-**Check for updates** or a click on the button installs at once. Android (system installer
-prompt) and macOS (manual download) are unchanged.
+What an automatic check does with a found release on Windows and Linux (an unattended update must
+not surprise anyone): it downloads and verifies the package in the background, then waits as
+**Update ready · Restart now** until nobody has touched the computer for 5 minutes or it is
+locked, and nothing uses the app: Quick capture, an upload, a launch, a move, a message on its way,
+an agent in the TeleFlock Browser or that browser in its own window, a forward between hosts with
+open streams, a recording, a dictation, a download. With Automatic updates still on it then installs and restarts, and the app comes back as
+it was: on the same page, in the tray if it was there, without taking the focus. On a Linux desktop
+that doesn't say how long it has been idle (sway, i3, Xfce, KDE on Wayland) the app's window must
+have been out of the front for 20 s without a break instead, as everywhere up to 0.10.2
+(`src-tauri/README.md`, "Install timing"). The log says what holds a waiting update up. If the
+Windows installer doesn't start, the same version comes back and Settings says why. The
+AppImage also installs when the app quits. The `.deb` runs `pkexec dpkg -i` (a polkit password
+prompt), so it never installs unattended: it stays **Update ready · Install** until the user
+clicks. A manual **Check for updates** or a click on the button installs at once. Android (system
+installer prompt) and macOS (manual download) are unchanged.
 
 Checks before an update installs:
 - Windows / Linux: `latest.json` must announce exactly the release tag's version, the
@@ -626,6 +629,11 @@ succeeded are stamped (below) and the failed one's stamp was removed when its bu
 the next run (clean tree) rebuilds only the failed one. When the script exits it prints each
 step's wall-clock time and outcome (built and why, reused and from which commit, failed) and the
 total.
+
+**The blur guard** (`blurGuard`, `vite.config.ts`) is part of `vite build`: it fails when the CSS blurs with
+`-webkit-backdrop-filter` alone. Lightning CSS drops a plain `backdrop-filter` written before the prefixed one, and only
+WebKit reads the prefixed one: up to 0.10.2 the jump pills and the selection bar were see-through on Windows and Android,
+and right in every development build.
 
 **The restyle gate** (`scripts/ci/restyles.ts`, step `restyles`): between the two stages the frontend just built has to show
 that an agent's update restyles only what shows that agent. 0.10.0 and 0.10.1 shipped a CSS rule (`body:has(…)`) that made

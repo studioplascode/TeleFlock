@@ -42,6 +42,7 @@ export function InspectorCard({
   summary,
   children,
   className,
+  bodyRef,
 }: {
   id: CardId;
   title: ReactNode;
@@ -53,6 +54,8 @@ export function InspectorCard({
   summary?: ReactNode;
   children: ReactNode;
   className?: string;
+  /** The open card's body (`null` while collapsed). */
+  bodyRef?: (el: HTMLElement | null) => void;
 }) {
   const [collapsed, toggle] = useCardCollapsed(id);
   const bodyId = useId();
@@ -67,7 +70,11 @@ export function InspectorCard({
         </div>
         {right && <span className={cn("text-[11px] font-bold text-mute", collapsed ? "min-w-0 truncate" : "shrink-0")}>{right}</span>}
       </div>
-      {!collapsed && <div id={bodyId}>{children}</div>}
+      {!collapsed && (
+        <div id={bodyId} ref={bodyRef}>
+          {children}
+        </div>
+      )}
     </section>
   );
 }

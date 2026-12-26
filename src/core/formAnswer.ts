@@ -129,18 +129,23 @@ const HIDDEN = /[\p{Cc}\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_P
 const HIDDEN_BUT_BREAKS = /[\0-\x08\x0B-\x1F\x7F-\x9F\p{Cf}\p{Co}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
 /** What only an emoji sequence may carry: a joiner, VS15/VS16, tags. */
 const EMOJI_PARTS = /[\u200D\uFE0E\uFE0F\u{E0020}-\u{E007F}]/u;
+let emojiSequences: { re?: RegExp } | undefined;
 /**
  * The emoji sequences Unicode recommends (`\p{RGI_Emoji}`: ❤️, 👩‍💻, keycaps, the flags of England,
  * Scotland and Wales), whose joiners, selectors and tags draw as part of them. Undefined in an engine
- * without the `v` flag: every one is written out there.
+ * without the `v` flag: every one is written out there. Compiled at first use: a very large expression
+ * (15 ms, 70 on a phone) that no start of the app needs.
  */
-const RGI_EMOJI: RegExp | undefined = (() => {
-  try {
-    return new RegExp("\\p{RGI_Emoji}", "gv");
-  } catch {
-    return undefined;
+function rgiEmoji(): RegExp | undefined {
+  if (!emojiSequences) {
+    try {
+      emojiSequences = { re: new RegExp("\\p{RGI_Emoji}", "gv") };
+    } catch {
+      emojiSequences = {};
+    }
   }
-})();
+  return emojiSequences.re;
+}
 
 /** `⟨U+200B⟩` for a code point. */
 const written = (cp: number) => `⟨U+${cp.toString(16).toUpperCase().padStart(4, "0")}⟩`;
@@ -163,7 +168,8 @@ export const isBlank = (line: string): boolean => /^[\s\u2800]*$/u.test(line);
 function writeOut(s: string): string {
   // Where the emoji sequences are: their joiners, selectors and tags stay.
   const kept: Array<readonly [number, number]> = [];
-  if (RGI_EMOJI && EMOJI_PARTS.test(s)) for (const m of s.matchAll(RGI_EMOJI)) kept.push([m.index, m.index + m[0].length]);
+  const emojis = EMOJI_PARTS.test(s) ? rgiEmoji() : undefined;
+  if (emojis) for (const m of s.matchAll(emojis)) kept.push([m.index, m.index + m[0].length]);
   let out = "";
   let k = 0;
   for (let i = 0; i < s.length; ) {

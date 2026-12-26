@@ -41,6 +41,9 @@ export interface UiState {
   /** Focus mode (the session's and the wall's `F`): title bar stays, sidebar/split/bottom nav hide. */
   focusMode: boolean;
   setFocusMode(on: boolean): void;
+  /** tf-devserver refused the page: its address lacks the token of this start. Nothing loads. */
+  needsToken: boolean;
+  setNeedsToken(): void;
 }
 
 const SIDEBAR_KEY = "tf.sidebarCollapsed";
@@ -78,4 +81,6 @@ export const useUi = create<UiState>()((set, get) => ({
   select: (selectedKey) => set({ selectedKey }),
   focusMode: false,
   setFocusMode: (focusMode) => set({ focusMode }),
+  needsToken: false,
+  setNeedsToken: () => set({ needsToken: true }),
 }));

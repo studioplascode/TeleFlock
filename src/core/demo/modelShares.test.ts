@@ -45,7 +45,7 @@ describe("demo spend and throughput by model", () => {
     let seen = 0;
     for (let i = 0; i < 160; i++) {
       r.clock.advance(250);
-      const split = r.state.agents[agentKey("forge", "pool")]?.live.tpsSplit;
+      const split = r.state.beats[agentKey("forge", "pool")]?.tpsSplit;
       if (!split) continue;
       expectShares(split, 0.3);
       if (named(split.models, "subagents").length > 0) seen++;

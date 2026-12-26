@@ -3,7 +3,7 @@ import { ManualClock } from "./demo/clock";
 import { DemoEngine } from "./demo/engine";
 import type { Agent, AppEvent, ConnPhase, OmpInfo, SessionSnapshot, ToolStatus, TranscriptItem } from "./gen";
 import { agentKey } from "./keys";
-import { decideHeals, HEAL_CHECK_MS, type HealEntry, healWait, transcriptStale } from "./sessionHeal";
+import { decideHeals, HEAL_CHECK_MS, type HealEntry, healWait, missingRow, transcriptStale } from "./sessionHeal";
 import { reduceEvents } from "./store/reduce";
 import { type CoreState, emptySession, initialCoreState, type SessionEntry } from "./store/state";
 
@@ -131,6 +131,28 @@ describe("decideHeals", () => {
     expect(c.at(last + 30_000)).toBe(true);
     expect(c.at(last + 59_999)).toBe(false);
     expect(c.at(last + 60_000)).toBe(true);
+  });
+
+  test("a transcript without its host's newest row is re-opened in seconds, whatever the turn does", () => {
+    const working = (lastRow: string, items = SETTLED, over = {}) => world({ agent: { column: "running", state: "working", live: { streaming: true, thinking: false, lastRow } }, items, ...over });
+    const c = checker();
+    c.heard.set(KEY, 5_000);
+    expect(c.at(0, working("s2"))).toBe(false);
+    // The host is a row further by now, and the first one never came.
+    expect(c.at(5_000, working("s3"))).toBe(true);
+    expect(c.at(10_000, working("s3"))).toBe(false);
+    expect(c.at(35_000, working("s3"))).toBe(true);
+    // The board is only a moment ahead: another row each time, all of which come.
+    const ahead = checker();
+    expect(ahead.at(0, working("s2"))).toBe(false);
+    expect(ahead.at(5_000, working("s3", [...SETTLED, said("s2")]))).toBe(false);
+    expect(ahead.at(10_000, working("s3", [...SETTLED, said("s2"), said("s3")]))).toBe(false);
+    expect(ahead.book.size).toBe(0);
+    // Being fetched already, or nothing to compare with: left alone.
+    expect(missingRow(working("s2"), KEY)).toBe("s2");
+    expect(missingRow(working("s2", SETTLED, { session: { cached: true } }), KEY)).toBeUndefined();
+    expect(missingRow(working("s2", SETTLED, { phase: "reconnecting" }), KEY)).toBeUndefined();
+    expect(missingRow(world(), KEY)).toBeUndefined();
   });
 
   test("only open keys count, and the bookkeeping passed in stays as it was", () => {

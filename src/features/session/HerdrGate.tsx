@@ -22,8 +22,7 @@ function TerminalButton({ agentKey }: { agentKey: string }) {
 
 export function HerdrStrip({ agentKey, health }: { agentKey: string; health: HerdrHealth }) {
   return (
-    // max-md:mt-6 keeps the phone pager's floating dots off the first line
-    <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-warn/8 px-4 py-2 text-xs max-md:mt-6 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)]">
+    <div role="status" className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg bg-warn/8 px-4 py-2 text-xs shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-warn)_25%,transparent)] kb:hidden">
       <Power className="size-3.5 shrink-0 text-warn" aria-hidden />
       {/* basis, not 0: on a phone the buttons wrap below the text instead of squeezing it into a sliver */}
       <p className="min-w-0 flex-[1_1_16rem] text-mute">

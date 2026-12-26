@@ -1,7 +1,8 @@
-import type { Agent, OmpInfo, SessionMeta } from "@/core/gen";
+import type { OmpInfo, SessionMeta } from "@/core/gen";
+import type { HeldAgent } from "./state";
 
 /** Fields of an agent as the user just set them; `omp`'s merge into the agent's own. `undefined` takes a field away. */
-export type AgentPatch = Partial<Omit<Agent, "id" | "omp">> & { omp?: Partial<OmpInfo> };
+export type AgentPatch = Partial<Omit<HeldAgent, "id" | "omp">> & { omp?: Partial<OmpInfo> };
 
 /** The same for its session's meta. */
 export type MetaPatch = Partial<SessionMeta>;
@@ -16,7 +17,7 @@ export interface Expected {
 }
 
 /** The agent as the host says it, with what the user just did laid over. */
-export function layAgent(said: Agent, expected: readonly Expected[] | undefined): Agent {
+export function layAgent(said: HeldAgent, expected: readonly Expected[] | undefined): HeldAgent {
   let shown = said;
   for (const e of expected ?? []) {
     if (!e.agent) continue;
@@ -45,7 +46,7 @@ function agrees(said: unknown, want: unknown): boolean {
  * What still has to be laid over now that the host says `agent` (and `meta`, of an open session): everything whose call
  * is under way, and what a finished call did until the host tells it. The same list when nothing changed.
  */
-export function stillExpected(expected: Expected[], agent: Agent | undefined, meta: SessionMeta | undefined): Expected[] {
+export function stillExpected(expected: Expected[], agent: HeldAgent | undefined, meta: SessionMeta | undefined): Expected[] {
   const left = expected.filter((e) => !(e.met && agrees(agent, e.agent ?? {}) && (meta === undefined || agrees(meta, e.meta ?? {}))));
   return left.length === expected.length ? expected : left;
 }

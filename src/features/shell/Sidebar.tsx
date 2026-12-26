@@ -41,16 +41,19 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
   CountBadge,
+  CutName,
   IconButton,
   isAndroid,
   Kbd,
   ScrollArea,
   Shimmer,
+  SpareText,
   spring,
   type Status,
   StatusOrb,
   Tooltip,
   useMediaQuery,
+  useWindowEvent,
 } from "@/design";
 import {
   type AgentView,
@@ -64,6 +67,7 @@ import {
   useHosts,
   useHostStale,
   useInbox,
+  useLastEventAt,
   useNotifications,
   useRoute,
   useSettings,
@@ -90,7 +94,7 @@ import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/a
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
 import { closePane, WorkspaceActionsMenu } from "@/features/workspace/workspaceActions";
 import { paneDetail, paneName } from "@/features/terminal/panes";
-import { foldedPaneLabel, soleRow } from "./sidebarTree";
+import { sameName, soleRow } from "./sidebarTree";
 import { agentTier, COLUMN_STATUS } from "./status";
 import { SIDEBAR_DEFAULT_W, SIDEBAR_LABELS_W, SIDEBAR_RAIL_QUERY, toggleSidebar, useSidebarPeek, useSidebarWidth } from "./sidebarState";
 import { ACTIONS, type ActionDef, agentStateId, STATE_SHORT, type ViewDef, VIEWS } from "./vocab";
@@ -216,23 +220,14 @@ function PaneMenu({ fold, paneId, items, bulk = false, children }: { fold?: Fold
   );
 }
 
-/**
- * Name part of a folded row: the workspace's name, then the pane's own name unless that repeats it, then uncommitted
- * files. The pane's name (an agent's, a shell's) keeps its width, up to 40% of the row, and the workspace's name gives way first.
- */
-function FoldedName({ fold, paneLabel }: { fold: Fold; paneLabel: string }) {
-  const second = foldedPaneLabel(fold.branch, paneLabel);
-  const dirty = fold.ws.repo?.dirty ?? 0;
+/** A workspace's uncommitted files at the end of its line; nothing without any. */
+function DirtyCount({ ws }: { ws: Workspace }) {
+  const dirty = ws.repo?.dirty ?? 0;
+  if (dirty === 0) return null;
   return (
-    <>
-      <span className={cn("min-w-0 truncate font-mono text-[11px]", !second && "flex-1")}>{fold.branch}</span>
-      {second && <span className="mr-auto max-w-[40%] shrink-0 truncate text-[10.5px] font-semibold text-mute-2">{second}</span>}
-      {dirty > 0 && (
-        <Tooltip content={`${dirty} uncommitted file${dirty === 1 ? "" : "s"}`}>
-          <span className="shrink-0 font-mono text-[10px] text-warn">●{dirty}</span>
-        </Tooltip>
-      )}
-    </>
+    <Tooltip content={`${dirty} uncommitted file${dirty === 1 ? "" : "s"}`}>
+      <span className="shrink-0 font-mono text-[10px] text-warn">●{dirty}</span>
+    </Tooltip>
   );
 }
 
@@ -241,8 +236,9 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
   const rename = useRenameAgain(a.key);
   const canNote = useTakesNote(a.key);
   const browser = useBrowserLendItem(a);
+  const lastEventAt = useLastEventAt(a.key);
   // omp's F5 without opening the session: its stopped turn, or a request that sends nothing
-  const f5 = f5Offer(a, Date.now());
+  const f5 = f5Offer(a, lastEventAt, Date.now());
   const f5Def = f5 === "restart" ? ACTIONS.restartRequest : ACTIONS.resumeTurn;
   return (
     <>
@@ -307,15 +303,15 @@ function visibleAgentKeys(): string[] {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-sidebar-agent]"), (el) => el.dataset.sidebarAgent ?? "");
 }
 
-/** The sidebar's bulk menu items: icon, tooltip, and whether the selection clears once the agents moved lanes. */
-const BULK_ITEM: Record<BulkId, { icon: ReactNode; description: string; clears: boolean }> = {
-  markDone: { icon: <Archive />, description: ACTIONS.markDone.description, clears: true },
-  reopen: { icon: <ArchiveRestore />, description: ACTIONS.reopen.description, clears: true },
-  resume: { icon: <RotateCw />, description: ACTIONS.resumeTurn.description, clears: false },
-  stop: { icon: <Square />, description: ACTIONS.stopTurn.description, clears: false },
-  note: { icon: <StickyNote />, description: ACTIONS.addNote.description, clears: false },
-  mute: { icon: <BellOff />, description: ACTIONS.mute.description, clears: false },
-  unmute: { icon: <Bell />, description: ACTIONS.unmute.description, clears: false },
+/** The sidebar's bulk menu items: icon and tooltip. */
+const BULK_ITEM: Record<BulkId, { icon: ReactNode; description: string }> = {
+  markDone: { icon: <Archive />, description: ACTIONS.markDone.description },
+  reopen: { icon: <ArchiveRestore />, description: ACTIONS.reopen.description },
+  resume: { icon: <RotateCw />, description: ACTIONS.resumeTurn.description },
+  stop: { icon: <Square />, description: ACTIONS.stopTurn.description },
+  note: { icon: <StickyNote />, description: ACTIONS.addNote.description },
+  mute: { icon: <BellOff />, description: ACTIONS.mute.description },
+  unmute: { icon: <Bell />, description: ACTIONS.unmute.description },
 };
 
 /**
@@ -331,7 +327,7 @@ function BulkMenuItems() {
   const notable = useCore(useShallow((s) => keys.filter((k) => takesNote(s, k))));
   const muted = useSettings((s) => s.mutedAgents);
   const clear = () => useBoard.getState().clearPicked();
-  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now(), notable);
+  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], notable);
   return (
     <>
       <ContextMenuLabel>{keys.length} agents selected</ContextMenuLabel>
@@ -342,10 +338,7 @@ function BulkMenuItems() {
             key={a.id}
             icon={item.icon}
             title={item.description}
-            onSelect={() => {
-              runBulk(a);
-              if (item.clears) clear();
-            }}
+            onSelect={() => runBulk(a)}
           >
             {a.label}
           </ContextMenuItem>
@@ -384,6 +377,7 @@ function AgentRow({ agentKey: key, depth, index, fold }: { agentKey: string; dep
   const bulk = useBoard((s) => s.picked.length > 1 && s.picked.includes(key));
   // its hover card (desktop): everything about the agent and omp's tiny model's summary of what it does
   const peek = usePeekRow({ kind: "agent", key }, "right");
+  const tier = useCore((s) => agentTier(s.agents[key], s.beats[key]?.tps));
   if (!a) return null;
   const active = route.name === "agent" && route.hostId === a.hostId && route.agentId === a.id;
   const status = COLUMN_STATUS[a.column];
@@ -424,9 +418,12 @@ function AgentRow({ agentKey: key, depth, index, fold }: { agentKey: string; dep
         )}
         style={{ paddingLeft: rowIndent(depth, fold) }}
       >
-        <StatusOrb status={status} activity={agentTier(a)} size={7} label={status === "needs-you" ? "Needs you" : null} />
-        {fold ? <FoldedName fold={fold} paneLabel={a.name} /> : <span className="min-w-0 flex-1 truncate">{a.name}</span>}
-        {a.column === "running" && a.live.tool && <span className="max-w-16 truncate font-mono text-[10px] text-tool">{a.live.tool.name}</span>}
+        <StatusOrb status={status} activity={tier} size={7} label={status === "needs-you" ? "Needs you" : null} />
+        {/* the name has the room; its workspace's branch (unless the name repeats it) and the running tool take what it leaves */}
+        <CutName name={a.name} title={undefined} className="flex-[1_1_auto]" />
+        {fold && !sameName(fold.branch, a.name) && <SpareText text={fold.branch} className="flex-[1000_1000_0] font-mono text-[10.5px] font-medium text-mute-2" />}
+        {a.column === "running" && a.live.tool && <SpareText text={a.live.tool.name} className="max-w-16 shrink-1000 font-mono text-[10px] text-tool" />}
+        {fold && <DirtyCount ws={fold.ws} />}
         <Badge tone={status} className="h-4 shrink-0 px-1.5 text-[8.5px]">
           {STATE_SHORT[agentStateId(a)]}
         </Badge>
@@ -485,7 +482,16 @@ function ShellRow({ hostId, pane, tabLabel, depth, fold }: { hostId: string; pan
         style={{ paddingLeft: rowIndent(depth, fold) }}
       >
         <SquareTerminal className={cn("size-3 shrink-0", active ? "text-accent-hi" : "text-mute-2")} />
-        {fold ? <FoldedName fold={fold} paneLabel={name} /> : <span className="min-w-0 flex-1 truncate font-mono">{name}</span>}
+        {fold ? (
+          <>
+            {/* the workspace is what tells one zsh from another; the shell's name keeps its width, up to 40% of the row */}
+            <span className="min-w-0 truncate font-mono text-[11px]">{fold.branch}</span>
+            <span className="mr-auto max-w-[40%] shrink-0 truncate text-[10.5px] font-semibold text-mute-2">{!sameName(fold.branch, name) && name}</span>
+            <DirtyCount ws={fold.ws} />
+          </>
+        ) : (
+          <span className="min-w-0 flex-1 truncate font-mono">{name}</span>
+        )}
       </button>
       <button
         type="button"
@@ -508,7 +514,6 @@ function WorkspaceRow({ hostId, ws, nested }: { hostId: string; ws: Workspace; n
   const active = route.name === "review" && route.hostId === hostId && route.workspaceId === ws.id;
   const branch = ws.worktree?.branch ?? ws.repo?.branch ?? ws.label;
   const Icon = ws.worktree ? GitBranch : ws.repo ? FolderGit2 : FolderOpen;
-  const dirty = ws.repo?.dirty ?? 0;
   const shells = ws.tabs.flatMap((t) => t.panes.filter((p) => !p.agentId).map((pane) => ({ pane, tabLabel: t.label })));
   const sole = soleRow({ agents: keys, shells });
   if (sole) {
@@ -542,11 +547,7 @@ function WorkspaceRow({ hostId, ws, nested }: { hostId: string; ws: Workspace; n
         >
           <Icon className="size-3.5 shrink-0" />
           <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{branch}</span>
-          {dirty > 0 && (
-            <Tooltip content={`${dirty} uncommitted file${dirty === 1 ? "" : "s"}`}>
-              <span className="font-mono text-[10px] text-warn">●{dirty}</span>
-            </Tooltip>
-          )}
+          <DirtyCount ws={ws} />
           <StatusOrb status={ROLLUP_STATUS[ws.rollup]} size={6} label={null} />
         </button>
       </WorkspaceActionsMenu>
@@ -759,19 +760,18 @@ export function Sidebar() {
   useEffect(() => {
     if (gone.length > 0) useBoard.setState((s) => ({ picked: s.picked.filter((k) => !gone.includes(k)) }));
   }, [gone]);
-  useEffect(() => {
-    if (!selecting) return;
-    const onKey = (e: KeyboardEvent) => {
+  useWindowEvent(
+    "keydown",
+    (e) => {
       if (e.key !== "Escape" || e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || typing(e.target)) return;
       const ui = useUi.getState();
       if (ui.focusMode || ui.paletteOpen || ui.answerNextOpen || ui.dialog) return;
       if (document.querySelector('[role="dialog"][data-state="open"], [role="menu"][data-state="open"], [cmdk-root]')) return;
       e.preventDefault();
       useBoard.getState().clearPicked();
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [selecting]);
+    },
+    { on: selecting, capture: true },
+  );
 
   // The peek overlay closes on navigation, Escape, or when the window grows out of rail mode.
   const routeId = routeKey(route, false);

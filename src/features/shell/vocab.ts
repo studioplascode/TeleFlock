@@ -157,7 +157,7 @@ export const ACTIONS = {
   noAutoResume: { label: "Don't auto-resume", description: "It stays stopped until you resume it" },
   dismissAutoResume: { label: "Dismiss", description: "Forget this stop; resume it yourself when you want" },
   decideForMe: { label: "Decide for me…", description: "Let the host pick the ★ recommended option when a question of this agent waits too long" },
-  exitOmp: { label: "Exit omp (keep pane)", description: "Quit omp; the herdr pane stays open" },
+  exitOmp: { label: "Exit omp (keep pane)…", description: "Quit omp; the herdr pane stays open (asks first)" },
   closePane: { label: "Close pane…", description: "Quit omp and close its herdr pane (asks first)" },
   mute: { label: "Mute notifications", description: "No sound or OS notification from it; its card stays" },
   unmute: { label: "Unmute notifications", description: "Notify again when it needs you or finishes" },
@@ -167,6 +167,10 @@ export const ACTIONS = {
   renameAgain: { label: "Name it again", description: "Let omp's tiny model rename it from what it's doing now (Undo restores both names)" },
   addNote: { label: "Add note…", description: "A few words of your own on its card, on every device" },
   editNote: { label: "Edit note…", description: "Change your note on its card, or remove it" },
+
+  // ── side questions (omp's /btw) ──
+  askAside: { label: "Ask aside", description: "Answered beside the agent's turn, without interrupting it" },
+  sendDraft: { label: "Send", shortcut: "Alt I", description: "Send the agent the message a side answer drafted for it" },
 
   // ── reading the transcript (steps to the start of a message, from where it is read) ──
   olderAgentMessage: { label: "Agent's previous message", shortcut: "Alt ↑" },

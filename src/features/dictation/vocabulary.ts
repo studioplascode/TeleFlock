@@ -1,10 +1,10 @@
 import { agentKey, core, isApiError, type CoreState } from "@/core";
 import type { Vocabulary as HostVocabulary } from "@/core/gen";
-import type { RambleContext } from "@/core/rambler";
 import { deviceStorage } from "@/core/deviceStorage";
 import { OMP_COMMANDS } from "@/core/ompCommands";
+import { asShown } from "@/core/ompRefs";
 import { coreStore } from "@/core/store/store";
-import { wordsForRambler, wordsForVocabulary } from "./dictionary";
+import { wordsForVocabulary } from "./dictionary";
 
 /*
  * The flock vocabulary: the words a dictation into one text box is likely to hold, ranked, for the speech
@@ -18,7 +18,7 @@ import { wordsForRambler, wordsForVocabulary } from "./dictionary";
  * - the other agents' and the hosts' names, and slash commands.
  * The host's part is fetched ahead (`primeVocabulary`, when a text box shows) and kept for `FRESH_MS`, so a tap on the
  * mic never waits for it: it takes what is there (`vocabularyNow`). Rambler, which has time, waits for a fresh copy
- * (`vocabularyFresh`).
+ * (`./rambleContext`).
  */
 
 /** `word`: one of the person's own words (Your words). */
@@ -44,6 +44,12 @@ export interface VocabTarget {
   agentId?: string;
   /** Without an agent: the folder the new agent will work in (Dispatch). */
   cwd?: string;
+  /** The request the words answer (a question's own field): never set by a box that writes a message. */
+  requestId?: string;
+  /** The words go to this subagent of the agent. */
+  subagentId?: string;
+  /** The words go into this `/btw` side conversation of the agent. */
+  btwId?: string;
 }
 
 export interface VocabSources {
@@ -198,7 +204,7 @@ export function recentTerms(): string[] {
 
 /** Remembers the identifiers of something the person sent (a prompt, a task), newest first, at most `RECENT_MAX`. */
 export function rememberTerms(text: string): void {
-  const found = identifiers(text);
+  const found = identifiers(asShown(text));
   if (!found.length) return;
   const next = [...found.reverse(), ...recentTerms().filter((t) => !found.includes(t))].slice(0, RECENT_MAX);
   try {
@@ -291,74 +297,18 @@ function sources(t: VocabTarget, state: CoreState): VocabSources {
   };
 }
 
-/** The vocabulary of `t` now, with whatever the host gave so far (a tap on the mic doesn't wait); fetches a newer one meanwhile. */
-export function vocabularyNow(t: VocabTarget): Vocabulary {
-  void primeVocabulary(t);
+/** The vocabulary of `t` with whatever the host gave so far. */
+export function vocabularyOf(t: VocabTarget): Vocabulary {
   return buildVocabulary(sources(t, coreStore.getState()));
 }
 
-/**
- * What Rambler is told besides the transcript (`createRambler`'s `context`): the target agent's repository, branch,
- * name and task, what it is doing now (its goal, current todo, own progress step and live line, from the board), the
- * vocabulary with a fresh copy of the host's words (the person's own words leading its names), and the person's
- * corrections and keeps (`wordsForRambler`).
- */
-export async function rambleContext(t: VocabTarget): Promise<RambleContext> {
-  const v = await vocabularyFresh(t);
-  const agent = t.agentId ? coreStore.getState().agents[agentKey(t.hostId, t.agentId)] : undefined;
-  const o = agent?.omp;
-  const work = agent
-    ? [o?.goal?.objective && `Goal: ${o.goal.objective}`, o?.todos?.current && `Now: ${o.todos.current}`, o?.progress?.stage && `Step: ${o.progress.stage}`, (agent.live.tool?.label ?? agent.live.line) && `Live: ${agent.live.tool?.label ?? agent.live.line}`]
-        .filter(Boolean)
-        .join("\n")
-    : "";
-  const of = (kinds: readonly TermKind[]) => v.terms.filter((x) => kinds.includes(x.kind)).map((x) => x.text);
-  const repo = agent?.repo ?? v.terms.find((x) => x.kind === "repo")?.text;
-  const words = wordsForRambler();
-  return {
-    target: { ...(repo ? { repo } : {}), ...(agent?.branch ? { branch: agent.branch } : {}), ...(agent ? { agent: agent.name, task: agent.title } : {}) },
-    ...(work ? { work } : {}),
-    vocabulary: {
-      files: v.terms.filter((x) => x.kind === "file").map((x) => ({ path: x.text, ...(x.ambiguous ? { ambiguous: true } : {}) })),
-      terms: of(["word", "agent", "repo", "branch", "symbol", "host"]),
-      recent: of(["recent"]),
-      commands: of(["command"]),
-    },
-    ...(words ? { words } : {}),
-  };
+/** {@link vocabularyOf} for a tap on the mic, which doesn't wait; a newer copy of the host's words is fetched meanwhile. */
+export function vocabularyNow(t: VocabTarget): Vocabulary {
+  void primeVocabulary(t);
+  return vocabularyOf(t);
 }
 
 /** The vocabulary of a box that writes to no target: the person's own words alone. */
 export function wordsVocabulary(): Vocabulary {
   return { terms: wordsForVocabulary().map((text) => ({ text, kind: "word" })) };
-}
-
-/** What Rambler is told for a box that writes to no target: the person's own words as names, their corrections and keeps. */
-export function wordsContext(): RambleContext {
-  const terms = wordsForVocabulary();
-  const words = wordsForRambler();
-  return { ...(terms.length ? { vocabulary: { terms } } : {}), ...(words ? { words } : {}) };
-}
-
-/**
- * The terms a rewrite made with `c` may have put in for other words (`findReplacements`): its names and identifiers,
- * and each file as `@path`, as its path and by its name.
- */
-export function rambleTerms(c: RambleContext): string[] {
-  const v = c.vocabulary;
-  const files = (v?.files ?? []).flatMap((f) => [`@${f.path}`, f.path, f.path.split("/").pop() ?? f.path]);
-  return [...files, ...(v?.terms ?? []), ...(v?.recent ?? []), ...(v?.commands ?? [])];
-}
-
-/** The vocabulary of `t` with a fresh copy of the host's words, waiting `waitMs` at most for them. */
-export async function vocabularyFresh(t: VocabTarget, waitMs = 3_000): Promise<Vocabulary> {
-  // Executor form: tsconfig lib is ES2023, so Promise.withResolvers is not typed.
-  await new Promise<void>((resolve) => {
-    const timer = setTimeout(resolve, waitMs);
-    void primeVocabulary(t).finally(() => {
-      clearTimeout(timer);
-      resolve();
-    });
-  });
-  return buildVocabulary(sources(t, coreStore.getState()));
 }

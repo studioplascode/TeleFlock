@@ -143,6 +143,40 @@ async function openPopup(ctl: BrowserController, ext: typeof DEMO_PASS, tabId: s
   return ctl.state.popup?.targetId ?? "";
 }
 
+describe("a panel left", () => {
+  test("stays connected until a running download ended and an open dialog is answered", async () => {
+    const billing = "https://dashboard.example.com/billing";
+    // Its downloads are told only with a folder for them.
+    coreStore.setState({ browser: { ...STATUS, downloadDir: "/home/demo/Downloads" } });
+    const ctl = new BrowserController();
+    // An observer keeps the connection like the open panel does, without the panel's 20 s of grace.
+    const watch = () => observeBrowser({ event: () => {} });
+    let off = watch();
+    await until("the connection", () => ctl.state.phase === "open");
+    await ctl.newTab(billing);
+    await until("the tab", () => ctl.state.tabs.byId[ctl.state.tabs.active ?? ""]?.url === billing);
+    const tab = ctl.state.tabs.active ?? "";
+    click(ctl, tab, centre(pageFor(billing, defaultMemory()), "export-csv"));
+    await until("the download", () => ctl.state.downloads[0]?.state === "inProgress");
+    off();
+    await flush();
+    expect(ctl.state.phase).toBe("open");
+    await untilTicking("its end", () => ctl.state.downloads[0]?.state === "completed");
+    await until("the disconnect", () => ctl.state.phase === "idle");
+
+    off = watch();
+    await until("the connection", () => ctl.state.phase === "open");
+    await until("the tab again", () => ctl.state.tabs.active === tab);
+    click(ctl, tab, centre(pageFor(billing, defaultMemory()), "restart-gateway"));
+    await until("the dialog", () => ctl.state.dialogs[tab] !== undefined);
+    off();
+    await flush();
+    expect(ctl.state.dialogs[tab]?.message).toContain("Restart api-gateway now?");
+    ctl.answerDialog(tab, true);
+    await until("the disconnect", () => ctl.state.phase === "idle");
+  });
+});
+
 describe("the shown tab", () => {
   test("comes back after a relaunch: found by its address among the tabs the browser brings back", async () => {
     const saved = new Map<string, string>();

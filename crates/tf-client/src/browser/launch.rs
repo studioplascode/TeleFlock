@@ -1,9 +1,9 @@
-//! Running the browser: its command line ([`args`]), its profile restoring the last session
-//! ([`restore_last_session`]; the preference files' helpers [`read_prefs`], [`set_pref`],
-//! [`write_prefs`]), its DevTools port (`DevToolsActivePort`, [`parse_active_port`]), its process
-//! ([`spawn`], [`stop`]), the organization's policy refusing it remote control
-//! ([`policy_refusal`]), freeing the profile from a browser an earlier app run left behind
-//! ([`free_profile`]), and the restart schedule after crashes ([`Restarts`]).
+//! Running the browser: its command line ([`args`]), its profile set to restore the last session
+//! and to preload nothing ([`prepare_profile`]; the preference files' helpers [`read_prefs`],
+//! [`set_pref`], [`write_prefs`]), its DevTools port (`DevToolsActivePort`,
+//! [`parse_active_port`]), its process ([`spawn`], [`stop`]), the organization's policy refusing
+//! it remote control ([`policy_refusal`]), freeing the profile from a browser an earlier app run
+//! left behind ([`free_profile`]), and the restart schedule after crashes ([`Restarts`]).
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -100,10 +100,13 @@ pub(super) fn args(f: &Flags) -> Vec<String> {
         "--disable-search-engine-choice-screen".into(),
         "--hide-crash-restore-bubble".into(),
         // The last session comes back, its tabs and its session cookies (Chrome's own switch for
-        // relaunching itself). The profile's preference says the same ([`restore_last_session`]),
+        // relaunching itself). The profile's preference says the same ([`prepare_profile`]),
         // but Windows outside a domain and macOS reset that preference when another program set
         // it (a tracked preference); the switch holds everywhere, headless too.
         "--restore-last-session".into(),
+        // Back and forward load their page again: one the browser kept whole would come back
+        // without a request, past the guard of what is off limits for agents (`proxy/monitor.rs`).
+        "--disable-back-forward-cache".into(),
         // Agents' tabs run in windows nobody looks at (and headless, nobody looks at any).
         "--disable-background-timer-throttling".into(),
         "--disable-backgrounding-occluded-windows".into(),
@@ -135,22 +138,31 @@ pub(super) fn parse_active_port(text: &str) -> Option<(u16, String)> {
 
 /// Chrome's "Continue where you left off" (`session.restore_on_startup`).
 const RESTORE_LAST: i64 = 1;
+/// Chrome's "Preload pages" turned off (`net.network_prediction_options`).
+const PRELOAD_NOTHING: i64 = 2;
 
-/// Sets the profile to continue where it left off (`session.restore_on_startup`, merged into
-/// `<profile>/Default/Preferences`, written atomically and readable by this user only; there is
-/// none before the first start). With it a restart keeps the tabs and the session cookies (sites
-/// that keep a sign-in only while the browser runs, many company sign-ins among them), as Chrome
-/// does for its own users: switching between headless and its own window, the user closing its
-/// window, the app restarting, another engine taking over. Called before each start, once the
-/// last browser on the profile exited (it writes the file when it quits). A file that is not
-/// JSON is replaced (the browser would set it aside and start afresh too).
-pub(super) fn restore_last_session(profile: &Path) -> std::io::Result<()> {
+/// Sets the profile up for its next start (merged into `<profile>/Default/Preferences`, written
+/// atomically and readable by this user only; there is none before the first start):
+/// * It continues where it left off: a restart keeps the tabs and the session cookies (sites that
+///   keep a sign-in only while the browser runs, many company sign-ins among them), as Chrome
+///   does for its own users: switching between headless and its own window, the user closing its
+///   window, the app restarting, another engine taking over.
+/// * It preloads no pages: one fetched ahead (any page can ask for that, with speculation rules)
+///   opens without a request, past the guard of what is off limits for agents
+///   (`proxy/monitor.rs`).
+///
+/// Called before each start, once the last browser on the profile exited (it writes the file when
+/// it quits). A file that is not JSON is replaced (the browser would set it aside and start afresh
+/// too).
+pub(super) fn prepare_profile(profile: &Path) -> std::io::Result<()> {
     let file = profile.join("Default").join("Preferences");
     let mut prefs = read_prefs(&file)?.unwrap_or_else(|e| {
         log::warn!("browser: {} is not JSON ({e}); writing a new one", file.display());
         Map::new()
     });
-    if set_pref(&mut prefs, &["session", "restore_on_startup"], json!(RESTORE_LAST)) {
+    let restore = set_pref(&mut prefs, &["session", "restore_on_startup"], json!(RESTORE_LAST));
+    let preload = set_pref(&mut prefs, &["net", "network_prediction_options"], json!(PRELOAD_NOTHING));
+    if restore || preload {
         write_prefs(&file, &prefs)?;
     }
     Ok(())
@@ -532,6 +544,7 @@ mod tests {
         assert!(!headed.iter().any(|x| x.starts_with("--headless") || x.starts_with("--window-size")), "{headed:?}");
         assert!(headed.iter().any(|x| x == "--password-store=basic"), "the same secrets store in both modes");
         assert_eq!(a.iter().chain(&headed).filter(|x| *x == "--restore-last-session").count(), 2, "both modes restore the last session");
+        assert_eq!(a.iter().chain(&headed).filter(|x| *x == "--disable-back-forward-cache").count(), 2, "neither keeps pages for back and forward");
         let mac = args(&Flags { os: "macos", ..base });
         assert!(mac.iter().any(|x| x == "--use-mock-keychain") && !mac.iter().any(|x| x.starts_with("--password-store")));
         let win = args(&Flags { os: "windows", ..base });
@@ -549,36 +562,48 @@ mod tests {
         }
     }
 
-    /// The profile continues where it left off: the preference is merged into what the browser
-    /// wrote, created on the first start, and a file that is not JSON is replaced.
+    /// The profile continues where it left off and preloads nothing: the preferences are merged
+    /// into what the browser wrote, created on the first start, and a file that is not JSON is
+    /// replaced.
     #[test]
-    fn profile_restores_the_last_session() {
+    fn profile_restores_the_last_session_and_preloads_nothing() {
         let td = tempfile::tempdir().unwrap();
         let profile = td.path().join("profile");
         let prefs = profile.join("Default/Preferences");
         let read = || serde_json::from_slice::<Value>(&std::fs::read(&prefs).unwrap()).unwrap();
-        restore_last_session(&profile).unwrap();
-        assert_eq!(read(), json!({ "session": { "restore_on_startup": 1 } }), "the first start");
+        prepare_profile(&profile).unwrap();
+        assert_eq!(read(), json!({ "session": { "restore_on_startup": 1 }, "net": { "network_prediction_options": 2 } }), "the first start");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(std::fs::metadata(&prefs).unwrap().permissions().mode() & 0o777, 0o600);
         }
         // What the browser wrote stays; the user's choice of pages to open is replaced by restore.
-        let written = json!({ "browser": { "window_placement": { "maximized": true } }, "session": { "restore_on_startup": 5, "startup_urls": ["https://example.com/"] } });
+        let written = json!({
+            "browser": { "window_placement": { "maximized": true } },
+            "session": { "restore_on_startup": 5, "startup_urls": ["https://example.com/"] },
+            "net": { "network_prediction_options": 3, "quic_allowed": true },
+        });
         std::fs::write(&prefs, written.to_string()).unwrap();
-        restore_last_session(&profile).unwrap();
+        prepare_profile(&profile).unwrap();
         let v = read();
         assert_eq!(v["browser"], written["browser"]);
         assert_eq!(v["session"], json!({ "restore_on_startup": 1, "startup_urls": ["https://example.com/"] }));
+        assert_eq!(v["net"], json!({ "network_prediction_options": 2, "quic_allowed": true }));
         // Already so: the file is left alone.
         let before = std::fs::metadata(&prefs).unwrap().modified().unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        restore_last_session(&profile).unwrap();
+        prepare_profile(&profile).unwrap();
         assert_eq!(std::fs::metadata(&prefs).unwrap().modified().unwrap(), before);
+        // Preloading turned on again in the browser's settings: off with the next start.
+        let mut v = v;
+        v["net"]["network_prediction_options"] = json!(0);
+        std::fs::write(&prefs, v.to_string()).unwrap();
+        prepare_profile(&profile).unwrap();
+        assert_eq!(read()["net"]["network_prediction_options"], 2);
         for broken in ["{\"session\": ", "[1, 2]", "{\"session\": 7}"] {
             std::fs::write(&prefs, broken).unwrap();
-            restore_last_session(&profile).unwrap();
+            prepare_profile(&profile).unwrap();
             assert_eq!(read()["session"], json!({ "restore_on_startup": 1 }), "{broken}");
         }
     }

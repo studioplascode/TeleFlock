@@ -11,4 +11,9 @@ id: string, rev: number,
 /**
  * Its last change, and the device that made it.
  */
-at: number, by: string, };
+at: number, by: string, 
+/**
+ * The devices that share it, by name: those heard from in the last month that didn't leave
+ * (`host.clientSettingsLeave`). Hosts ≥ 0.10.3.
+ */
+devices?: Array<string>, };

@@ -1,7 +1,7 @@
 import type { RequestRetry, RequestTrace, TranscriptItem } from "@/core/gen";
 import { formatCompact, formatElapsed, formatInt } from "@/design/lib/format";
 import { providerName } from "@/features/accounts/providers";
-import { answerText, attemptStartedAt, RETRY_KINDS, STALL_AFTER_MS } from "./words";
+import { answerText, attemptStartedAt, LINE_AFTER_MS, RETRY_KINDS, STALL_AFTER_MS } from "./words";
 
 /*
  * omp's request line (`ui/transcript/messages/request-line.tsx`, omp ≥ 19.5): what a reply's provider request is doing
@@ -12,8 +12,6 @@ import { answerText, attemptStartedAt, RETRY_KINDS, STALL_AFTER_MS } from "./wor
 
 /** Without an event for this long a request reads as silent, not receiving (omp's `SILENT_MS`). */
 const SILENT_AFTER_MS = 20_000;
-/** How long a request runs before its line shows when omp's setting for it can't be read (omp's default). */
-const LINE_AFTER_MS = 60_000;
 
 export type RequestPhase =
   | { kind: "restarting" }
@@ -79,12 +77,14 @@ export interface RequestLineWords {
 /**
  * The line, or null while omp shows none: it comes once the request ran for omp's delay (`lineAfterMs`), and a reply
  * that has something to show (`hasContent`) keeps it only while nothing arrives: retrying, restarting, waiting, or
- * silent for that delay.
+ * silent for that delay. Of a stream omp can't see (`untraced`) only a retry and a restart are known: the rest would
+ * read as "waiting for a response" with half the reply on the screen.
  */
 export function requestLine(r: RequestTrace, now: number, hasContent: boolean): RequestLineWords | null {
   const delay = r.lineAfterMs ?? LINE_AFTER_MS;
   if (now - r.startedAt < delay) return null;
   const phase = requestPhase(r, now);
+  if (r.untraced && phase.kind !== "restarting" && phase.kind !== "retrying") return null;
   if (hasContent && (phase.kind === "receiving" || (phase.kind === "silent" && phase.sinceMs < delay))) return null;
   return { text: phaseText(r, phase), warn: phase.kind === "restarting" || phase.kind === "retrying" || (phase.kind === "silent" && phase.sinceMs >= STALL_AFTER_MS) };
 }
@@ -121,6 +121,7 @@ export function requestDetails(r: RequestTrace, now: number): string[] {
   const lines = [[providerName(r.provider), r.model, r.host].filter(Boolean).join(" · ")];
   const sent = `Sent ${formatElapsed(now - r.startedAt)} ago`;
   if (now < attemptAt) lines.push(`${sent} · attempt ${retries.length} failed`);
+  else if (r.untraced) lines.push(`${sent}${retries.length > 0 ? ` · attempt ${retries.length + 1}` : ""} · omp can't see what arrives from this provider`);
   else lines.push(`${sent}${retries.length > 0 ? ` · attempt ${retries.length + 1}` : ""} · ${r.response ? `answered after ${took(r.response.at - attemptAt)} (${answerText(r.response)})` : "no answer yet"}`);
   if (r.firstFrameAt !== undefined && r.lastFrameAt !== undefined) {
     lines.push(`First event after ${took(r.firstFrameAt - (r.response?.at ?? attemptAt))} · last one ${formatElapsed(now - r.lastFrameAt)} ago${r.lastEvent ? ` (${r.lastEvent})` : ""}`);

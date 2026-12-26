@@ -8,7 +8,9 @@ import type { CoreState, SessionEntry } from "./store/state";
  * event (wherever it was lost) stays wrong for good. A transcript that disagrees with its host's
  * state (the turn is over, the card sits in Review or Done, nothing runs, yet a step still shows
  * running) and hears nothing for a while is re-opened: the core answers from its mirror and the
- * reset replaces the stale rows.
+ * reset replaces the stale rows. So is one that lacks the row its host calls the newest
+ * (`Liveness.lastRow`, hosts ≥ 0.10.3), whatever the turn does: the core, finding its mirror
+ * without the row too, asks the host.
  */
 
 /** How often open transcripts are checked; no timer while no session is open. */
@@ -17,6 +19,8 @@ export const HEAL_CHECK_MS = 5_000;
 export const HEAL_STALE_MS = 30_000;
 /** …and heard no `session` event this long. */
 export const HEAL_QUIET_MS = 30_000;
+/** One that lacks its host's newest row is re-opened once that row stayed away this long. */
+export const HEAL_BEHIND_MS = 5_000;
 /** After the n-th heal in a row the next waits 30 s × 2^(n−1)… */
 const HEAL_BACKOFF_MS = 30_000;
 /** …at most 15 min; 15 min without a heal also ends the streak. */
@@ -26,8 +30,10 @@ const HEAL_TAIL_ROWS = 64;
 
 /** Per-key bookkeeping between checks. */
 export interface HealEntry {
-  /** The first check that saw this disagreement (it lasts while every later check sees it too). */
-  staleSince: number;
+  /** The first check that saw a step still running (it lasts while every later check sees it too). */
+  staleSince?: number;
+  /** A row the host called the newest, and the first check that missed it (it lasts while that row stays away). */
+  missing?: { row: string; since: number };
   /** Heals in a row. */
   heals: number;
   /** When the last of them ran. */
@@ -94,6 +100,16 @@ export function transcriptStale(state: CoreState, key: string): boolean {
   return tailInFlight(sess);
 }
 
+/** The newest row by host state, where the open transcript of `key` lacks it though it counts as current. */
+export function missingRow(state: CoreState, key: string): string | undefined {
+  const sess = state.sessions[key];
+  const agent = state.agents[key];
+  if (sess?.status !== "live" || sess.cached || !agent) return undefined;
+  if (state.status[agent.hostId]?.phase !== "online" || agent.omp?.link !== "live") return undefined;
+  const { lastRow } = agent.live;
+  return lastRow !== undefined && !(lastRow in sess.items) ? lastRow : undefined;
+}
+
 /** The wait before the next heal after `heals` heals in a row: none before the first, then 30 s × 2^(n−1), at most 15 min. */
 export function healWait(heals: number): number {
   return heals === 0 ? 0 : Math.min(HEAL_BACKOFF_MS * 2 ** (heals - 1), HEAL_MAX_WAIT_MS);
@@ -101,10 +117,11 @@ export function healWait(heals: number): number {
 
 /**
  * Which open transcripts (`keys`) to re-open at `now`: each one that has been stale (see
- * `transcriptStale`) for ≥ 30 s and heard no `session` event for ≥ 30 s (`heardAt`), once the
- * backoff after its previous heals has passed (`healWait`). A key that is not stale drops out of
- * the bookkeeping, so its streak starts over; 15 min without a heal (events kept coming) also
- * ends the streak. Pure: `book` is not changed.
+ * `transcriptStale`) for ≥ 30 s and heard no `session` event for ≥ 30 s (`heardAt`), and each that
+ * waited ≥ 5 s for the same newest row (`missingRow`; the board can be a moment ahead of the
+ * transcript), once the backoff after its previous heals has passed (`healWait`). A key that agrees
+ * with its host drops out of the bookkeeping, so its streak starts over; 15 min without a heal
+ * (events kept coming) also ends the streak. Pure: `book` is not changed.
  */
 export function decideHeals(
   state: CoreState,
@@ -116,13 +133,19 @@ export function decideHeals(
   const heal: string[] = [];
   const next = new Map<string, HealEntry>();
   for (const key of keys) {
-    if (!transcriptStale(state, key)) continue;
+    const row = missingRow(state, key);
+    const running = transcriptStale(state, key);
+    if (row === undefined && !running) continue;
     const prev = book.get(key);
-    const entry: HealEntry = prev ? { ...prev } : { staleSince: now, heals: 0 };
+    const waits = prev?.missing;
+    const missing = row === undefined ? undefined : waits && !(waits.row in (state.sessions[key]?.items ?? {})) ? waits : { row, since: now };
+    const entry: HealEntry = { heals: prev?.heals ?? 0, lastHealAt: prev?.lastHealAt, staleSince: running ? (prev?.staleSince ?? now) : undefined, missing };
     const heard = heardAt.get(key);
     const quiet = heard === undefined || now - heard >= HEAL_QUIET_MS;
     const waited = entry.lastHealAt === undefined || now - entry.lastHealAt >= healWait(entry.heals);
-    if (now - entry.staleSince >= HEAL_STALE_MS && quiet && waited) {
+    const stale = entry.staleSince !== undefined && now - entry.staleSince >= HEAL_STALE_MS && quiet;
+    const behind = missing !== undefined && now - missing.since >= HEAL_BEHIND_MS;
+    if ((stale || behind) && waited) {
       heal.push(key);
       entry.heals++;
       entry.lastHealAt = now;
@@ -187,9 +210,11 @@ export class SessionHealer {
     }
     this.book = decision.book;
     for (const key of decision.heal) {
+      const entry = decision.book.get(key);
       const heard = this.deps.heardAt.get(key);
       const quiet = heard === undefined ? "since it opened" : `for ${Math.round((now - heard) / 1000)} s`;
-      console.warn(`[core] transcript ${key} still shows a step running after its turn ended and heard nothing ${quiet}: re-opening it (heal ${decision.book.get(key)?.heals ?? 1} in a row)`);
+      const why = entry?.missing ? `lacks its host's newest row (${entry.missing.row})` : "still shows a step running after its turn ended";
+      console.warn(`[core] transcript ${key} ${why} and heard nothing ${quiet}: re-opening it (heal ${entry?.heals ?? 1} in a row)`);
       this.deps.reopen(key);
     }
     return decision.heal;

@@ -1,6 +1,6 @@
 import { ChevronRight, Plus, Server, SquareTerminal, X } from "lucide-react";
 import type { ReactNode } from "react";
-import { navigate, useAgent, useColumnKeys, useHostIds, useHosts, useHostStates } from "@/core";
+import { navigate, useAgent, useColumnKeys, useCore, useHostIds, useHosts, useHostStates } from "@/core";
 import type { PaneInfo } from "@/core/gen";
 import { Button, EmptyState, IconButton, Spinner, StatusOrb, Tile } from "@/design";
 import { haptic } from "@/features/shell/haptics";
@@ -34,12 +34,13 @@ function Row({ orb, title, detail, trailing, onClick }: { orb: ReactNode; title:
 
 function AgentChoice({ agentKey, multiHost }: { agentKey: string; multiHost: boolean }) {
   const agent = useAgent(agentKey);
+  const tier = useCore((s) => agentTier(s.agents[agentKey], s.beats[agentKey]?.tps));
   const hostName = useHosts((s) => (agent ? (s.profiles.find((p) => p.id === agent.hostId)?.name ?? agent.hostId) : ""));
   if (!agent) return null;
   const where = [agent.repo, agent.branch].filter(Boolean).join(" · ") || agent.cwd;
   return (
     <Row
-      orb={<StatusOrb status={COLUMN_STATUS[agent.column]} activity={agent.column === "running" ? agentTier(agent) : "calm"} size={9} label={null} />}
+      orb={<StatusOrb status={COLUMN_STATUS[agent.column]} activity={tier} size={9} label={null} />}
       title={agent.name}
       detail={multiHost ? `${hostName} · ${where}` : where}
       trailing={agentStateWord(agent)}

@@ -7,15 +7,18 @@
 //! not herdr, relaunches the agents. Saved agent sessions whose files are gone are cleared
 //! ([`saved`]).
 //!
+//! Which sessions (`<home>/herdr.json`): those an app uses. One without agents that no app opened
+//! for a month is watched and started no more ([`drop_unused`]).
+//!
 //! API for the rest of hostd: [`subscribe`] / [`current`] (Lifeboat's recovery keys off the epoch),
-//! [`down_error`] for requests that need the server, [`handle`] for `host.herdr*`.
+//! [`down_error`] for requests that need the server, [`handle`] for `host.herdr*`, [`dropped`].
 
 pub mod idle;
 pub mod machine;
 pub mod managed;
 pub mod saved;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -56,6 +59,10 @@ const RESULT_KEPT: Millis = 24 * 3_600_000;
 const HANDOFF_CONFIRM: Duration = Duration::from_secs(30);
 /// An unresponsive server gets this long after SIGTERM before SIGKILL.
 const TERM_WAIT: Duration = Duration::from_secs(10);
+/// A herdr session without agents that no app opened for this long is dropped ([`drop_unused`]).
+const UNUSED_FOR: Millis = 30 * 24 * 3_600_000;
+/// When an app was last connected to a session is written down this often.
+const USED_EVERY: Millis = 3_600_000;
 
 // ───────────────────────────── registry ─────────────────────────────
 
@@ -97,6 +104,7 @@ pub fn down_api_error(h: Option<&HerdrHealth>) -> ApiError {
         None => "herdr isn't running on this host".to_string(),
     };
     let hint = match h {
+        Some(h) if h.out_of_memory.is_some() => "The host is out of memory. Its programs still run, and herdr answers again once there is some.",
         Some(h) if h.state == HerdrServerState::Unresponsive => "Its programs still run. Restart herdr from the board if it does not recover.",
         Some(h) if h.restart_held => "TeleFlock stopped restarting it by itself: it kept stopping soon after each start. Restart herdr starts it.",
         Some(h) if !h.config.auto_restart => "Automatic restart is off for this host: Restart herdr starts it.",
@@ -114,12 +122,16 @@ pub fn is_connect_failure(message: &str) -> bool {
 
 // ───────────────────────────── settings ─────────────────────────────
 
-/// `<home>/herdr.json`: the per-host settings and the herdr sessions TeleFlock serves.
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+/// `<home>/herdr.json`: the per-host settings and the herdr sessions apps use.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct Stored {
     config: Option<HerdrGuardConfig>,
+    /// Watched and started from the daemon's start on.
     sessions: Vec<String>,
+    /// Session → when an app was last connected to it, give or take [`USED_EVERY`]; from before
+    /// 0.10.3: the first start since. One that is not in `sessions` any more was dropped.
+    last_used: BTreeMap<String, Millis>,
 }
 
 struct Settings {
@@ -128,37 +140,87 @@ struct Settings {
     tx: watch::Sender<HerdrGuardConfig>,
 }
 
-static SETTINGS: LazyLock<Mutex<Settings>> =
-    LazyLock::new(|| Mutex::new(Settings { file: None, stored: Stored::default(), tx: watch::channel(HerdrGuardConfig::default()).0 }));
-
-fn load_settings(home: &Path) {
-    let mut s = lock(&SETTINGS);
-    if s.file.is_some() {
-        return;
+impl Settings {
+    fn new() -> Self {
+        Self { file: None, stored: Stored::default(), tx: watch::channel(HerdrGuardConfig::default()).0 }
     }
-    let file = home.join("herdr.json");
-    s.stored = match std::fs::read(&file) {
-        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
-            warn!(file = %file.display(), "ignoring unreadable herdr settings: {e}");
-            Stored::default()
-        }),
-        Err(_) => Stored::default(),
-    };
-    let config = s.stored.config.clone().unwrap_or_default();
-    s.tx.send_replace(config);
-    s.file = Some(file);
+
+    /// Reads `file`, once. One that can't be read is set aside, never overwritten.
+    fn load(&mut self, file: PathBuf) {
+        if self.file.is_none() {
+            self.stored = crate::paths::load_json(&file);
+            self.tx.send_replace(self.stored.config.clone().unwrap_or_default());
+            self.file = Some(file);
+        }
+    }
+
+    fn write(&self, stored: &Stored) -> Result<(), ApiError> {
+        let Some(file) = &self.file else { return Ok(()) };
+        serde_json::to_vec_pretty(stored)
+            .map_err(std::io::Error::other)
+            .and_then(|b| crate::paths::write_atomic(file, &b))
+            .map_err(|e| ApiError::new("io_error", format!("write {}: {e}", file.display())))
+    }
+
+    /// `host.herdrConfig`: the settings count once they are saved.
+    fn set(&mut self, p: &HerdrConfigParams) -> Result<HerdrGuardConfig, ApiError> {
+        if let Some(m) = p.idle_minutes
+            && !(1..=1440).contains(&m)
+        {
+            return Err(ApiError::new("invalid_params", "idleMinutes must be 1–1440"));
+        }
+        let old = self.tx.borrow().clone();
+        let c = HerdrGuardConfig {
+            auto_restart: p.auto_restart.unwrap_or(old.auto_restart),
+            idle_update: p.idle_update.unwrap_or(old.idle_update),
+            idle_minutes: p.idle_minutes.unwrap_or(old.idle_minutes),
+        };
+        let stored = Stored { config: Some(c.clone()), ..self.stored.clone() };
+        self.write(&stored)?;
+        self.stored = stored;
+        self.tx.send_replace(c.clone());
+        Ok(c)
+    }
+
+    /// An app is connected to `session` at `now`.
+    fn used(&mut self, session: &str, now: Millis) {
+        if self.stored.last_used.get(session).is_some_and(|at| now - at < USED_EVERY) {
+            return;
+        }
+        self.stored.last_used.insert(session.to_string(), now);
+        if !self.stored.sessions.iter().any(|s| s == session) {
+            self.stored.sessions.push(session.to_string());
+        }
+        if let Err(e) = self.write(&self.stored) {
+            warn!("herdr sessions: {}", e.message);
+        }
+    }
+
+    /// The sessions no app opened for [`UNUSED_FOR`], never `default`. One whose last use isn't
+    /// known counts from now.
+    fn unused(&mut self, now: Millis) -> Vec<String> {
+        let Stored { sessions, last_used, .. } = &mut self.stored;
+        let unused = sessions.iter().filter(|s| *s != "default" && now - *last_used.entry((*s).clone()).or_insert(now) >= UNUSED_FOR);
+        unused.cloned().collect()
+    }
+
+    /// Drops `sessions`; their last use stays, which tells that they were.
+    fn forget(&mut self, sessions: &[String]) {
+        self.stored.sessions.retain(|s| !sessions.contains(s));
+        if let Err(e) = self.write(&self.stored) {
+            warn!("herdr sessions: {}", e.message);
+        }
+    }
+
+    fn dropped(&self, session: &str) -> bool {
+        self.stored.last_used.contains_key(session) && !self.stored.sessions.iter().any(|s| s == session)
+    }
 }
 
-fn save(s: &Settings) {
-    let Some(file) = &s.file else { return };
-    match serde_json::to_vec_pretty(&s.stored) {
-        Ok(b) => {
-            if let Err(e) = crate::paths::write_atomic(file, &b) {
-                warn!(file = %file.display(), "save herdr settings: {e}");
-            }
-        }
-        Err(e) => warn!("encode herdr settings: {e}"),
-    }
+static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| Mutex::new(Settings::new()));
+
+fn load_settings(home: &Path) {
+    lock(&SETTINGS).load(home.join("herdr.json"));
 }
 
 /// The per-host settings.
@@ -166,42 +228,47 @@ pub fn config() -> HerdrGuardConfig {
     lock(&SETTINGS).tx.borrow().clone()
 }
 
-fn set_config(p: &HerdrConfigParams) -> Result<HerdrGuardConfig, ApiError> {
-    if let Some(m) = p.idle_minutes
-        && !(1..=1440).contains(&m)
-    {
-        return Err(ApiError::new("invalid_params", "idleMinutes must be 1–1440"));
-    }
-    let mut s = lock(&SETTINGS);
-    let mut c = s.tx.borrow().clone();
-    if let Some(v) = p.auto_restart {
-        c.auto_restart = v;
-    }
-    if let Some(v) = p.idle_update {
-        c.idle_update = v;
-    }
-    if let Some(v) = p.idle_minutes {
-        c.idle_minutes = v;
-    }
-    s.stored.config = Some(c.clone());
-    save(&s);
-    s.tx.send_replace(c.clone());
-    info!(auto_restart = c.auto_restart, idle_update = c.idle_update, idle_minutes = c.idle_minutes, "herdr settings changed");
-    Ok(c)
-}
-
-fn remember(session: &str) {
-    let mut s = lock(&SETTINGS);
-    if !s.stored.sessions.iter().any(|x| x == session) {
-        s.stored.sessions.push(session.to_string());
-        save(&s);
-    }
+/// `session` has no agents and no app opened it for a month: nothing comes up for it by itself.
+pub fn dropped(session: &str) -> bool {
+    lock(&SETTINGS).dropped(session)
 }
 
 // ───────────────────────────── entry points ─────────────────────────────
 
-/// Daemon start: opens the context of every herdr session TeleFlock served before (while
-/// automatic restarts are on), so their servers are watched, and started, with no app connected.
+/// Daemon start, before anything opens a session: drops those without agents that no app opened for
+/// [`UNUSED_FOR`]. A lab session opened once was started after every boot otherwise, and every
+/// message about herdr came twice. Its server, if one runs, is left alone; an app that opens the
+/// session has it watched again, with everything on its board.
+pub async fn drop_unused(daemon: &Daemon) {
+    load_settings(&daemon.paths.home);
+    let mut unused = lock(&SETTINGS).unused(now_ms());
+    if !unused.is_empty() {
+        let kept = crate::restart::ledger::sessions(&daemon.paths.home);
+        let cards = |s: &String| daemon.persist.read(|p| p.sessions.get(s).is_some_and(|d| !d.parked.is_empty()));
+        unused.retain(|s| !kept.contains(s) && !cards(s));
+    }
+    let mut gone = Vec::new();
+    for s in unused {
+        if !runs_agents(&s).await {
+            info!(session = %s, "a herdr session without agents that no app opened for a month: not watched any more");
+            gone.push(s);
+        }
+    }
+    lock(&SETTINGS).forget(&gone);
+}
+
+/// Whether agents run in `session`'s server, also when it can't tell.
+async fn runs_agents(session: &str) -> bool {
+    let Ok(herdr) = tf_herdr::HerdrClient::discover(Some(session)).await else { return true };
+    match herdr.probe(PROBE_TIMEOUT).await {
+        Ok(_) => herdr.agent_list().await.map_or(true, |a| !a.is_empty()),
+        Err(ProbeFailure::Missing | ProbeFailure::Refused) => false,
+        Err(_) => true,
+    }
+}
+
+/// Daemon start: opens the context of every herdr session apps use (while automatic restarts are
+/// on), so their servers are watched, and started, with no app connected.
 pub fn start(daemon: &Arc<Daemon>) {
     load_settings(&daemon.paths.home);
     let (auto, sessions) = {
@@ -246,7 +313,6 @@ impl Watch {
 /// finishes setting the context up, then [`Watch::spawn`]s it.
 pub async fn begin(ctx: &Arc<Ctx>) -> Watch {
     load_settings(&ctx.paths.home);
-    remember(&ctx.herdr_session);
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
     let tx = {
         let mut map = lock(&SESSIONS);
@@ -275,7 +341,7 @@ pub async fn begin(ctx: &Arc<Ctx>) -> Watch {
         result: None,
         cleanup_at: None,
         pending_stale: saved::Pending::default(),
-        unresponsive_notified: false,
+        told_silent: None,
         edited_notified: false,
     };
     worker.first_step().await;
@@ -291,7 +357,11 @@ pub async fn handle(ctx: &Ctx, req: HostMethod) -> Result<Value, ApiError> {
             send(ctx, |reply| Cmd::Restart { force, reply }).await?;
         }
         HostMethod::HostHerdrLoad(_) => send(ctx, |reply| Cmd::Load { reply }).await?,
-        HostMethod::HostHerdrConfig(p) => config = Some(set_config(&p)?),
+        HostMethod::HostHerdrConfig(p) => {
+            let c = lock(&SETTINGS).set(&p)?;
+            info!(auto_restart = c.auto_restart, idle_update = c.idle_update, idle_minutes = c.idle_minutes, "herdr settings changed");
+            config = Some(c);
+        }
         other => return Err(ApiError::new("unknown_method", format!("{} is not a herdr method", other.name()))),
     }
     let mut h = current(&ctx.herdr_session).unwrap_or_else(|| HerdrHealth::unknown(now_ms(), self::config()));
@@ -354,7 +424,8 @@ struct Worker {
     loading: bool,
     result: Option<LoadResult>,
     cleanup_at: Option<Instant>,
-    unresponsive_notified: bool,
+    /// The user was told that herdr doesn't answer, and whether for want of memory.
+    told_silent: Option<bool>,
     /// Saved sessions seen without a file, and since when ([`saved::Pending`]).
     pending_stale: saved::Pending,
     /// The managed config's edit was announced.
@@ -405,6 +476,16 @@ impl Worker {
     async fn tick(&mut self) {
         self.step().await;
         let now = now_ms();
+        if self.ctx.state.has_clients() {
+            lock(&SETTINGS).used(&self.ctx.herdr_session, now);
+        }
+        if self.m.h.state == HerdrServerState::Unresponsive && self.m.h.out_of_memory.is_some() != crate::memory::is_short() {
+            self.m.h.out_of_memory = crate::memory::shortage(&self.ctx).await;
+            // There was memory again for a while, and herdr still doesn't answer: that wasn't it.
+            if self.m.h.out_of_memory.is_none() && self.told_silent == Some(true) {
+                self.tell_silent();
+            }
+        }
         if self.m.retry_due(now) {
             if crate::ops::git::is_executable(self.ctx.herdr.binary()) {
                 self.start().await;
@@ -456,6 +537,7 @@ impl Worker {
     /// One probe and what follows from it.
     async fn step(&mut self) -> Option<Change> {
         let probe = self.probe().await;
+        let short = self.m.h.out_of_memory.is_some();
         let ctx = &self.ctx;
         let change = self.m.observe(probe, now_ms(), || live_omp(ctx));
         match change {
@@ -463,24 +545,31 @@ impl Worker {
             Some(Change::NewServer { outage }) => self.on_new_server(outage),
             Some(Change::Answering) => {
                 info!(session = %self.ctx.herdr_session, "herdr answers again");
-                if std::mem::take(&mut self.unresponsive_notified) {
-                    notify(&self.ctx, NotifyKind::Info, "herdr answers again".into(), "Its agents and terminals kept running.".into());
+                if self.told_silent.take().is_some() {
+                    let why = if short { "The host had run out of memory. " } else { "" };
+                    notify(&self.ctx, NotifyKind::Info, "herdr answers again".into(), format!("{why}Its agents and terminals kept running."));
                 }
                 self.ctx.state.refresh();
             }
             Some(Change::Unresponsive) => {
-                warn!(session = %self.ctx.herdr_session, pid = ?self.m.h.pid, "herdr does not answer");
-                self.unresponsive_notified = true;
-                notify(
-                    &self.ctx,
-                    NotifyKind::Error,
-                    "herdr is not answering".into(),
-                    "Its agents and terminals still run, but TeleFlock can't reach them. Restart herdr from the board if it does not recover.".into(),
-                );
+                self.m.h.out_of_memory = crate::memory::shortage(&self.ctx).await;
+                warn!(session = %self.ctx.herdr_session, pid = ?self.m.h.pid, out_of_memory = ?self.m.h.out_of_memory, "herdr does not answer");
+                self.tell_silent();
             }
             None => {}
         }
         change
+    }
+
+    /// The server doesn't answer. Out of memory, everything on the host stalls together: herdr
+    /// answers again by itself, and a restart would only end every agent.
+    fn tell_silent(&mut self) {
+        self.told_silent = Some(self.m.h.out_of_memory.is_some());
+        let (title, body) = match &self.m.h.out_of_memory {
+            Some(what) => ("This host is out of memory", format!("herdr can't answer until there is some again. Its agents and terminals still run. {what}")),
+            None => ("herdr is not answering", "Its agents and terminals still run, but TeleFlock can't reach them. Restart herdr from the board if it does not recover.".into()),
+        };
+        notify(&self.ctx, NotifyKind::Error, title.into(), body);
     }
 
     fn on_down(&mut self) {
@@ -1079,17 +1168,92 @@ mod tests {
         assert!(!is_connect_failure("agent_blocked"));
     }
 
+    /// The host's memory is why herdr doesn't answer: nothing advises to restart it.
+    #[test]
+    fn out_of_memory_no_text_advises_a_restart() {
+        let mut m = Machine::new(0, HerdrGuardConfig::default());
+        m.observe(Probe::Up { id: ServerId { pid: Some(1), start: Some(1) }, version: "0.9.6".into() }, 0, || 0);
+        m.observe(Probe::Silent, 1_000, || 0);
+        assert_eq!(m.observe(Probe::Silent, 1_000 + machine::UNRESPONSIVE_MS, || 0), Some(Change::Unresponsive));
+        assert!(down_api_error(Some(&m.h)).hint.unwrap().contains("Restart herdr"));
+        m.h.out_of_memory = Some("98% of its 88.0 GB of memory is in use".into());
+        let hint = down_api_error(Some(&m.h)).hint.unwrap();
+        assert!(hint.contains("out of memory") && !hint.contains("Restart"), "{hint}");
+        // It says so only while herdr doesn't answer.
+        assert_eq!(m.observe(Probe::Up { id: ServerId { pid: Some(1), start: Some(1) }, version: "0.9.6".into() }, 60_000, || 0), Some(Change::Answering));
+        assert_eq!(m.h.out_of_memory, None);
+    }
+
+    fn settings(file: &Path) -> Settings {
+        let mut s = Settings::new();
+        s.load(file.to_path_buf());
+        s
+    }
+
+    fn change(auto_restart: Option<bool>, idle_minutes: Option<u32>) -> HerdrConfigParams {
+        HerdrConfigParams { auto_restart, idle_update: None, idle_minutes }
+    }
+
     #[test]
     fn settings_persist_and_validate() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("herdr.json");
-        let s = Settings { file: Some(file.clone()), stored: Stored { config: None, sessions: vec!["default".into()] }, tx: watch::channel(HerdrGuardConfig::default()).0 };
-        save(&s);
-        let back: Stored = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-        assert_eq!(back.sessions, ["default"]);
-        assert!(back.config.is_none());
-        assert!(set_config(&HerdrConfigParams { auto_restart: None, idle_update: None, idle_minutes: Some(0) }).is_err());
-        assert!(set_config(&HerdrConfigParams { auto_restart: None, idle_update: None, idle_minutes: Some(1441) }).is_err());
+        let mut s = settings(&file);
+        s.used("default", 1);
+        assert!(!s.set(&change(Some(false), Some(30))).unwrap().auto_restart);
+        let back = settings(&file);
+        assert_eq!((&back.stored, back.tx.borrow().idle_minutes), (&s.stored, 30));
+        assert!(s.set(&change(None, Some(0))).is_err() && s.set(&change(None, Some(1441))).is_err());
+        // A file an older tf-hostd wrote.
+        std::fs::write(&file, br#"{"config":null,"sessions":["default","work"]}"#).unwrap();
+        assert_eq!(settings(&file).stored.sessions, ["default", "work"]);
+    }
+
+    /// A disk that takes no writes (here: the folder is missing): automatic restarts that would be
+    /// back on after the next start stay on, and the app gets the error.
+    #[test]
+    fn a_setting_that_cant_be_saved_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = settings(&dir.path().join("gone").join("herdr.json"));
+        assert_eq!(s.set(&change(Some(false), None)).unwrap_err().code, "io_error");
+        assert!(s.tx.borrow().auto_restart && s.stored.config.is_none());
+    }
+
+    /// The next save would have overwritten it with the defaults.
+    #[test]
+    fn a_broken_file_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("herdr.json");
+        std::fs::write(&file, b"{\"config\":{\"autoRestart\":false,").unwrap();
+        let mut s = settings(&file);
+        assert!(s.tx.borrow().auto_restart);
+        s.used("default", 1);
+        let aside = std::fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains("herdr.json.bad-")).expect("set aside");
+        assert_eq!(std::fs::read(aside).unwrap(), b"{\"config\":{\"autoRestart\":false,");
+    }
+
+    /// A session opened once goes a month after its last use, or after the first start of a
+    /// tf-hostd that writes that down; `default` never does. An app that opens it has it back.
+    #[test]
+    fn a_session_nobody_opens_for_a_month_is_unused() {
+        const DAY: Millis = 24 * 3_600_000;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("herdr.json");
+        std::fs::write(&file, br#"{"sessions":["default","lab","work"]}"#).unwrap();
+        let mut s = settings(&file);
+        assert!(s.unused(DAY).is_empty(), "nothing is known of their last use");
+        s.used("work", 25 * DAY);
+        // The next daemon.
+        let mut s = settings(&file);
+        assert!(s.unused(30 * DAY).is_empty());
+        assert_eq!(s.unused(31 * DAY), ["lab"]);
+        s.forget(&["lab".into()]);
+        let mut s = settings(&file);
+        assert_eq!(s.stored.sessions, ["default", "work"]);
+        assert!(s.dropped("lab") && !s.dropped("work") && !s.dropped("never seen"));
+        assert_eq!(s.unused(55 * DAY), ["work"], "an app was connected on day 25");
+        s.used("lab", 56 * DAY);
+        assert!(!s.dropped("lab") && settings(&file).stored.sessions.contains(&"lab".to_string()));
     }
 
     #[cfg(target_os = "linux")]

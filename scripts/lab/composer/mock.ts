@@ -9,7 +9,9 @@
  *   BCX-PTY    one `bash` call with `pty: true` (omp's interactive console, a wait for the user)
  *   BCX-HELLO / BCX-GOAL   a short text
  * A /btw side question (`<btw>` in the last user message) streams `BCX-BTW answer <n>` in small
- * parts; a request without tools (titles, the handoff summary) gets a short text.
+ * parts; one that says `BCX-NOTE` also drafts a message for the agent (`<inject>`, with the marker
+ * BCX-HELLO), which comes first when it was asked while the agent works, as omp's prompt wants it. A
+ * request without tools (titles, the handoff summary) gets a short text.
  *
  * 127.0.0.1:18853 (`MOCK_PORT`). Log: `MOCK_LOG`, else `$HOME/composer-mock.log`.
  */
@@ -49,7 +51,13 @@ function decide(body: Json): Step {
 	const messages: Json[] = Array.isArray(body.messages) ? body.messages : [];
 	const tools: Json[] = Array.isArray(body.tools) ? body.tools : [];
 	const lastUser = [...messages].reverse().find(m => m?.role === "user" && textOf(m.content));
-	if (lastUser && textOf(lastUser.content).includes("<btw>")) return { kind: "btw", text: `BCX-BTW answer ${++btwCount}: the composer lab answers.`, pace: 150 };
+	const side = lastUser ? textOf(lastUser.content) : "";
+	if (side.includes("<btw>")) {
+		const answer = `BCX-BTW answer ${++btwCount}: the composer lab answers.`;
+		const question = side.slice(side.lastIndexOf("Question:"));
+		const draft = question.includes("BCX-NOTE") ? `<inject>BCX-HELLO side note ${btwCount}: keep the lane order.</inject>` : "";
+		return { kind: "btw", text: (side.includes("while you work") ? [draft, answer] : [answer, draft]).filter(Boolean).join("\n\n"), pace: 100 };
+	}
 	if (!tools.length) return { kind: "side", text: "BCX-LAB side text." };
 	let at = -1;
 	let kind = "";

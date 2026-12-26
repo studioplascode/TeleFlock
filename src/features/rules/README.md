@@ -34,6 +34,9 @@ this" on the user's messages in a live session.
   between answers `conflict`. Running sessions get file changes through omp's `/reload keep`
   (`/reload-plugins` before omp 19.7.1; trigger rules at once, the others at a session's next prompt rebuild:
   the host's `note`); switches through omp's config watcher.
+- **Drafts.** What the editor holds is kept per host, folder and rule (a new rule and a copy have
+  their own) with the version of the file it began from: closing it or a restart loses nothing, and
+  text begun on an older version opens with the "Changed on <host>" banner.
 - **Errors.** `invalid_params` under the editor (a `name:` one on the name field), `already_exists`
   on the name field, `conflict` / `not_found` as banners; `unsupported` offers omp's update;
   `busy` and retryable errors Try again; `unknown_method` is the outdated-host state.

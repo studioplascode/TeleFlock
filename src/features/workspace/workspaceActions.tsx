@@ -535,42 +535,66 @@ export interface WorkspaceActionsMenuProps {
   leadingOnly?: boolean;
 }
 
-/** Ready-made menu of `workspaceActions` for the sidebar tree and board. */
-export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "dropdown", home, leading, leadingPanes, leadingOnly }: WorkspaceActionsMenuProps) {
-  const covered = mode === "context" ? leadingPanes : undefined;
+/** The workspace's actions by group, in menu order, less those of the panes `covered` elsewhere in the menu. */
+function actionGroups(hostId: string, workspace: Workspace, covered?: readonly string[]): WorkspaceAction[][] {
   const actions = workspaceActions(hostId, workspace).filter((a) => {
     const pane = a.id.startsWith("openPane:") ? a.id.slice(9) : a.id.startsWith("closePane:") ? a.id.slice(10) : undefined;
     return pane === undefined || !covered?.includes(pane);
   });
-  const groups = (["create", "manage", "tabs", "danger"] as const).map((g) => actions.filter((a) => a.group === g)).filter((g) => g.length > 0);
-  // Per-tab actions get the tab label as a heading before their first item.
-  const heading = (g: WorkspaceAction[], i: number) => (g[i]?.section && g[i]?.section !== g[i - 1]?.section ? g[i]?.section : undefined);
+  return (["create", "manage", "tabs", "danger"] as const).map((g) => actions.filter((a) => a.group === g)).filter((g) => g.length > 0);
+}
+
+/** Per-tab actions get the tab label as a heading before their first item. */
+const heading = (g: WorkspaceAction[], i: number) => (g[i]?.section && g[i]?.section !== g[i - 1]?.section ? g[i]?.section : undefined);
+
+/** The items, mounted only while their menu is open: a sidebar row's closed menu builds none each time the row changes. */
+function ContextItems({ hostId, workspace, covered }: { hostId: string; workspace: Workspace; covered?: readonly string[] }) {
+  return actionGroups(hostId, workspace, covered).map((g, i) => (
+    <div key={g[0]?.group}>
+      {i > 0 && <ContextMenuSeparator />}
+      {g.map((a, j) => (
+        <div key={a.id}>
+          {heading(g, j) && <ContextMenuLabel className="truncate">Tab · {a.section}</ContextMenuLabel>}
+          <ContextMenuItem icon={<a.icon />} danger={a.danger} title={a.description} onSelect={() => void a.run()}>
+            {a.label}
+          </ContextMenuItem>
+        </div>
+      ))}
+    </div>
+  ));
+}
+
+function DropdownItems({ hostId, workspace }: { hostId: string; workspace: Workspace }) {
+  return actionGroups(hostId, workspace).map((g) => (
+    <div key={g[0]?.group}>
+      <DropdownMenuSeparator />
+      {g.map((a, j) => (
+        <div key={a.id}>
+          {heading(g, j) && <DropdownMenuLabel className="truncate">Tab · {a.section}</DropdownMenuLabel>}
+          <DropdownMenuItem icon={<a.icon />} danger={a.danger} title={a.description} onSelect={() => void a.run()}>
+            {a.label}
+          </DropdownMenuItem>
+        </div>
+      ))}
+    </div>
+  ));
+}
+
+/** Ready-made menu of `workspaceActions` for the sidebar tree and board. */
+export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "dropdown", home, leading, leadingPanes, leadingOnly }: WorkspaceActionsMenuProps) {
   if (mode === "context") {
     return (
       <ContextMenu>
         <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
         <ContextMenuContent className="max-h-[min(560px,var(--radix-context-menu-content-available-height))] overflow-y-auto">
-          {leadingOnly && leading}
-          {!leadingOnly && leading && (
+          {leading}
+          {leading && !leadingOnly && (
             <>
-              {leading}
               <ContextMenuSeparator />
               <ContextMenuLabel className="truncate">Worktree · {workspace.label}</ContextMenuLabel>
             </>
           )}
-          {(leadingOnly ? [] : groups).map((g, i) => (
-            <div key={g[0]?.group}>
-              {i > 0 && <ContextMenuSeparator />}
-              {g.map((a, j) => (
-                <div key={a.id}>
-                  {heading(g, j) && <ContextMenuLabel className="truncate">Tab · {a.section}</ContextMenuLabel>}
-                  <ContextMenuItem icon={<a.icon />} danger={a.danger} title={a.description} onSelect={() => void a.run()}>
-                    {a.label}
-                  </ContextMenuItem>
-                </div>
-              ))}
-            </div>
-          ))}
+          {!leadingOnly && <ContextItems hostId={hostId} workspace={workspace} covered={leadingPanes} />}
         </ContextMenuContent>
       </ContextMenu>
     );
@@ -582,19 +606,7 @@ export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "drop
         <DropdownMenuLabel className="max-w-64 truncate normal-case tracking-normal">
           {workspace.label} <span className="font-mono font-normal text-mute-2">{tildify(workspace.cwd, home)}</span>
         </DropdownMenuLabel>
-        {groups.map((g) => (
-          <div key={g[0]?.group}>
-            <DropdownMenuSeparator />
-            {g.map((a, j) => (
-              <div key={a.id}>
-                {heading(g, j) && <DropdownMenuLabel className="truncate">Tab · {a.section}</DropdownMenuLabel>}
-                <DropdownMenuItem icon={<a.icon />} danger={a.danger} title={a.description} onSelect={() => void a.run()}>
-                  {a.label}
-                </DropdownMenuItem>
-              </div>
-            ))}
-          </div>
-        ))}
+        <DropdownItems hostId={hostId} workspace={workspace} />
       </DropdownMenuContent>
     </DropdownMenu>
   );

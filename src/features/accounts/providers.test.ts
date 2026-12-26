@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { DEMO_LOGIN_PROVIDERS } from "@/core/demo/accounts";
 import type { LinkedAccount, LoginProvider } from "@/core/gen";
-import { alternateLogin, baseLogin, byListOrder, pickerSections, providerDetail, providerLook } from "./providers";
+import { alternateLogin, baseLogin, byListOrder, pickerSections, providerDetail, providerLook, providerName } from "./providers";
 
-/** omp 18.13.3's `/login` list. */
+/** omp 19.8.14's `/login` list. */
 const ALL = DEMO_LOGIN_PROVIDERS;
 const p = (id: string): LoginProvider => ALL.find((x) => x.id === id) as LoginProvider;
 
@@ -32,20 +32,25 @@ describe("picker", () => {
   });
 
   test("subtitles add to the name, never repeat it", () => {
-    expect(providerDetail(p("zai"))).toBe("GLM Coding Plan");
+    expect(providerDetail(p("zai"))).toBe("GLM Coding Plan · API key");
     expect(providerDetail(p("gitlab-duo"))).toBe("Non-Agentic");
     expect(providerDetail(p("minimax-code"))).toBe("Token Plan · International");
     expect(providerDetail(p("minimax-code-cn"))).toBe("Token Plan");
+    expect([providerDetail(p("kimi-code")), providerDetail(p("kimi-code-global"))]).toEqual(["China", "Global"]);
     expect(providerDetail(p("moonshot"))).toBe("Kimi API");
     expect(providerDetail(p("ollama"))).toBe("Local OpenAI-compatible");
     expect(providerDetail(p("firepass"))).toBe("Fireworks subscription");
-    expect(providerDetail(p("google-gemini-cli"))).toBe("Sign in with Google");
-    for (const id of ["kimi-code", "devin", "xai", "gitlab-duo-agent", "deepseek"]) expect(providerDetail(p(id))).toBeUndefined();
+    expect(providerDetail(p("google-ai-ultra"))).toBe("Sign in with Google");
+    for (const id of ["kiro", "devin", "xai", "gitlab-duo-agent", "deepseek"]) expect(providerDetail(p(id))).toBeUndefined();
     for (const x of ALL) {
       const detail = providerDetail(x)?.toLowerCase();
       if (detail) expect(detail).not.toBe(providerLook(x.id, x.name).name.toLowerCase());
     }
   });
+});
+
+test("a provider has a name where only its id is at hand", () => {
+  expect(["amazon-bedrock", "opencode-go", "xai-oauth", "my-proxy"].map((id) => providerName(id))).toEqual(["Amazon Bedrock", "OpenCode Go", "Grok", "my-proxy"]);
 });
 
 describe("account list order", () => {

@@ -98,7 +98,7 @@ export function UpdateRows() {
           <p>
             {status.manual
               ? "New versions come from TeleFlock's GitHub releases. On macOS you install them yourself from the downloaded .dmg."
-              : "New versions come from TeleFlock's GitHub releases. They download in the background and install once you're away from the window; a Linux .deb waits for you to click Install."}
+              : "New versions come from TeleFlock's GitHub releases. They download in the background and install while you're away from the computer; a Linux .deb waits for you to click Install."}
           </p>
         }
       >

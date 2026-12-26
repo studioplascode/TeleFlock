@@ -85,6 +85,7 @@ export function ConfirmDialog({
             </Button>
             <Button
               variant={danger ? "danger" : "primary"}
+              autoFocus
               onClick={() => {
                 onOpenChange(false);
                 onConfirm();
@@ -104,7 +105,8 @@ export function ConfirmDialog({
 /**
  * "Restart herdr": starts a stopped server at once (skipping the backoff). A server that still answers
  * slowly or not at all (`unresponsive`) is replaced only after a confirm that says every agent and
- * terminal of the session ends. Disabled while TeleFlock is already stopping or starting it.
+ * terminal of the session ends. Disabled while TeleFlock is already stopping or starting it; not there while the host is
+ * out of memory, which no restart changes.
  */
 export function RestartHerdrButton({ hostId, health, size = "sm", variant = "secondary", className }: { hostId: string; health: HerdrHealth; size?: "sm" | "md"; variant?: "secondary" | "primary"; className?: string }) {
   const name = useHostName(hostId);
@@ -120,6 +122,7 @@ export function RestartHerdrButton({ hostId, health, size = "sm", variant = "sec
       setPending(false);
     }
   };
+  if (health.outOfMemory !== undefined) return null;
   return (
     <>
       <Button size={size} variant={variant} className={cn("shrink-0", className)} icon={<RotateCw />} loading={pending || busy} disabled={busy} onClick={() => (force ? setConfirming(true) : void run())}>

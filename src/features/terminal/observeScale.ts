@@ -8,7 +8,7 @@ export interface BoxSize {
  * - `contain`: the whole grid, one uniform scale, spare axis centred (full views);
  * - `tail`: the grid's width fills the box and, when it is then taller than the box, its top is
  *   cut so the bottom rows (latest output, an agent's editor and status line) stay in view
- *   (board tiles: a glance at a live pane, never a small block in a large empty tile).
+ *   (Wall tiles: a glance at a live pane, never a small block in a large empty tile).
  */
 export type ObserveFit = "contain" | "tail";
 

@@ -147,6 +147,7 @@ fn a_session_reports_under_the_page_id_and_forgets_itself_at_its_end() {
         assert_eq!(started[0].0.data_dir, dir.path());
     }
     assert_eq!(d.live_sessions(), ["s1"]);
+    assert!(d.listening());
     engine.say(0, Event::Interim("Hallo".into()));
     engine.say(0, Event::Final("Hallo Welt.".into()));
     engine.say(0, Event::End);
@@ -160,6 +161,7 @@ fn a_session_reports_under_the_page_id_and_forgets_itself_at_its_end() {
         ]
     );
     assert!(d.live_sessions().is_empty());
+    assert!(!d.listening());
     // A stop that crosses the end is a no-op, not an error.
     call(&d, "dictation.stop", json!({ "session": "s1" })).unwrap();
     assert_eq!(engine.told(0), (0, 0));

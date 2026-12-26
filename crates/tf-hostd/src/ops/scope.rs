@@ -208,7 +208,7 @@ fn login_tree(pid: u32) -> Vec<u32> {
 }
 
 /// `(pid, ppid)` of every process in `/proc`.
-fn proc_table() -> Vec<(u32, u32)> {
+pub(crate) fn proc_table() -> Vec<(u32, u32)> {
     let Ok(dir) = std::fs::read_dir("/proc") else { return Vec::new() };
     dir.filter_map(|e| {
         let pid: u32 = e.ok()?.file_name().to_str()?.parse().ok()?;

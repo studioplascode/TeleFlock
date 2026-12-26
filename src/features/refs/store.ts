@@ -9,7 +9,8 @@ import type { ForgeItem, ForgeItemKind, ForgeItemsResult, ForgeRepoRef } from "@
  * of one scope wait a moment and go as one call (at most 50 references), and the answers are kept (an
  * open item a minute, a closed or merged one ten, a number that names nothing two). A scope whose host
  * can't answer (no remote on a forge, gh or glab missing or signed out, a rate limit, a host before
- * 0.10.0) is left alone for a while: its references stay plain text. Nothing here ever blocks a render.
+ * 0.10.0) is left alone for a while: its references stay plain text. The `#` picker's lists are kept too:
+ * the last one shows at once while a newer one is read. Nothing here ever blocks a render.
  */
 
 /** Where references are looked up: a host and a folder of the checkout (an agent's worktree). */
@@ -68,6 +69,17 @@ const knownKey = (scope: RefScope, id: string): string => `${scopeKey(scope)}\u0
 export function isFresh(k: Known, now: number): boolean {
   const ttl = k.item === null ? REF_TTL.missing : k.item.state === "open" ? REF_TTL.open : REF_TTL.ended;
   return now - k.at < ttl;
+}
+
+/**
+ * Whether `item`, answered at `at`, replaces what is known of it: not with an older state of it (the host's last list),
+ * nor with a plainer answer that says nothing new (a picker's row has no description or checks).
+ */
+function replaces(item: ForgeItem, at: number, known: Known | undefined): boolean {
+  if (!known?.item) return true;
+  const was = known.item.updatedAt ?? 0;
+  const is = item.updatedAt ?? 0;
+  return is === was ? at >= known.at && (item.detailed || !known.item.detailed) : is > was;
 }
 
 const pending = new Map<string, { scope: RefScope; ids: Set<string> }>();
@@ -130,7 +142,10 @@ async function resolve(scope: RefScope, ids: string[], opts: { detail?: boolean;
     const at = Date.now();
     useRefs.setState((s) => {
       const known = { ...s.known };
-      for (const item of r.items) known[knownKey(scope, item.id)] = { item, at };
+      for (const item of r.items) {
+        const k = knownKey(scope, item.id);
+        if (replaces(item, at, known[k])) known[k] = { item, at };
+      }
       for (const id of r.missing) known[knownKey(scope, id)] = { item: null, at };
       const { [sk]: _gone, ...down } = s.down;
       return { known, repos: { ...s.repos, [sk]: r.repo }, down };
@@ -145,27 +160,26 @@ async function resolve(scope: RefScope, ids: string[], opts: { detail?: boolean;
 }
 
 /**
- * A hover card's item read again with its checks and review (GitLab reads them only on request), when
- * the answer it has is older than 10 s or has none.
+ * A hover card's item read again whole, when the answer it has is older than 10 s or a plain one: a GitHub row from
+ * the picker lacks the description and the checks, a GitLab merge request its checks and review.
  */
-export function readDetail(scope: RefScope, id: string): void {
+export async function readDetail(scope: RefScope, id: string): Promise<void> {
   const k = knownKey(scope, id);
   const known = useRefs.getState().known[k];
   if (inflight.has(k) || isDown(scopeKey(scope), Date.now())) return;
   if (known?.item && known.item.detailed && Date.now() - known.at < 10_000) return;
-  track(resolve(scope, [id], { detail: true, refresh: true }));
+  const call = resolve(scope, [id], { detail: true, refresh: true });
+  track(call);
+  await call;
 }
 
-/** Items the host listed for the picker: their chips resolve without another call. */
-export function learnItems(scope: RefScope, repo: ForgeRepoRef, items: readonly ForgeItem[]): void {
-  const at = Date.now();
+/** Items the host listed for the picker, as of `at` (0: its last list, however old): their chips resolve without another call. */
+function learnItems(scope: RefScope, repo: ForgeRepoRef, items: readonly ForgeItem[], at: number): void {
   useRefs.setState((s) => {
     const known = { ...s.known };
     for (const item of items) {
       const k = knownKey(scope, item.id);
-      // A detailed answer stays unless this one is newer.
-      if (known[k]?.item?.detailed && !item.detailed && known[k]?.item?.updatedAt === item.updatedAt) continue;
-      known[k] = { item, at };
+      if (replaces(item, at, known[k])) known[k] = { item, at };
     }
     return { known, repos: { ...s.repos, [scopeKey(scope)]: repo } };
   });
@@ -208,28 +222,60 @@ export interface ItemsQuery {
   kind?: ForgeItemKind;
 }
 
+/** A list younger than this is shown without asking again. */
 const LIST_TTL = 30_000;
-const lists = new Map<string, { at: number; result: Promise<ForgeItemsResult> }>();
+const LISTS_MAX = 100;
+/** How long the host may hold an ask for the newer list it reads (its own limit), and how often it is asked for that one. */
+const FOLLOW_MS = 20_000;
+const FOLLOWS = 3;
+/** The last list of each query, the one answered longest ago first (`at` 0: the host was reading a newer one). */
+const lists = new Map<string, { at: number; list: ForgeItemsResult }>();
 
-/** The scope's open issues and pull or merge requests for `q` (`forge.items`), kept 30 s; its items join the cache. */
-export function listItems(scope: RefScope, q: ItemsQuery): Promise<ForgeItemsResult> {
-  const key = [scopeKey(scope), q.query.trim(), q.mine, q.label ?? "", q.kind ?? ""].join("\u0000");
-  const now = Date.now();
-  const hit = lists.get(key);
-  if (hit && now - hit.at < LIST_TTL) return hit.result;
-  if (lists.size > 100) for (const [k, v] of lists) if (now - v.at >= LIST_TTL) lists.delete(k);
+function keepList(key: string, list: ForgeItemsResult, at: number): void {
+  lists.delete(key);
+  lists.set(key, { at, list });
+  for (const oldest of lists.keys()) {
+    if (lists.size <= LISTS_MAX) break;
+    lists.delete(oldest);
+  }
+}
+
+/**
+ * The scope's open issues and pull or merge requests for `q` (`forge.items`), their items into the cache. `show` gets
+ * the last list at once, this app's or the host's, then the newer one once the host has read it (`more`: that is still
+ * to come). Rejects only when there was nothing to show.
+ */
+export async function listItems(scope: RefScope, q: ItemsQuery, show: (list: ForgeItemsResult, more: boolean) => void): Promise<void> {
   const query = q.query.trim();
-  const result = core
-    .host(scope.hostId)
-    .call("forge.items", { cwd: scope.cwd, ...(query ? { query } : {}), ...(q.mine ? { mine: true } : {}), ...(q.label ? { label: q.label } : {}), ...(q.kind ? { kind: q.kind } : {}), limit: 30 })
-    .then((r) => {
-      learnItems(scope, r.repo, r.items);
-      return r;
-    });
-  // A failure is asked again next time.
-  result.catch(() => lists.delete(key));
-  lists.set(key, { at: now, result });
-  return result;
+  const key = [scopeKey(scope), query, q.mine, q.label ?? "", q.kind ?? ""].join("\u0000");
+  const kept = lists.get(key);
+  let last = kept?.list;
+  if (kept) {
+    const fresh = Date.now() - kept.at < LIST_TTL;
+    show(kept.list, !fresh);
+    if (fresh) return;
+  }
+  const ask = { cwd: scope.cwd, ...(query ? { query } : {}), ...(q.mine ? { mine: true } : {}), ...(q.label ? { label: q.label } : {}), ...(q.kind ? { kind: q.kind } : {}), limit: 30 };
+  try {
+    for (let n = 0; n <= FOLLOWS; n++) {
+      last = await core.host(scope.hostId).call("forge.items", { ...ask, waitMs: n === 0 ? 0 : FOLLOW_MS });
+      const more = !!last.refreshing && n < FOLLOWS;
+      const at = last.refreshing ? 0 : Date.now();
+      keepList(key, last, at);
+      learnItems(scope, last.repo, last.items, at);
+      show(last, more);
+      if (!more) return;
+    }
+  } catch (err) {
+    if (!last) throw err;
+    show(last, false);
+  }
+}
+
+/** Where the row at `at` of `before` is in `after`, the newer list shown in its place (gone: the row now there). */
+export function sameRow(before: readonly ForgeItem[], at: number, after: readonly ForgeItem[]): number {
+  const found = after.findIndex((i) => i.id === before[at]?.id);
+  return found >= 0 ? found : Math.min(at, Math.max(0, after.length - 1));
 }
 
 /** Test seam: everything forgotten. */

@@ -6,4 +6,8 @@ export type ForgeItemsResult = { repo: ForgeRepoRef,
 /**
  * Open ones, the latest updated first; a number asked for comes first, whatever its state.
  */
-items: Array<ForgeItem>, };
+items: Array<ForgeItem>, 
+/**
+ * This is the last list; the host reads a newer one now (only for an ask with `waitMs`).
+ */
+refreshing?: boolean, };

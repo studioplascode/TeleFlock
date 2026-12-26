@@ -1,5 +1,6 @@
-# F5 lab (setup.sh copies this into the lab's omp agent dir): one keyless Anthropic Messages provider
-# served by mock.ts on 127.0.0.1:18791. Its first attempt at each prompt stalls after message_start.
+# F5 lab (setup.sh copies this into the lab's omp agent dir): a keyless Anthropic Messages provider served
+# by mock.ts on 127.0.0.1:18791, whose first attempt at each prompt stalls after message_start, and omp's
+# Amazon Bedrock pointed at the same mock (setup.sh starts herdr with AWS_BEDROCK_SKIP_AUTH=1).
 providers:
   f5-lab:
     baseUrl: http://127.0.0.1:18791
@@ -8,6 +9,18 @@ providers:
     models:
       - id: lab-claude
         name: Claude Lab
+        reasoning: false
+        input: [text]
+        contextWindow: 200000
+        maxTokens: 32000
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  amazon-bedrock:
+    baseUrl: http://127.0.0.1:18791
+    api: bedrock-converse-stream
+    auth: none
+    models:
+      - id: lab-bedrock
+        name: Bedrock Lab
         reasoning: false
         input: [text]
         contextWindow: 200000

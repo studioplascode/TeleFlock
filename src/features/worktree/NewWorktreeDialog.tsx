@@ -1,9 +1,10 @@
 import { AnimatePresence, motion } from "motion/react";
 import { ArrowLeft, ArrowRight, Cpu, FolderGit2, GitBranch, GitBranchPlus, Pencil, ShieldAlert, Sparkles, Split, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
-import { core, draftKey, drafts, navigate, suggestAgentName, suggestBranch, useAiNaming, useAiSuggestion, useDraftState, useHostIds, useHostState, useHosts, usePrefs, useSettings, useUi } from "@/core";
+import { core, draftKey, drafts, navigate, suggestAgentName, suggestBranch, useAiNaming, useAiSuggestion, useDraftState, useHostIds, useHostState, usePrefs, useSettings, useUi } from "@/core";
 import type { WorktreeCreateParams, WorktreeCreated } from "@/core/gen";
-import { Button, Chip, EmptyState, Input, Kbd, SegmentedControl, Shimmer, StatusOrb, cn, spring, toast, toastWhile, useIsMobile } from "@/design";
+import { Button, Chip, EmptyState, Input, Kbd, Shimmer, cn, spring, toast, toastWhile, useIsMobile } from "@/design";
+import { HostSegments } from "@/features/hosts/HostSegments";
 import { hostTakesRoles } from "@/features/agentRoles/roles";
 import { hostDecides } from "@/features/autoAnswer/format";
 import { branchNamesTaken } from "@/features/dispatch/thread";
@@ -19,6 +20,7 @@ import { agentNameFromBranch, basename, branchNameError, branchSlug, joinPath, s
 import { ResponsiveDialog } from "../workspace/shared/ResponsiveDialog";
 import { useDialogSession } from "../workspace/shared/useDialogSession";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
+import { useWizardKey } from "../workspace/shared/useWizardKey";
 import { autoBranchName } from "./autoName";
 import { baseParam, fetchPreview, shownBase } from "./base";
 import { type BranchDraft, BranchStep } from "./BranchStep";
@@ -74,8 +76,6 @@ interface WizardProps {
 function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProps) {
   const mobile = useIsMobile();
   const hostIds = useHostIds();
-  const profiles = useHosts((s) => s.profiles);
-  const statuses = useHosts((s) => s.status);
   const openDialog = useUi((s) => s.openDialog);
   const settings = useSettings();
   const back = useLaunchBack<Sent, WorktreeCreated>("newWorktree", (l) => (!initialHostId || l.hostId === initialHostId) && (!initialCwd || l.form.repo.path === initialCwd));
@@ -270,20 +270,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
     setStep(1);
   };
 
-  // Ctrl/⌘+Enter anywhere advances / creates (otherwise the folder browser uses it to pick + continue).
-  // Window-level so it still works when the focused field unmounts between steps.
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && valid[step]) {
-        e.preventDefault();
-        e.stopPropagation();
-        next();
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  });
+  useWizardKey(open, valid[step] ?? false, next);
 
   const session = host?.info.herdrSession;
   const preview: PreviewLine[] = params
@@ -311,16 +298,6 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
         ...(params.agent ? agentLaunchLines(session, params.agent, "<new root pane>", { name: agentName }) : []),
       ]
     : [];
-
-  const hostOptions = hostIds.map((id) => ({
-    value: id,
-    label: (
-      <span className="flex items-center gap-1.5">
-        <StatusOrb status={statuses[id]?.phase === "online" ? "done" : "idle"} size={6} label={null} />
-        {profiles.find((p) => p.id === id)?.name ?? id}
-      </span>
-    ),
-  }));
 
   const failure = failed && classifyHerdrError(failed.error);
   const footer = busy ? (
@@ -362,6 +339,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
 
   return (
     <ResponsiveDialog
+      wizard
       open={open}
       onOpenChange={(o) => !o && onClose()}
       title={created?.agent ? "Worktree ready" : "New worktree"}
@@ -424,15 +402,12 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                     {hostIds.length > 1 && (
                       <div className="flex items-center gap-3">
                         <span className="text-2xs font-bold text-mute">Host</span>
-                        <SegmentedControl
-                          size="sm"
+                        <HostSegments
                           value={hostId}
-                          onValueChange={(id) => {
+                          onPick={(id) => {
                             setHostId(id);
                             setRepo(null);
                           }}
-                          options={hostOptions}
-                          aria-label="Host"
                         />
                       </div>
                     )}
@@ -487,7 +462,6 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                       setInlineBranch(null);
                       setBranch((b) => ({ ...b, ...patch }));
                     }}
-                    filterKey={draftKey("worktree.branchFilter", hostId ?? "", repoRoot)}
                     branch={effectiveBranch}
                     defaultPath={defaultPath}
                     nameError={nameError}
@@ -507,6 +481,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                       derivedName={needBranch && !effectiveBranch ? "named from the task" : derivedName}
                       suggestedName={autoAgent.ai ? autoAgent.name : null}
                       takenNames={takenNames}
+                      promptFocus={!mobile}
                     />
                     <button
                       type="button"

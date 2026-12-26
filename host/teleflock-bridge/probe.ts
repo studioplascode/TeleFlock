@@ -12,6 +12,7 @@
 //   <op> [<json params>]   a request, e.g. `prompt {"text":"hi"}`; its res is printed
 //   answer <value>         uiResponse for the oldest pending ui-request (`answer` alone cancels)
 //   skip | finish | back | decline   the oldest pending ui-request answered with its `nav` value (forms)
+//   note <text>            goes with the next of these answers (a deck's card, `nav.note`)
 //   ret <json>             answers the oldest unanswered `call`: `{"ok":true,"result":{…}}` or `{"ok":false,"error":{…}}`
 //   pause | resume         stop / restart reading the socket (backpressure, overflow)
 //   {…}                    any raw frame
@@ -44,6 +45,7 @@ let conn: net.Socket | undefined;
 let nextId = 0;
 const pending = new Map<number, Json>(); // ui-requests hostd has not seen end
 const calls: unknown[] = []; // ids of the extension's `call`s not answered yet
+let note: string | undefined; // `note`: for the next answer
 const started = Date.now();
 const stamp = () => `${((Date.now() - started) / 1000).toFixed(3).padStart(8)}s`;
 const say = (line: string) => console.log(`${stamp()} ${line}`);
@@ -52,6 +54,10 @@ const clip = (s: string, n = 100) => (s.length > n ? `${s.slice(0, n)}…` : s);
 const sendFrame = (frame: Json): void => {
 	if (!conn) return say("! not connected");
 	conn.write(`${JSON.stringify(frame)}\n`);
+};
+const respond = (reqId: number, value: string | null): void => {
+	sendFrame({ t: "req", id: ++nextId, op: "uiResponse", params: { reqId, value, ...(note === undefined ? {} : { note }) } });
+	note = undefined;
 };
 
 /** One line per frame: enough to follow a session, the full frame goes to --out. */
@@ -79,7 +85,9 @@ function summarize(f: Json, bytes: number): string {
 		} else if (g.t === "ui-request") {
 			const r = g.request as Json;
 			const nav = (r.nav ?? undefined) as Json | undefined;
-			const marks = nav ? ` nav ${Number(nav.index) + 1}/${nav.total}${["back", "skip", "finish", "decline"].filter(k => typeof nav[k] === "string").map(k => ` ${k}`).join("")} answered ${nav.answered ?? "?"}` : "";
+			const had = ((nav?.answer ?? {}) as Json).note;
+			const takes = nav?.note ? ` note${typeof had === "string" ? ` ${JSON.stringify(had)}` : ""}` : "";
+			const marks = nav ? ` nav ${Number(nav.index) + 1}/${nav.total}${["back", "skip", "finish", "decline"].filter(k => typeof nav[k] === "string").map(k => ` ${k}`).join("")}${takes} answered ${nav.answered ?? "?"}` : "";
 			what = `ui-request ${r.reqId} ${r.kind}${r.card ? " card" : ""} ${JSON.stringify(clip(String(r.title), 60))}${Array.isArray(r.options) ? ` [${r.options.map(o => (typeof o === "string" ? o : (o as Json).label)).join(" | ")}]` : ""}${marks}${Array.isArray(r.media) ? ` media ${r.media.length}` : ""}`;
 		} else if (g.t === "ui-request-end") what = `ui-request-end ${g.reqId}`;
 		else if (g.t === "agents") what = `agents [${(g.agents as Json[]).map(a => `${a.id}:${a.status}`).join(", ")}]`;
@@ -159,10 +167,14 @@ readline.createInterface({ input: process.stdin }).on("line", raw => {
 		else conn?.resume();
 		return say(`${cmd}d reading`);
 	}
+	if (cmd === "note") {
+		note = tail;
+		return;
+	}
 	if (cmd === "answer") {
 		const reqId = [...pending.keys()].sort((a, b) => a - b)[0];
 		if (reqId === undefined) return say("! no pending ui-request");
-		return sendFrame({ t: "req", id: ++nextId, op: "uiResponse", params: { reqId, value: tail || null } });
+		return respond(reqId, tail || null);
 	}
 	if (cmd === "ret") {
 		if (calls.length === 0) return say("! no unanswered call");
@@ -180,7 +192,7 @@ readline.createInterface({ input: process.stdin }).on("line", raw => {
 		if (reqId === undefined) return say("! no pending ui-request");
 		const value = ((pending.get(reqId)?.nav ?? {}) as Json)[cmd];
 		if (typeof value !== "string") return say(`! ui-request ${reqId} offers no ${cmd}`);
-		return sendFrame({ t: "req", id: ++nextId, op: "uiResponse", params: { reqId, value } });
+		return respond(reqId, value);
 	}
 	let params: Json = {};
 	if (tail) {

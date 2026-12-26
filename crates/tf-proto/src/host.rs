@@ -39,6 +39,15 @@
 //!      (`NotifyKind`'s deserializer; apps ≥ 0.9.1), so hostd sends it every kind. Without it a
 //!      client gets only the kinds every app can parse (`NotifyKind::known_to_every_app`): no
 //!      `presented` notification goes to it, since an older app drops a line it cannot parse.
+//!    * [`FEATURE_NOTIFY_MISSED`]: the client lists a `notify` with `missed` and never alerts for it
+//!      (apps ≥ 0.10.3), so right after the snapshot hostd sends it the unread notifications it may
+//!      have missed. An older client that doesn't share its presence alerts for every `notify`,
+//!      whatever its `alert` says: it gets them once a `presence` other than `idle` shows that it
+//!      does share it.
+//!    * [`FEATURE_TREE_WATCH`]: the client says when it shows a session's tree
+//!      (`session.watchTree`; apps ≥ 0.10.3), and hostd has omp read the tree only then: omp goes
+//!      through the whole session for it. For a client without it hostd keeps the tree current as
+//!      long as the client has the session open.
 
 use crate::forward::{FwdEv, FwdOffer, FwdOfferState};
 use crate::model::{HostState, Notification, Pulse, StatePatch};
@@ -59,6 +68,10 @@ pub const FEATURE_FORWARD: &str = "forward";
 pub const FEATURE_BROWSER: &str = "browser";
 /// Wire feature: the client takes every notification kind, reading unknown ones as `info`.
 pub const FEATURE_NOTIFY_KINDS: &str = "notifyKinds";
+/// Wire feature: the client lists what it missed (`notify` with `missed`) without alerting.
+pub const FEATURE_NOTIFY_MISSED: &str = "notifyMissed";
+/// Wire feature: the client says when it shows a session's tree (`session.watchTree`).
+pub const FEATURE_TREE_WATCH: &str = "treeWatch";
 
 wire_struct! {
     pub struct ClientInfo {
@@ -71,7 +84,7 @@ wire_struct! {
         pub device: String,
         /// Wire features this client speaks ([`FEATURE_ZSTD`], [`FEATURE_SESSION_SYNC`],
         /// [`FEATURE_PRESENCE`], [`FEATURE_FORWARD`], [`FEATURE_BROWSER`],
-        /// [`FEATURE_NOTIFY_KINDS`]).
+        /// [`FEATURE_NOTIFY_KINDS`], [`FEATURE_NOTIFY_MISSED`], [`FEATURE_TREE_WATCH`]).
         pub features: Option<Vec<String>>,
     }
 }
@@ -148,6 +161,11 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         alert: Option<bool>,
+        /// ([`FEATURE_NOTIFY_MISSED`]) `true`: it came while this client was not connected. Listed,
+        /// never alerted for by itself, also on a device that doesn't share its presence.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        missed: Option<bool>,
     },
     /// ([`FEATURE_PRESENCE`]) Notification `id` went unseen on the device in use: post it here now
     /// (unless it was read or resolved meanwhile).

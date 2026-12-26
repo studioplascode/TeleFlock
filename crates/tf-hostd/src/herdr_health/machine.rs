@@ -234,6 +234,7 @@ impl Machine {
         if self.h.state != state {
             self.h.state = state;
             self.h.since = now;
+            self.h.out_of_memory = None;
         }
     }
 

@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Weak};
 
+use futures::future::BoxFuture;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -24,14 +25,17 @@ pub mod ai;
 pub mod ai_pool;
 pub mod agent;
 pub mod automation;
+pub mod btw;
 pub mod chat;
 pub mod cleanup;
+pub mod dictation_context;
 pub mod digest;
 pub mod subagent_digest;
 pub mod fs;
 pub mod gh;
 pub mod gh_auth;
 pub mod git;
+pub mod health;
 pub mod host;
 pub mod hostsync;
 pub mod install;
@@ -43,7 +47,9 @@ pub mod omp_config;
 pub mod omp_recommend;
 pub mod plugins;
 pub mod pulls;
+pub(crate) mod readings;
 pub mod refs;
+pub mod repo_digest;
 pub mod roles;
 pub mod rules;
 pub mod services;
@@ -156,6 +162,8 @@ impl Ctx {
         // Suggested replies and follow-ups (§3.42): before the board's first build.
         crate::replies::start_session(&ctx);
         crate::state::start(&ctx).await;
+        // Unread notifications of before a restart (§3.21): they ask the board that is up now.
+        ctx.notify.resume(&ctx.state, session);
         // Restarts, idle updates, `HostInfo.herdrHealth`.
         health.spawn();
         crate::restart::start_session(&ctx);
@@ -219,46 +227,49 @@ impl Ctx {
     }
 }
 
-/// Routes a parsed request to its family handler.
+/// Routes a parsed request to its family handler. The handlers' futures go on the heap: a debug build
+/// gives each a few places on the stack, all at once, and together they took more than a worker
+/// thread has.
 pub async fn dispatch(ctx: &Arc<Ctx>, req: HostMethod, client: &ClientHandle) -> Result<Value, ApiError> {
     let ctx: &Ctx = ctx;
     let family = req.name().split('.').next().unwrap_or_default();
-    match family {
-        "state" => to_value(ctx.state.resend_snapshot(client)),
-        "session" | "agent" => agent::handle(ctx, req, client).await,
-        "workspace" | "tab" | "pane" => workspace::handle(ctx, req, client).await,
-        "worktree" => worktree::handle(ctx, req, client).await,
-        "chat" => chat::handle(ctx, req).await,
-        "fs" => fs::handle(ctx, req, client).await,
-        "git" => git::handle(ctx, req, client).await,
-        "gh" => gh::handle(ctx, req, client).await,
-        "glab" => crate::forge::glab_auth::handle(ctx, req).await,
-        "term" => term::handle(ctx, req, client).await,
-        "host" => host::handle(ctx, req, client).await,
-        "omp" => omp_config::handle(ctx, req, client).await,
-        "skills" | "plugins" => plugins::handle(ctx, req).await,
-        "rules" => rules::handle(ctx, req).await,
-        "automation" => automation::handle(ctx, req, client).await,
-        "fanout" => crate::bestof::handle(ctx, req).await,
-        "pulls" => pulls::handle(ctx, req, client).await,
-        "prFeedback" => crate::prfeedback::handle(ctx, req, client).await,
-        "radar" => crate::radar::handle(ctx, req).await,
-        "forge" => refs::handle(req).await,
-        "suggest" => suggest::handle(req).await,
-        "cleanup" => cleanup::handle(ctx, req, client).await,
-        "ai" => ai::handle(ctx, req, client).await,
-        "upload" => upload::handle(ctx, req, client).await,
-        "move" => moves::handle(ctx, req, client).await,
-        "auth" => crate::authflow::handle(req).await,
-        "accounts" => accounts::handle(ctx, req, client).await,
-        "mcp" => mcp::handle(ctx, req, client).await,
-        "hostSync" => hostsync::handle(ctx, req, client).await,
-        "jobs" => jobs::handle(ctx, req).await,
-        "services" => services::handle(ctx, req).await,
-        "search" => search::handle(ctx, req, client).await,
-        "notify" => crate::notify::ops::handle(ctx, req, client).await,
-        _ => Err(ApiError::new("unknown_method", format!("unknown method `{}`", req.name()))),
-    }
+    let answer: BoxFuture<'_, Result<Value, ApiError>> = match family {
+        "state" => return to_value(ctx.state.resend_snapshot(client)),
+        "session" | "agent" => Box::pin(agent::handle(ctx, req, client)),
+        "workspace" | "tab" | "pane" => Box::pin(workspace::handle(ctx, req, client)),
+        "worktree" => Box::pin(worktree::handle(ctx, req, client)),
+        "chat" => Box::pin(chat::handle(ctx, req)),
+        "fs" => Box::pin(fs::handle(ctx, req, client)),
+        "git" => Box::pin(git::handle(ctx, req, client)),
+        "gh" => Box::pin(gh::handle(ctx, req, client)),
+        "glab" => Box::pin(crate::forge::glab_auth::handle(ctx, req)),
+        "term" => Box::pin(term::handle(ctx, req, client)),
+        "host" => Box::pin(host::handle(ctx, req, client)),
+        "omp" => Box::pin(omp_config::handle(ctx, req, client)),
+        "skills" | "plugins" => Box::pin(plugins::handle(ctx, req)),
+        "rules" => Box::pin(rules::handle(ctx, req)),
+        "automation" => Box::pin(automation::handle(ctx, req, client)),
+        "fanout" => Box::pin(crate::bestof::handle(ctx, req)),
+        "pulls" => Box::pin(pulls::handle(ctx, req, client)),
+        "prFeedback" => Box::pin(crate::prfeedback::handle(ctx, req, client)),
+        "radar" => Box::pin(crate::radar::handle(ctx, req)),
+        "forge" => Box::pin(refs::handle(req)),
+        "suggest" => Box::pin(suggest::handle(req)),
+        "cleanup" => Box::pin(cleanup::handle(ctx, req, client)),
+        "ai" => Box::pin(ai::handle(ctx, req, client)),
+        "upload" => Box::pin(upload::handle(ctx, req, client)),
+        "move" => Box::pin(moves::handle(ctx, req, client)),
+        "auth" => Box::pin(crate::authflow::handle(req)),
+        "accounts" => Box::pin(accounts::handle(ctx, req, client)),
+        "mcp" => Box::pin(mcp::handle(ctx, req, client)),
+        "hostSync" => Box::pin(hostsync::handle(ctx, req, client)),
+        "jobs" => Box::pin(jobs::handle(ctx, req)),
+        "services" => Box::pin(services::handle(ctx, req)),
+        "search" => Box::pin(search::handle(ctx, req, client)),
+        "notify" => Box::pin(crate::notify::ops::handle(ctx, req, client)),
+        _ => return Err(ApiError::new("unknown_method", format!("unknown method `{}`", req.name()))),
+    };
+    answer.await
 }
 
 /// Serializes a handler result.

@@ -61,9 +61,10 @@
   --color-run-2: #4f8bff;
   --color-run-solid: #9b6cf7;    /* running as one colour (dots, text) */
   --color-on-run: #ffffff;
-  --color-sun-1: #ff7a18;        /* needs you: the sunset */
+  --color-sun-1: #ff7a18;        /* needs you: the sunset, for dots, borders, glows and text on dark (its fills: --color-sun-deep-*) */
   --color-sun-2: #ff3d77;
   --color-on-sun: #ffffff;
+  --color-sun-well: #2d0016;     /* tints the tiles, fields and chips on the sunset, away from --color-on-sun */
   --color-sun-ink: #ffb08a;
   --color-review: #22d3ee;
   --color-review-2: #0ea5e9;
@@ -179,8 +180,21 @@
 :root,
 .tf-theme-scope {
   --tf-noise: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='180' height='180'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.85' numOctaves='2' stitchTiles='stitch'/><feColorMatrix values='0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .045 0'/></filter><rect width='100%25' height='100%25' filter='url(%23n)'/></svg>");
+  /* The sunset under text (cards, buttons, badges): --color-on-sun clears 4.5:1 on it, at 94 % too (secondary text). */
+  --color-sun-deep-1: color-mix(in srgb, var(--color-sun-1) 54%, #870000);
+  --color-sun-deep-2: color-mix(in srgb, var(--color-sun-2) 32%, #c40052);
   --tf-grad-omp: linear-gradient(135deg, var(--color-omp-pink) 0%, var(--color-omp-purple) 50%, var(--color-omp-blue) 100%);
-  --tf-grad-sun: linear-gradient(135deg, var(--color-sun-1) 0%, var(--color-sun-2) 100%);
+  /* Its ends glow in the sunset itself; the label stands on the deep stops between them. */
+  --tf-grad-sun: linear-gradient(135deg, var(--color-sun-1) 0%, var(--color-sun-deep-1) 32%, var(--color-sun-deep-2) 70%, var(--color-sun-2) 100%);
+  /* Cards on it: the sunset itself as a rim inside the padding, the deep stops where the text stands. */
+  --tf-surface-sun:
+    radial-gradient(120px 84px at 0% 0%, var(--color-sun-1) 0%, transparent 100%),
+    radial-gradient(120px 84px at 100% 100%, var(--color-sun-2) 0%, transparent 100%),
+    linear-gradient(90deg, color-mix(in srgb, var(--color-sun-1) 85%, transparent), transparent 18px),
+    linear-gradient(270deg, color-mix(in srgb, var(--color-sun-2) 85%, transparent), transparent 18px),
+    radial-gradient(120% 130% at 100% 0%, color-mix(in srgb, var(--color-sun-deep-2) 95%, transparent) 0%, transparent 60%),
+    radial-gradient(90% 120% at 0% 100%, var(--color-sun-deep-1) 0%, transparent 70%),
+    linear-gradient(135deg, var(--color-sun-deep-1), var(--color-sun-deep-2));
   --tf-grad-run: linear-gradient(135deg, var(--color-run-1) 0%, var(--color-run-2) 100%);
 
   /* Terminal: xterm panes and ANSI output in tool cards. Every normal/bright colour clears 4.5:1 on
@@ -238,10 +252,10 @@
 
 /*
  * Status vars. Put data-status="running|needs-you|review|done|idle|error" on any element and
- * every descendant can use --st-1/--st-2 (gradient stops), --st-solid, --st-ink (text on the fill),
- * --st-grad and --st-glow — or the st-* utilities below. They follow the status colours, so a theme
- * sets those (--color-run-1 …) and never these. For alpha: `bg-(--st-solid)/12` in a class,
- * color-mix(in srgb, var(--st-solid) 12%, transparent) in CSS.
+ * every descendant can use --st-1/--st-2 (gradient stops), --st-solid, --st-grad (dots, borders),
+ * --st-fill (the gradient under text), --st-ink (that text) and --st-glow — or the st-* utilities
+ * below. They follow the status colours, so a theme sets those (--color-run-1 …) and never these.
+ * For alpha: `bg-(--st-solid)/12` in a class, color-mix(in srgb, var(--st-solid) 12%, transparent) in CSS.
  */
 /* In @layer base so utilities (e.g. an arbitrary [--st-grad:…] class) can override per element. */
 @layer base {
@@ -253,6 +267,7 @@
   --st-solid: var(--color-idle);
   --st-ink: var(--color-on-idle);
   --st-grad: linear-gradient(135deg, var(--st-1), var(--st-2));
+  --st-fill: var(--st-grad);
   --st-glow: 0 6px 18px -8px color-mix(in srgb, var(--color-idle-2) 50%, transparent);
 }
 [data-status="running"] {
@@ -261,6 +276,7 @@
   --st-solid: var(--color-run-solid);
   --st-ink: var(--color-on-run);
   --st-grad: var(--tf-grad-run);
+  --st-fill: var(--st-grad);
   --st-glow: var(--shadow-glow-run);
 }
 [data-status="needs-you"] {
@@ -268,7 +284,8 @@
   --st-2: var(--color-sun-2);
   --st-solid: var(--color-sun-2);
   --st-ink: var(--color-on-sun);
-  --st-grad: var(--tf-grad-sun);
+  --st-grad: linear-gradient(135deg, var(--st-1), var(--st-2));
+  --st-fill: var(--tf-grad-sun);
   --st-glow: var(--shadow-glow-sun);
 }
 [data-status="review"] {
@@ -277,6 +294,7 @@
   --st-solid: var(--color-review);
   --st-ink: var(--color-on-review);
   --st-grad: linear-gradient(135deg, var(--st-1), var(--st-2));
+  --st-fill: var(--st-grad);
   --st-glow: var(--shadow-glow-review);
 }
 [data-status="done"] {
@@ -285,6 +303,7 @@
   --st-solid: var(--color-done);
   --st-ink: var(--color-on-done);
   --st-grad: linear-gradient(135deg, var(--st-1), var(--st-2));
+  --st-fill: var(--st-grad);
   --st-glow: var(--shadow-glow-done);
 }
 [data-status="error"] {
@@ -293,17 +312,20 @@
   --st-solid: var(--color-error);
   --st-ink: var(--color-on-error);
   --st-grad: linear-gradient(135deg, var(--st-1), var(--st-2));
+  --st-fill: var(--st-grad);
   --st-glow: var(--shadow-glow-error);
 }
 }
 
-@utility st-bg { background-image: var(--st-grad); color: var(--st-ink); }
+@utility st-bg { background-image: var(--st-fill); color: var(--st-ink); }
 @utility st-text { color: var(--st-solid); }
 @utility st-fill { background-color: var(--st-solid); }
 @utility st-soft { background-color: color-mix(in srgb, var(--st-solid) 14%, transparent); color: var(--st-solid); }
 @utility st-ring { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--st-solid) 40%, transparent); }
 @utility st-glow { box-shadow: var(--st-glow); }
+/* A card that waits for the user: a gradient border, and no text on it fainter than the muted one. */
 @utility st-border-grad {
+  --color-mute-2: var(--color-mute);
   border: 1.5px solid transparent;
   background:
     linear-gradient(180deg, color-mix(in srgb, var(--color-error-ink) 4%, var(--color-tile-2)), color-mix(in srgb, var(--color-error-ink) 4%, var(--color-tile-1))) padding-box,
@@ -319,6 +341,7 @@
 /* brand gradients */
 @utility bg-omp { background-image: var(--tf-grad-omp); }
 @utility bg-sun { background-image: var(--tf-grad-sun); }
+@utility surface-sun { background: var(--tf-surface-sun); }
 @utility bg-run { background-image: var(--tf-grad-run); }
 @utility text-omp {
   background-image: var(--tf-grad-omp);
@@ -348,18 +371,16 @@
  */
 @utility card-sunset {
   --color-ink: var(--color-on-sun);
-  --color-ink-2: color-mix(in srgb, var(--color-on-sun) 94%, transparent);
-  --color-mute: color-mix(in srgb, var(--color-on-sun) 84%, transparent);
-  --color-mute-2: color-mix(in srgb, var(--color-on-sun) 72%, transparent);
+  /* Size and weight rank the text here: fainter than 94 % it drops under 4.5:1. */
+  --color-ink-2: var(--color-on-sun);
+  --color-mute: var(--color-on-sun);
+  --color-mute-2: color-mix(in srgb, var(--color-on-sun) 94%, transparent);
   --color-line: color-mix(in srgb, var(--color-on-sun) 20%, transparent);
   --color-line-2: color-mix(in srgb, var(--color-on-sun) 28%, transparent);
-  --color-well: rgb(40 0 20 / 0.3);
+  --color-well: color-mix(in srgb, var(--color-sun-well) 30%, transparent);
   color: var(--color-on-sun);
   border: 0 !important;
-  background:
-    radial-gradient(120% 130% at 100% 0%, color-mix(in srgb, var(--color-sun-2) 95%, transparent) 0%, transparent 60%),
-    radial-gradient(90% 120% at 0% 100%, var(--color-sun-1) 0%, transparent 70%),
-    linear-gradient(135deg, var(--color-sun-1), var(--color-sun-2)) !important;
+  background: var(--tf-surface-sun) !important;
 }
 /* Brand hero tile in the omp gradient: text and line tokens re-mapped to --color-on-accent. */
 @utility card-omp {
@@ -386,8 +407,9 @@
 }
 @utility glass-blur {
   background: color-mix(in srgb, var(--color-glass) 72%, transparent);
-  backdrop-filter: blur(24px) saturate(150%);
+  /* The prefixed one first: the other way round the minifier drops the plain one, the only one Chromium knows (vite.config.ts checks). */
   -webkit-backdrop-filter: blur(24px) saturate(150%);
+  backdrop-filter: blur(24px) saturate(150%);
   box-shadow: var(--shadow-d2), inset 0 0 0 1px color-mix(in srgb, var(--color-ink) 7%, transparent);
 }
 @utility well {
@@ -542,5 +564,23 @@
 }
 @utility safe-bottom { padding-bottom: max(env(safe-area-inset-bottom), 0px); }
 
+/* Phone or desktop: the question `useIsMobile` asks (`PHONE_LAYOUT` in tokens.ts), so a phone turned sideways keeps the phone's styles too. */
+@custom-variant max-md {
+  @media (max-width: 767px), (pointer: coarse) and (max-device-height: 500px) { @slot; }
+}
+@custom-variant md (@media (min-width: 768px) and (not ((pointer: coarse) and (max-device-height: 500px))));
+/* That phone turned sideways alone (`PHONE_SIDEWAYS`): the few px of height it has go to what is read and answered. */
+@custom-variant sideways (@media (pointer: coarse) and (max-device-height: 500px));
 /* Short desktop windows (≤ 820px tall, e.g. 1366×768 laptops): `short:` compacts dense chrome. */
-@custom-variant short (@media (min-width: 768px) and (max-height: 820px));
+@custom-variant short {
+  @variant md {
+    @media (max-height: 820px) { @slot; }
+  }
+}
+/*
+ * While a phone's keyboard is up (shell/softKeyboard.ts): `kb:` whatever field it types into, `composing:` the session's
+ * composer. What isn't needed to write steps aside at once, the keyboard being an animation of its own, and is back
+ * with the room.
+ */
+@custom-variant kb (html[data-kb="open"] &);
+@custom-variant composing (html[data-composing] &);

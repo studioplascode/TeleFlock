@@ -25,7 +25,7 @@ use crate::ops::git::{self, git_env, git_remote};
 use crate::ops::{herdr_err, Ctx};
 use crate::state::parked;
 use crate::state::persist::ParkedWorktree;
-use crate::util::now_ms;
+use crate::util::{bytes, now_ms};
 
 /// `git push` of the branch (pre-push hooks run: the user asked for the move).
 const PUSH: Duration = Duration::from_secs(180);
@@ -194,7 +194,7 @@ async fn run(ctx: &Arc<Ctx>, job: &Arc<Job>, entry: &Arc<Entry>, s: Subject) -> 
             let head = g.head.clone().unwrap_or_default();
             match or_abort(job, write_changes(&g.top, &head, &staging)).await? {
                 Some(part) => {
-                    job.step("changes", MoveStepState::Done, Some(facts::bytes(part.0.size)));
+                    job.step("changes", MoveStepState::Done, Some(bytes(part.0.size)));
                     lock(&entry.data).parts.push(part);
                 }
                 None => job.step("changes", MoveStepState::Skipped, Some("nothing git would carry".into())),
@@ -237,7 +237,7 @@ async fn run(ctx: &Arc<Ctx>, job: &Arc<Job>, entry: &Arc<Entry>, s: Subject) -> 
     .await
     .map_err(|e| ApiError::new("internal", e.to_string()))?
     .map_err(|e| ApiError::new("io_error", format!("reading the session archive: {e}")))?;
-    job.step("pack", MoveStepState::Done, Some(facts::bytes(size)));
+    job.step("pack", MoveStepState::Done, Some(bytes(size)));
     lock(&entry.data).parts.insert(0, (MovePart { name: "session".into(), size, sha256 }, archive));
 
     let _op = entry.op.lock().await;

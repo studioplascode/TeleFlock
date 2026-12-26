@@ -21,7 +21,7 @@ describe("demo automations", () => {
   test("seeded automations, runs and scheduler", async () => {
     const r = rig();
     const list = await r.call<AutomationList>("forge", "automation.list");
-    expect(list.automations.map((a) => a.name)).toEqual(["Nightly dependency audit", "Weekday standup summary", "Weekly flaky test triage", "Review Mara's PRs", "Test omp-plugins MRs"]);
+    expect(list.automations.map((a) => a.name)).toEqual(["Nightly dependency audit", "Weekday standup summary", "Weekly flaky test triage", "Review Mara's PRs", "Test omp-plugins MRs", "Release notes draft"]);
     expect(list.scheduler).toMatchObject({ kind: "systemd", persistent: true });
     expect(list.runs.map((x) => x.status)).toContain("failed");
     expect(list.runs.map((x) => x.status)).toContain("skipped");
@@ -69,7 +69,7 @@ describe("demo automations", () => {
     const r = rig();
     const list = await r.call<AutomationList>("forge", "automation.list");
     expect(list.worktreeModes).toEqual(["perRun", "dedicated", "inPlace"]);
-    expect(list.automations.map((a) => a.worktreeMode)).toEqual(["perRun", "inPlace", "dedicated", "perRun", "perRun"]);
+    expect(list.automations.map((a) => a.worktreeMode)).toEqual(["perRun", "inPlace", "dedicated", "perRun", "perRun", "inPlace"]);
     const triage = list.automations[2] as Automation;
     expect(triage.dedicated?.branch).toBe("automation/weekly-flaky-test-triage");
     expect(list.runs.filter((x) => x.automationId === triage.id).some((x) => x.worktreeMode === "dedicated" && x.path === triage.dedicated?.path)).toBe(true);

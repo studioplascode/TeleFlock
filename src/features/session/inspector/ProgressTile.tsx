@@ -1,7 +1,9 @@
+import { useTps } from "@/core";
 import { roundPct, TIME_LEFT_TICK_MS, timeLeft, timeLeftText } from "@/core/progress";
 import { cn, Tooltip, useNow } from "@/design";
 import { madeAgo, turnProgressHint, useTurnProgress } from "@/features/board/ProgressChip";
 import { Meter } from "./LimitsTile";
+import { type OverviewFacts, overviewSummary } from "./summaries";
 
 /**
  * Session panel, first while the agent runs: its own estimate of the turn (`OmpInfo.progress`) as a bar,
@@ -47,13 +49,14 @@ export function ProgressTile({ agentKey, className }: { agentKey: string; classN
 }
 
 /**
- * The folded Session card's summary: "64% done · ~7m left" while the agent runs, then the card's `rest`
- * (`overviewSummary`), so a folded card still says how far along the turn is.
+ * The folded Session card's summary: "64% done · ~7m left" while the agent runs, then the card's `rest` and the live
+ * output (`overviewSummary`), so a folded card still says how far along the turn is.
  */
-export function ProgressSummary({ agentKey, rest }: { agentKey: string; rest: string }) {
+export function ProgressSummary({ agentKey, rest }: { agentKey: string; rest: Omit<OverviewFacts, "tps"> }) {
   const progress = useTurnProgress(agentKey);
+  const tps = useTps(agentKey);
   const now = useNow(progress ? TIME_LEFT_TICK_MS : null);
   const left = progress && timeLeft(progress, now);
   const turn = progress && `${roundPct(progress.pct)}% done${left ? ` · ${timeLeftText(left)}` : ""}`;
-  return [turn, rest].filter(Boolean).join(" · ");
+  return [turn, overviewSummary({ ...rest, tps })].filter(Boolean).join(" · ");
 }

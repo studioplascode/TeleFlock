@@ -57,7 +57,6 @@ session="tf-lab-$lab"
 mock_port=18771
 dev_port=7451
 relay=47771
-token="chattasks-lab-token-0123456789"
 if [ "$fresh" = 1 ]; then "$repo/scripts/lab/stop" "$lab" --purge >/dev/null; fi
 
 port_busy() { (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
@@ -66,6 +65,7 @@ for p in "$mock_port" "$dev_port" "$relay"; do
 done
 
 "$run" "$lab" -- true # creates the lab's directories
+token="$("$repo/scripts/lab/token" "$root/devserver.token")"
 agent="$root/omp-agent"
 logs="$root/logs"
 data="$root/devserver"
@@ -112,7 +112,7 @@ if [ -z "$ui" ]; then
 fi
 
 start devserver "$logs/devserver.log" "$devserver" --bind "127.0.0.1:$dev_port" --data-dir "$data" --hostd-bin "$hostd" \
-  --static "$ui" --token "$token"
+  --static "$ui" --token-file "$root/devserver.token"
 wait_for "tf-devserver (127.0.0.1:$dev_port)" 30 port_busy "$dev_port"
 
 url="http://127.0.0.1:$dev_port/?token=$token"

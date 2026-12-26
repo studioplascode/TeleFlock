@@ -2,7 +2,7 @@
 //! (`issueOrPullRequest`, aliased per number), the open issues and pull requests the `#` picker
 //! lists (`search`, type ISSUE: both kinds in one), an issue with its comments. Every answer
 //! carries what a chip and a hover card show, a pull request's checks counted by state and its
-//! review decision included.
+//! review decision included; a picker's row only what the picker and a chip show ([`fields`]).
 //!
 //! gh exits 1 when GitHub reports an error next to data (a number that names nothing is a
 //! `NOT_FOUND` at its alias) but prints the whole answer all the same: the data is read, and only
@@ -24,12 +24,21 @@ use super::{
 use crate::forge::Repo;
 use crate::forge::cli::{gh, gh_failure};
 
-/// What a chip and a hover card show of an issue or a pull request.
-const FIELDS: &str = "fragment F on IssueOrPullRequest { __typename \
-... on Issue { number title url state stateReason createdAt updatedAt closedAt author { login } labels(first: 10) { nodes { name color } } assignees(first: 10) { nodes { login } } comments { totalCount } bodyText } \
-... on PullRequest { number title url state isDraft createdAt updatedAt closedAt mergedAt author { login } labels(first: 10) { nodes { name color } } assignees(first: 10) { nodes { login } } comments { totalCount } bodyText \
-headRefName baseRefName isCrossRepository reviewDecision \
-commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 1) { checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } } } }";
+/// What a chip and a hover card show of an issue or a pull request. A picker's rows go without the
+/// description and the checks: for 30 of a busy repository's that was 97 % of the answer (470 KB)
+/// and more than half of the time GitHub took. A hover card reads them with its own item.
+fn fields(row: bool) -> String {
+    const BOTH: &str = "number title url state createdAt updatedAt closedAt author { login } \
+labels(first: 10) { nodes { name color } } assignees(first: 10) { nodes { login } } comments { totalCount }";
+    const CHECKS: &str = "commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: 1) { \
+checkRunCountsByState { state count } statusContextCountsByState { state count } } } } } }";
+    let (body, checks) = if row { ("", "") } else { ("bodyText", CHECKS) };
+    format!(
+        "fragment F on IssueOrPullRequest {{ __typename \
+... on Issue {{ {BOTH} stateReason {body} }} \
+... on PullRequest {{ {BOTH} isDraft mergedAt headRefName baseRefName isCrossRepository reviewDecision {body} {checks} }} }}"
+    )
+}
 
 /// `numbers` in one query, each under its own alias (`r12`).
 pub(super) fn refs_query(numbers: &[u32]) -> String {
@@ -42,11 +51,17 @@ pub(super) fn refs_query(numbers: &[u32]) -> String {
         ));
     }
     q.push_str(" } } ");
-    q.push_str(FIELDS);
+    q.push_str(&fields(false));
     q
 }
 
-const SEARCH_QUERY: &str = "query($q: String!, $n: Int!) { search(query: $q, type: ISSUE, first: $n) { nodes { ...F } } } ";
+/// The `#` picker's rows.
+pub(super) fn list_query() -> String {
+    format!(
+        "query($q: String!, $n: Int!) {{ search(query: $q, type: ISSUE, first: $n) {{ nodes {{ ...F }} }} }} {}",
+        fields(true)
+    )
+}
 
 const ISSUE_QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) { nameWithOwner url viewerPermission \
 issue(number: $number) { ...F body authorAssociation thread: comments(last: 50) { totalCount nodes { id author { login } authorAssociation createdAt body } } } } } ";
@@ -235,7 +250,7 @@ fn review_of(decision: Option<&str>) -> Option<ForgeReview> {
     }
 }
 
-/// An `Issue` or a `PullRequest` as [`FIELDS`] reads it.
+/// An `Issue` or a `PullRequest` as [`fields`] reads it.
 pub(super) fn parse_item(v: &Value) -> Option<ForgeItem> {
     let pull = match v.get("__typename").and_then(Value::as_str)? {
         "Issue" => false,
@@ -307,7 +322,7 @@ pub(super) fn parse_item(v: &Value) -> Option<ForgeItem> {
         } else {
             None
         },
-        detailed: true,
+        detailed: v.get("bodyText").is_some(),
     })
 }
 
@@ -356,7 +371,7 @@ pub(super) async fn list(
     let (data, _) = graphql(
         cwd,
         repo,
-        &format!("{SEARCH_QUERY}{FIELDS}"),
+        &list_query(),
         &[("q", &words)],
         &[("n", limit)],
     )
@@ -379,7 +394,7 @@ pub(super) async fn issue(cwd: &Path, repo: &Repo, number: u32) -> Result<ForgeI
     let (data, _) = graphql(
         cwd,
         repo,
-        &format!("{ISSUE_QUERY}{FIELDS}"),
+        &format!("{ISSUE_QUERY}{}", fields(false)),
         &[("owner", owner), ("name", name)],
         &[("number", number)],
     )

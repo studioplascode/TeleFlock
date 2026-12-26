@@ -330,6 +330,9 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
         ctxs: Flights::new(),
     });
 
+    crate::herdr_health::drop_unused(&daemon).await;
+    // A host about to run out of memory says so before it stalls (§3.36).
+    crate::memory::start(&daemon);
     crate::automations::start(&daemon);
     // TeleFlock's agent tools: the bridges' `call`s, under the host's policy (§3.37).
     crate::agent_tools::start(&daemon);
@@ -351,12 +354,15 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::refusal::start(&daemon);
     // Decide for me answers with no app connected: watch the sessions that have it on.
     crate::autoanswer::start(&daemon);
-    // Push channels deliver with no app connected: watch the sessions this host knows (§3.21).
+    // Unread notifications outlive the daemon, and push channels deliver with no app connected:
+    // watch the sessions this host knows (§3.21).
     crate::notify::start(&daemon);
     // herdr's servers are watched (and started again) with no app connected (§3.29).
     crate::herdr_health::start(&daemon);
     // Agents the ledger holds come back after a reboot with no app connected (§3.25).
     crate::restart::start(&daemon);
+    // Secrets of agents that ended without Mark done go within a day (§3.38).
+    crate::ops::secrets::start(&daemon);
     spawn_heartbeat(shutdown.clone());
     spawn_signal_handler(shutdown.clone());
 
@@ -394,6 +400,7 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     daemon.omp.shutdown().await;
     daemon.forward.shutdown().await;
     daemon.persist.save_now();
+    daemon.notify.save_now();
     Ok(0)
 }
 
@@ -433,7 +440,7 @@ fn spawn_heartbeat(shutdown: CancellationToken) {
             }
             let now = Instant::now();
             if let Some(late) = lateness.beat(now - due, now) {
-                info!(late_ms = late.as_millis() as u64, load1 = %crate::ops::host::load1(), "tf-hostd did not get to run in time (a busy host, or one that slept)");
+                info!(late_ms = late.as_millis() as u64, load1 = %crate::ops::health::load1(), "tf-hostd did not get to run in time (a busy host, or one that slept)");
             }
         }
     });

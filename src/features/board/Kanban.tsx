@@ -13,15 +13,17 @@ import {
 } from "@dnd-kit/core";
 import { ArrowRight } from "lucide-react";
 import { motion } from "motion/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { navigate, useAgent, useUi } from "@/core";
+import { navigate, useAgent, useCore, useUi } from "@/core";
 import type { Column } from "@/core/gen";
 import { AnimatePresence, CardFlight, CountBadge, EmptyState, FlightGroup, NumberTicker, StatusOrb, cn, spring, toast, useCalmMotion, z } from "@/design";
+import { useScrollMemory } from "@/features/shell/scrollMemory";
 import { ACTIONS } from "@/features/shell/vocab";
 import { AgentCard } from "./AgentCard";
 import { archiveWithUndo, openAgent, setArchived } from "./agentActions";
 import { SORTS, useBoard } from "./boardStore";
+import { FilterChip } from "./FilterChip";
 import { LANES, LANE_BY_COLUMN, type LaneMeta } from "./lanes";
 import { QueueAllButton } from "./QueueAllDialog";
 
@@ -59,7 +61,9 @@ export function onCardClick(e: { ctrlKey: boolean; metaKey: boolean; shiftKey: b
   else openAgent(agentKey);
 }
 
-function DraggableCard({ agentKey, lane, selected, hero }: { agentKey: string; lane: Column; selected: boolean; hero: boolean }) {
+function DraggableCard({ agentKey, lane: drawnIn, selected, hero }: { agentKey: string; lane: Column; selected: boolean; hero: boolean }) {
+  // Its own lane: a card held where it is while its note is written (`useHeldLanes`) says what its agent does now.
+  const lane = useCore((s) => s.agents[agentKey]?.column) ?? drawnIn;
   const { setNodeRef, listeners, attributes, isDragging } = useDraggable({ id: agentKey, data: { lane } });
   const picked = useBoard((s) => s.picked.includes(agentKey));
   return (
@@ -106,6 +110,8 @@ function Lane({
   // the floating selection bar covers the lane bottoms: leave room (its live height, published by SelectionBar)
   // to scroll the last card above it
   const selecting = useBoard((s) => s.picked.length > 0);
+  const scroller = useRef<HTMLDivElement>(null);
+  useScrollMemory(scroller, `lane:${meta.column}`);
   // The legend's first part names the order: the chosen sort's words in place of the lane's own.
   const sortWords = useBoard((s) => SORTS.find((o) => o.value === s.sort)?.legend);
   const legend = sortWords ? [sortWords, ...meta.legend.split(" · ").slice(1)].join(" · ") : meta.legend;
@@ -157,6 +163,7 @@ function Lane({
           Very wide lanes (ultrawide) flow cards in two columns. Never sideways: a landing card's burst flies past the
           lane's edges (clipped there) and would make it scroll sideways until the burst is gone. */}
       <motion.div
+        ref={scroller}
         layoutScroll
         className={cn(
           "no-scrollbar -mt-3 grid min-h-0 flex-1 grid-cols-[repeat(auto-fill,minmax(min(100%,340px),1fr))] content-start items-start gap-2.5 overflow-x-hidden overflow-y-auto rounded-b-tile px-2.5 pt-3 pb-3 [mask-image:linear-gradient(to_bottom,transparent,#000_8px,#000_calc(100%-14px),transparent)]",
@@ -186,7 +193,7 @@ function Lane({
         ))}
         {keys.length === 0 &&
           (q.trim() ? (
-            <EmptyState compact title="No matches" description={`Nothing in ${meta.title} matches “${q.trim()}”.`} className="col-span-full my-6" />
+            <EmptyState compact title="No matches" description={`Nothing in ${meta.title} matches “${q.trim()}”.`} action={<FilterChip />} className="col-span-full my-6" />
           ) : (
             <EmptyState compact title={meta.empty.title} description={meta.empty.description} className="col-span-full my-6" />
           ))}
@@ -209,6 +216,8 @@ function Lane({
 /** Four status lanes with card flights and Review ↔ Done drag to mark done / reopen. */
 export function Kanban({ lanes, selectedKey }: { lanes: LaneKeys; selectedKey: string | null }) {
   const calm = useCalmMotion();
+  const row = useRef<HTMLDivElement>(null);
+  useScrollMemory(row, "lanes");
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
   const [drag, setDrag] = useState<{ key: string; from: Column } | null>(null);
   const [dropOk, setDropOk] = useState(false);
@@ -251,7 +260,7 @@ export function Kanban({ lanes, selectedKey }: { lanes: LaneKeys; selectedKey: s
     <DndContext sensors={sensors} onDragStart={onStart} onDragOver={onOver} onDragEnd={onEnd} onDragCancel={() => setDrag(null)}>
       <FlightGroup arrangement={arrangementOf(lanes)}>
         {/* Bleeds into the board padding so a narrow window scrolls lanes edge to edge instead of clipping them short. */}
-        <div className="-mx-4 grid min-h-0 flex-1 snap-x scroll-px-4 grid-cols-[repeat(4,minmax(216px,1fr))] gap-3 overflow-x-auto overscroll-x-contain px-4 short:-mx-3 short:scroll-px-3 short:px-3 [&>section]:snap-start">
+        <div ref={row} className="-mx-4 grid min-h-0 flex-1 snap-x scroll-px-4 grid-cols-[repeat(4,minmax(216px,1fr))] gap-3 overflow-x-auto overscroll-x-contain px-4 short:-mx-3 short:scroll-px-3 short:px-3 [&>section]:snap-start">
           {LANES.map((meta) => (
             <Lane
               key={meta.column}

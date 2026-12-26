@@ -1,7 +1,6 @@
 import { motion } from "motion/react";
 import { Check, ChevronRight, Folder, FolderOpen, Search, X } from "lucide-react";
 import { type KeyboardEvent, type Ref, useEffect, useMemo, useRef, useState } from "react";
-import { useDraft } from "@/core";
 import { Input, cn, spring } from "@/design";
 import { DiffBar } from "./diff/DiffViewer";
 import type { DiffFile } from "./diff/parse";
@@ -54,8 +53,9 @@ export interface FileTreeProps {
   comfortable?: boolean;
   /** The filter input (the review view focuses it on `/`). */
   filterRef?: Ref<HTMLInputElement>;
-  /** Draft key of the filter text (per host + worktree), so it survives navigation and reload; plain local state without one. */
-  filterKey?: string;
+  /** The filter text: the review's, so a phone's list has it again after a file was open. */
+  filter: string;
+  onFilter: (text: string) => void;
   className?: string;
 }
 
@@ -64,10 +64,7 @@ export interface FileTreeProps {
  * Keyboard: ↑/↓ move, ←/→ fold/unfold folders (or jump to the parent), Home/End, Enter opens;
  * ↓ from the filter enters the tree.
  */
-export function FileTree({ files, active, collapsed, viewed, onSelect, comfortable = false, filterRef, filterKey, className }: FileTreeProps) {
-  const [localQ, setLocalQ] = useState("");
-  const [draftQ, setDraftQ] = useDraft(filterKey ?? "");
-  const [q, setQ] = filterKey ? [draftQ, setDraftQ] : [localQ, setLocalQ];
+export function FileTree({ files, active, collapsed, viewed, onSelect, comfortable = false, filterRef, filter: q, onFilter: setQ, className }: FileTreeProps) {
   const shown = useMemo(() => (q ? files.filter((f) => f.path.toLowerCase().includes(q.toLowerCase())) : files), [files, q]);
   const tree = useMemo(() => buildTree(shown), [shown]);
   const [closed, setClosed] = useState<ReadonlySet<string>>(new Set());
@@ -225,9 +222,11 @@ export function FileTree({ files, active, collapsed, viewed, onSelect, comfortab
             if (e.key === "ArrowDown") {
               e.preventDefault();
               items()[0]?.focus();
-            } else if (e.key === "Escape" && q) {
+            } else if (e.key === "Escape") {
+              // As the board's filter: Esc empties and leaves it, so J and K move through the files again.
               e.stopPropagation();
               setQ("");
+              e.currentTarget.blur();
             } else if (e.key === "Enter" && shown[0]) onSelect(shown[0].path);
           }}
           placeholder="Filter files"

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import type { Answer, AppEvent, Column, PrInfo, PrStatusResult, SessionSnapshot, TermEvent } from "../gen";
+import type { Answer, AppEvent, BtwHistory, BtwStarted, Column, PrInfo, PrStatusResult, SessionSnapshot, TermEvent } from "../gen";
 import { agentKey } from "../keys";
 import { reduceEvents } from "../store/reduce";
 import { type CoreEvent, type CoreState, initialCoreState } from "../store/state";
@@ -210,6 +210,41 @@ describe("demo engine", () => {
     expect(second?.text).toContain("⚠ cancelled");
     const after = await r.call<History>("forge", "agent.btwHistory", { agentId: "kanban" });
     expect(after.threads.slice(-2).map((t) => t.turns.map((x) => x.status))).toEqual([["complete"], ["complete", "cancelled"]]);
+  });
+
+  test("btw: what an answer drafted goes to the agent once, an aside's by itself, and the history says so", async () => {
+    const r = rig();
+    r.clock.advance(2000);
+    const turns = async (agentId: string, btwId: string) => {
+      const { threads } = await r.call<BtwHistory>("forge", "agent.btwHistory", { agentId });
+      return threads.find((t) => t.btwId === btwId)?.turns ?? [];
+    };
+    const messages = async (agentId: string) => {
+      const { items } = await r.call<SessionSnapshot>("forge", "session.open", { agentId });
+      return items.flatMap((x) => (x.kind === "user" && x.fromBtw ? [[x.text.split("\n")[0], x.steering]] : []));
+    };
+    // reconnect rests: the message starts a turn; a second device's tap sends nothing more.
+    const replay = { agentId: "reconnect", btwId: "btw-reconnect-replay", turn: 0 };
+    expect((await turns("reconnect", replay.btwId)).map((t) => t.sent)).toEqual([false]);
+    await r.call("forge", "agent.btwInject", replay);
+    await r.call("forge", "agent.btwInject", replay);
+    expect(await messages("reconnect")).toEqual([["In `reconnect.rs`, compare the host's **epoch** before replaying:", false]]);
+    expect((await turns("reconnect", replay.btwId)).map((t) => t.sent)).toEqual([true]);
+
+    // kanban works: asides share a conversation, one answer at a time; a request in one steers it.
+    const first = await r.call<BtwStarted>("forge", "agent.btw", { agentId: "kanban", question: "Where is the store?", aside: true });
+    const second = await r.call<BtwStarted>("forge", "agent.btw", { agentId: "kanban", question: "Tell it to keep the lane order", aside: true });
+    expect([first.turn, second]).toEqual([0, { btwId: first.btwId, turn: 0, queued: true }]);
+    r.clock.advance(20_000);
+    expect((await turns("kanban", first.btwId)).map((t) => [t.question, t.status, t.sent])).toEqual([
+      ["Where is the store?", "complete", undefined],
+      ["Tell it to keep the lane order", "complete", true],
+    ]);
+    expect((await messages("kanban")).map(([text, steering]) => [String(text).startsWith("Keep the lane order."), steering])).toEqual([[true, true]]);
+    // studio-pc plays a tf-hostd before 0.10.3; by now it asks for its host key.
+    await r.call(null, "hosts.trustKey", { hostId: "studio-pc", fingerprint: r.state.status["studio-pc"]?.hostKey?.fingerprint });
+    r.clock.advance(2000);
+    await expect(r.call("studio-pc", "agent.btwInject", { agentId: "render", btwId: "x", turn: 0 })).rejects.toMatchObject({ code: "unknown_method" });
   });
 
   test("a steer is queued until the next step boundary, then lands as a steering row", async () => {
@@ -626,7 +661,7 @@ describe("demo: omp waits out a provider rate limit", () => {
     expect(wait).toMatchObject({ kind: "rateLimit", attempt: 1, maxAttempts: 10 });
     // 4:54 from when the demo opened (the clock has run 5 s since)
     expect((wait?.retryAt ?? 0) - r.clock.now()).toBeGreaterThan(280_000);
-    expect(q?.live.lastEventAt).toBeLessThan(r.clock.now() - 90_000);
+    expect(r.state.beats[agentKey("forge", "quota")]?.lastEventAt).toBeLessThan(r.clock.now() - 90_000);
     r.clock.advance(300_000);
     expect(r.state.agents[agentKey("forge", "quota")]?.omp?.retry).toBeUndefined();
   });
@@ -740,11 +775,16 @@ describe("demo: omp's ask forms (bridge 2.9.0)", () => {
     expect((await open()).ui?.media?.[0]).toMatch(/^data:image\/svg\+xml,/);
     await expect(reply(answer([], { finish: true }))).rejects.toMatchObject({ code: "invalid_params" });
     await reply(answer(["Rust"]));
+    // A text question says what its field takes; Back brings its text up again.
+    expect(needs()).toMatchObject({ kind: "input", options: [], step: { index: 1, input: { type: "textarea" } } });
+    await reply(answer([], { text: "Mail on sign-up" }));
+    await reply(answer([], { back: true }));
+    expect((await open()).ui).toMatchObject({ kind: "editor", initial: "Mail on sign-up" });
+    await reply(answer([], { text: "Mail on sign-up, push can wait" }));
     await reply(answer(["Email", "Push"]));
-    await reply(answer(["Postgres"]));
     expect(needs()?.step).toMatchObject({ index: 3, canFinish: true, answered: 3 });
     await reply(answer([], { skip: true }));
-    expect(needs()?.step).toMatchObject({ index: 4, answered: 3 });
+    expect(needs()?.step).toMatchObject({ index: 4, answered: 3, input: { type: "number" } });
     await reply(answer([], { back: true }));
     expect(needs()?.step).toMatchObject({ index: 3, answered: 3 });
     expect(needs()?.step?.choices).toBeUndefined();
@@ -755,7 +795,7 @@ describe("demo: omp's ask forms (bridge 2.9.0)", () => {
     expect(r.state.agents[key]?.column).toBe("running");
     const done = await open();
     expect(done.status).toBe("ok");
-    expect(done.view).toMatchObject({ type: "ask", questions: [{ answer: "Rust" }, { answer: "Email, Push" }, { answer: "Postgres" }, { answer: undefined }, { answer: undefined }] });
+    expect(done.view).toMatchObject({ type: "ask", questions: [{ answer: "Rust" }, { answer: "Mail on sign-up, push can wait" }, { answer: "Email, Push" }, { answer: undefined }, { answer: undefined }] });
     expect(done.ui).toBeUndefined();
   });
 
@@ -779,6 +819,28 @@ describe("demo: omp's ask forms (bridge 2.9.0)", () => {
 
     const done = askOf(await r.call<SessionSnapshot>("forge", "session.open", { agentId: "triage" }));
     expect(done.view).toMatchObject({ type: "ask", questions: [{ answer: "Fix" }, { answer: "Ignore" }, { answer: undefined }, { answer: undefined }, { answer: undefined }] });
+  });
+
+  test("2.13.0: a card's note goes with whatever it gets, counts like an answer, comes back with Undo and shows in the ask's row", async () => {
+    const r = rig();
+    r.clock.advance(2000);
+    const key = agentKey("forge", "triage");
+    const step = () => r.state.agents[key]?.needs?.step;
+    const reply = (a: Answer) => r.call("forge", "agent.answer", { agentId: "triage", requestId: r.state.agents[key]?.needs?.requestId, answer: a });
+
+    expect(step()).toMatchObject({ canNote: true, canFinish: false });
+    await reply(answer([], { skip: true, note: "ask ana first" }));
+    expect(step()).toMatchObject({ index: 1, canFinish: true, answered: 1 });
+    await reply(answer([], { back: true, note: "from the 20.04 one" }));
+    expect(step()).toMatchObject({ index: 0, note: "ask ana first" });
+    await reply(answer(["Fix"]));
+    expect(step()).toMatchObject({ index: 1, note: "from the 20.04 one", answered: 2 });
+    await reply(answer(["Ignore"], { note: "" }));
+    await reply(answer([], { finish: true, note: "renews itself since May" }));
+    r.clock.advance(300);
+
+    const { view } = askOf(await r.call<SessionSnapshot>("forge", "session.open", { agentId: "triage" }));
+    expect(view?.type === "ask" && view.questions.map((q) => q.notes)).toEqual([[{ option: "Fix", text: "ask ana first" }], undefined, [{ option: "Skip", text: "renews itself since May" }], undefined, undefined]);
   });
 });
 

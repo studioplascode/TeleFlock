@@ -5,7 +5,8 @@ import type { ClientSettingsKind } from "./ClientSettingsKind";
 /**
  * `host.clientSettingsPut`: this device's changes, merged setting by setting. Saved or refused as a
  * whole: `gone` as for `host.clientSettings`, `exists` for a put without `id` while a set is saved
- * (the app asks the user first), `too_large` past what a host keeps.
+ * (the app asks the user first, or joins a `shared` one), `conflict` when the set isn't at `if_rev`,
+ * `too_large` past what a host keeps.
  */
 export type ClientSettingsPutParams = { kind: ClientSettingsKind, 
 /**
@@ -18,6 +19,15 @@ id?: string,
  */
 since?: number, 
 /**
+ * The revision these changes were made of: a device that puts its settings together with the
+ * set's sends the outcome only into the set it has read. Hosts ≥ 0.10.3.
+ */
+ifRev?: number, 
+/**
  * This device's name, kept with each change.
  */
-device: string, entries: { [key in string]: ClientSettingChange }, };
+device: string, 
+/**
+ * As in [`ClientSettingsParams::device_id`].
+ */
+deviceId?: string, entries: { [key in string]: ClientSettingChange }, };

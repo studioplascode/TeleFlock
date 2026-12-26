@@ -1,8 +1,8 @@
 {
   "$comment": "The omp version TeleFlock was last reviewed against: scripts/omp-watch.ts reports omp's changes since it (docs/research/omp-watch.md). Move it with `bun scripts/omp-watch.ts --mark-reviewed [<version>]` once TeleFlock has matched what it wants of a release.",
-  "version": "19.7.1",
-  "reviewedAt": "2026-12-17",
-  "teleflock": "0.10.0",
+  "version": "19.8.14",
+  "reviewedAt": "2026-12-25",
+  "teleflock": "0.10.3",
   "history": [
     {
       "version": "19.0.1",
@@ -29,6 +29,11 @@
       "version": "19.7.1",
       "reviewedAt": "2026-12-17",
       "teleflock": "0.10.0"
+    },
+    {
+      "version": "19.8.14",
+      "reviewedAt": "2026-12-25",
+      "teleflock": "0.10.3"
     }
   ]
 }

@@ -1,41 +1,23 @@
 import { useEffect, useMemo, useRef } from "react";
-import { type AgentView, useColumnKeys, useCore, useHosts, useUi } from "@/core";
-import { isChat } from "@/core/chats";
+import { useColumnKeys, useHosts, useUi } from "@/core";
 import { cn, useMediaQuery, useMinWidth } from "@/design";
 import { WhileAwayToast } from "@/features/activity/WhileAwayToast";
-import { BentoStrip, FirstStepsTile, HostsTile, LiveTerminalTile, StatsTile } from "./BentoRow";
-import { BoardToolbar, useRepoNames } from "./BoardToolbar";
+import { BentoStrip, FirstStepsTile, HostsTile, StatsTile } from "./BentoRow";
+import { BoardToolbar } from "./BoardToolbar";
 import { useBoard } from "./boardStore";
 import { useFirstStepsView } from "./firstSteps";
+import { useHeldLanes } from "./held";
 import { Kanban, type LaneKeys, arrangementOf } from "./Kanban";
 import { LANES } from "./lanes";
-import { RepoBoard, useChatsInView } from "./RepoBoard";
+import { NextUpTile } from "./nextUp/NextUpCard";
+import { RepoBoard, useRepoGroups } from "./RepoBoard";
 import { BoardNotices } from "./Notices";
 import { useBoardKeys } from "./useBoardKeys";
 import { useBoardCommands } from "./useBoardCommands";
 import { SelectionBar } from "./SelectionBar";
 
-const COLUMN_RANK = { needs: 0, running: 1, review: 2, done: 3 } as const;
-
-/** Keyboard order for group-by-repo: repos alphabetically, then the chats (`chats`), each needs → running → review → done. */
-function useRepoOrder(repos: string[], chats: boolean, hostId: string, q: string): string[][] {
-  const joined = useCore((s) => {
-    const needle = q.trim().toLowerCase();
-    const group = (pick: (a: AgentView) => boolean) =>
-      Object.values(s.agents)
-        .filter(
-          (a) =>
-            pick(a) &&
-            (hostId === "all" || a.hostId === hostId) &&
-            (!needle || `${a.name} ${a.title} ${a.branch ?? ""}`.toLowerCase().includes(needle)),
-        )
-        .sort((a, b) => COLUMN_RANK[a.column] - COLUMN_RANK[b.column])
-        .map((a) => a.key)
-        .join(" ");
-    return [...repos.map((r) => group((a) => a.repo === r)), ...(chats ? [group(isChat)] : [])].join("\n");
-  });
-  return useMemo(() => (joined ? joined.split("\n").map((g) => (g ? g.split(" ") : [])) : []), [joined]);
-}
+/** No lanes to group while the board shows the status lanes. */
+const UNGROUPED: LaneKeys = { needs: [], running: [], review: [], done: [] };
 
 /** Desktop home: bento summary row (one strip on short windows) above the four-lane kanban. */
 export function BoardView() {
@@ -48,38 +30,39 @@ export function BoardView() {
   const searchRef = useRef<HTMLInputElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const roomy = useMinWidth(rootRef, 1130);
+  // Three equal tiles still fit in less.
+  const three = useMinWidth(rootRef, 900);
   // Beside an open split the board gets narrow: the bento row steps aside so the lanes keep their height.
   const bento = useMinWidth(rootRef, 760);
   // Short windows (the `short:` variant: ≤ 820 px tall, e.g. 1280×720) get the same facts in one ~72 px strip.
   const short = useMediaQuery("(min-width: 768px) and (max-height: 820px)");
   const firstSteps = useFirstStepsView();
+  const nextUp = roomy || (three && !firstSteps);
 
   const filter = { hostId, repo: repo ?? undefined, q: q.trim() || undefined, sort };
   const running = useColumnKeys("running", filter);
   const needs = useColumnKeys("needs", filter);
   const review = useColumnKeys("review", filter);
   const done = useColumnKeys("done", filter);
-  const lanes = useMemo<LaneKeys>(() => ({ running, needs, review, done }), [running, needs, review, done]);
+  const lanes = useHeldLanes(useMemo<LaneKeys>(() => ({ running, needs, review, done }), [running, needs, review, done]));
 
-  const repos = useRepoNames(hostId);
-  const shownRepos = repo ? repos.filter((r) => r === repo) : repos;
-  // chats have no repository: Repo grouping shows them in one Chats column (none while a repo is picked)
-  const chats = useChatsInView(hostId) && !repo;
-  const repoOrder = useRepoOrder(shownRepos, chats, hostId, q);
-  const statusOrder = useMemo(() => LANES.map((l) => lanes[l.column]), [lanes]);
-  const groups = groupBy === "repo" ? repoOrder : statusOrder;
-  useBoardKeys(groups, searchRef);
+  const byRepo = useRepoGroups(groupBy === "repo" ? lanes : UNGROUPED);
+  // the keyboard's columns, as drawn
+  const order = useMemo(
+    () => (groupBy === "repo" ? byRepo.map((g) => LANES.flatMap((l) => g.lanes[l.column])) : LANES.map((l) => lanes[l.column])),
+    [groupBy, byRepo, lanes],
+  );
+  useBoardKeys(order, searchRef);
   useBoardCommands(review, searchRef);
   // Shift-click ranges follow what's on screen
-  useEffect(() => useBoard.getState().setOrder(groups.flat()), [groups]);
+  useEffect(() => useBoard.getState().setOrder(order.flat()), [order]);
   useEffect(() => () => useBoard.getState().clearPicked(), []);
 
   return (
     <div ref={rootRef} className="relative flex h-full min-h-0 flex-col gap-3 p-4 [--bento-h:212px] short:gap-2.5 short:p-3">
       <BoardToolbar searchRef={searchRef} />
       <BoardNotices />
-      {bento && short && <BentoStrip firstSteps={firstSteps} live={roomy} />}
-      {/* Under ~1130px of board the live terminal tile steps aside (unmounted). */}
+      {bento && short && <BentoStrip firstSteps={firstSteps} next={nextUp} />}
       {bento && !short && (
         // minmax(0,…): a long line must never push a tile wider than its share.
         <div
@@ -91,17 +74,19 @@ export function BoardView() {
                 : "grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1.1fr)]"
               : roomy
                 ? "grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)_minmax(0,1.7fr)] min-[2400px]:grid-cols-[minmax(0,440px)_minmax(0,520px)_minmax(0,1fr)]"
-                : "grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]",
+                : nextUp
+                  ? "grid-cols-3"
+                  : "grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)]",
           )}
         >
           {firstSteps && <FirstStepsTile view={firstSteps} />}
           <StatsTile />
           <HostsTile />
-          {roomy && <LiveTerminalTile />}
+          {nextUp && <NextUpTile />}
         </div>
       )}
       {groupBy === "repo" ? (
-        <RepoBoard repos={shownRepos} chats={chats} filter={{ hostId, q, sort }} selectedKey={selectedKey} arrangement={arrangementOf(lanes)} />
+        <RepoBoard groups={byRepo} selectedKey={selectedKey} arrangement={arrangementOf(lanes)} />
       ) : (
         <Kanban lanes={lanes} selectedKey={selectedKey} />
       )}

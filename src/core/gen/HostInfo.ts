@@ -138,7 +138,8 @@ mcpSignIns?: Array<McpSignIn>,
 agentNotes?: boolean, 
 /**
  * The settings of the user's apps this host keeps (§3.50, hosts ≥ 0.10.2): the set of each
- * kind of device and its revision, so apps that share one fetch a change at once
- * (`host.clientSettings`). Absent from older daemons, so apps can't save settings there.
+ * kind of device, the one all of them share (≥ 0.10.3) and their revisions, so apps that
+ * share one fetch a change at once (`host.clientSettings`). Absent from older daemons, so
+ * apps can't save settings there.
  */
 clientSettings?: ClientSettingsInfo, };

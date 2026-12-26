@@ -19,11 +19,13 @@ import {
   spring,
   StatusOrb,
   StatusPill,
-  Textarea,
   Tooltip,
   tween,
+  useDialogFocus,
   useIsMobile,
 } from "@/design";
+import { DictatedField, useFieldText } from "@/features/dictation/DictatedField";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
 import { HostBadge } from "@/features/hosts/HostBadge";
 import { errorText, hostCall, usePending } from "../api";
 import { SessionCtx } from "../context";
@@ -34,9 +36,9 @@ import type { MessageSource } from "../transcript/messageMarkdown";
 import { ircThreadKey, isRailTool, ItemRow } from "../transcript/rows";
 import { type MessageSteps, SESSION_STEPS, type StepNames, TRANSCRIPT_MAX_WIDTH, TranscriptLog } from "../transcript/Transcript";
 import { SubagentMeters } from "./SubagentMeters";
-import { mergeSnapshot, type Snapshot } from "./snapshot";
+import { mergeSnapshot, type Snapshot, wholeTask } from "./snapshot";
 import { groupSubagents, type SubagentNode, treeOrder } from "./grouping";
-import { RollupText, SUB_LABEL, SUB_STATUS } from "./Subagents";
+import { RollupText, SUB_LABEL, SUB_STATUS, SubagentActivity } from "./Subagents";
 import { SubagentRetry } from "../resume/SubagentRetry";
 
 /** How often a running subagent's transcript is re-fetched while the viewer is open and visible. */
@@ -68,7 +70,8 @@ export function SubagentViewer({ agentKey }: { agentKey: string }) {
   const index = openId == null ? -1 : order.findIndex((s) => s.id === openId);
   const sub = order[index];
   const panel = useRef<HTMLDivElement>(null);
-  const opener = useRef<HTMLElement | null>(null);
+  // The panel has it, not its composer: that would swallow `[` / `]`.
+  const focus = useDialogFocus(sub != null);
   const prev = order[index - 1];
   const next = order[index + 1];
   const show = (id: string) => useSessionUi.getState().openSubagent(agentKey, id);
@@ -102,18 +105,7 @@ export function SubagentViewer({ agentKey }: { agentKey: string }) {
             <RadixDialog.Content
               asChild
               forceMount
-              // Focus the panel itself: the composer would pop the phone keyboard and swallow `[` / `]`.
-              onOpenAutoFocus={(e) => {
-                e.preventDefault();
-                opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                panel.current?.focus({ preventScroll: true });
-              }}
-              // No Radix trigger to return to: give focus back to whatever opened the viewer (a subagent card).
-              onCloseAutoFocus={(e) => {
-                e.preventDefault();
-                if (opener.current?.isConnected) opener.current.focus({ preventScroll: true });
-                opener.current = null;
-              }}
+              {...focus}
               // Esc in a composer holding a draft leaves the field instead of closing (and losing the draft).
               onEscapeKeyDown={(e) => {
                 const el = document.activeElement;
@@ -127,6 +119,7 @@ export function SubagentViewer({ agentKey }: { agentKey: string }) {
               <motion.div
                 ref={panel}
                 tabIndex={-1}
+                data-viewer=""
                 data-status={SUB_STATUS[sub.status]}
                 // F5 / Alt+R in here retry this subagent, as omp's F5 does in its view (`resume/useResumeKeys`)
                 data-subagent-of={agentKey}
@@ -198,6 +191,7 @@ function SubagentPanel({ agentKey, sub, node, mobile, position, onPrev, onNext, 
       <Header
         hostId={hostId}
         sub={sub}
+        task={sub.description && wholeTask(sub.description, snap)}
         node={node}
         mobile={mobile}
         position={position}
@@ -255,6 +249,8 @@ interface HeaderProps {
   /** The parent agent's host. */
   hostId: string;
   sub: Subagent;
+  /** Its assignment, whole once the transcript is there. */
+  task?: string;
   node?: SubagentNode;
   mobile: boolean;
   position: PanelProps["position"];
@@ -268,7 +264,7 @@ interface HeaderProps {
   extra?: ReactNode;
 }
 
-function Header({ hostId, sub, node, mobile, position, onPrev, onNext, onShow, acting, blocked, onAct, extra }: HeaderProps) {
+function Header({ hostId, sub, task, node, mobile, position, onPrev, onNext, onShow, acting, blocked, onAct, extra }: HeaderProps) {
   const running = sub.status === "running";
   const status = SUB_STATUS[sub.status];
   const activity = running ? "busy" : "silent";
@@ -340,7 +336,7 @@ function Header({ hostId, sub, node, mobile, position, onPrev, onNext, onShow, a
       </div>
       {node && <Lineage node={node} onShow={onShow} />}
       <RadixDialog.Description className="sr-only">Transcript and controls of the subagent {sub.name}</RadixDialog.Description>
-      {sub.description && <Description key={sub.description} text={sub.description} />}
+      {task && <Description key={sub.description} text={task} />}
       <div className={cn("flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-mute", mobile ? "mt-2" : "mt-3")}>
         <HostBadge hostId={hostId} className="max-w-[14rem]" />
         {sub.model && <span className="max-w-full truncate rounded-full bg-ink/[0.05] px-2 py-0.5 font-mono text-[11px] text-ink-2 shadow-hairline">{sub.model}</span>}
@@ -406,7 +402,7 @@ function Description({ text }: { text: string }) {
     const ro = new ResizeObserver(check);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [expanded]);
+  }, [expanded, text]);
   return (
     <div className="mt-1.5 flex items-end gap-2">
       <p ref={ref} className={cn("min-w-0 flex-1 text-[13px] leading-[1.45] whitespace-pre-wrap text-ink-2", expanded ? "max-h-[30dvh] overflow-y-auto" : "line-clamp-2")}>
@@ -543,7 +539,7 @@ function WorkingFooter({ sub }: { sub: Subagent }) {
         <span className="tf-loop absolute inset-0 animate-breathe rounded-full bg-accent/25 [--tf-breath:2.8s]" />
         <StatusOrb status="running" activity="calm" size={8} label={null} />
       </span>
-      <Shimmer className="min-w-0 truncate">{sub.line ? sub.line : "Working…"}</Shimmer>
+      <SubagentActivity sub={sub} className="min-w-0 truncate" />
       {sub.startedAt != null && <Elapsed since={sub.startedAt} className="shrink-0 text-mute-2 tabular" />}
     </motion.div>
   );
@@ -557,8 +553,10 @@ function SteerComposer({ agentKey, sub, mobile, blocked, onSent }: { agentKey: s
   const [text, setText] = useDraft(key);
   const [sending, run] = usePending();
   const [sent, setSent] = useState(0);
+  const words = useFieldText(key);
   const running = sub.status === "running";
-  const hasText = text.trim().length > 0;
+  const ready = text.trim().length > 0 || words.voice !== null;
+  const busy = sending || words.held !== undefined;
 
   useEffect(() => {
     if (!sent) return;
@@ -566,16 +564,21 @@ function SteerComposer({ agentKey, sub, mobile, blocked, onSent }: { agentKey: s
     return () => clearTimeout(t);
   }, [sent]);
 
-  const send = async () => {
+  const send = async (text = "") => {
     const message = text.trim();
-    if (!message || sending || blocked) return;
+    if (!message) return;
+    const lesson = lessonFor(key, message);
     const res = await run(hostCall(hostId, "agent.subagent", { agentId, subagentId: sub.id, action: "chat", message }, { failure: `Couldn't message ${sub.name}` }));
     if (!res.ok) return;
+    lesson();
     // Only what was sent: anything typed while sending stays in the draft.
     const cur = drafts.get(key);
     drafts.set(key, cur.startsWith(text) ? cur.slice(text.length).trimStart() : cur);
     setSent(Date.now());
     onSent();
+  };
+  const submit = () => {
+    if (ready && !sending && !blocked) words.take("send", (text) => void send(text));
   };
 
   const status = blocked ? (
@@ -611,18 +614,24 @@ function SteerComposer({ agentKey, sub, mobile, blocked, onSent }: { agentKey: s
 
   return (
     <div className={cn("shrink-0", mobile ? "px-2.5 pt-2 pb-[max(10px,env(safe-area-inset-bottom))]" : "px-6 pt-2 pb-5 [@media(max-height:720px)]:pb-3")}>
-      {/* a label: a tap anywhere on the box's padding focuses the one-line field, a touch target taller than the text itself (the buttons inside keep their own taps) */}
-      <label className="mx-auto block w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}>
-        <Textarea
+      <div className="mx-auto w-full" style={{ maxWidth: TRANSCRIPT_MAX_WIDTH }}>
+        <DictatedField
+          multiline
+          ref={words.field}
+          onVoice={words.onVoice}
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          setValue={setText}
+          target={{ hostId, agentId, subagentId: sub.id }}
+          draftKey={key}
+          say={running ? "Say how to steer it…" : "Say what you want done…"}
+          mobile={mobile}
           onKeyDown={(e) => {
             if (e.key !== "Enter" || e.nativeEvent.isComposing) return;
             // Desktop: Enter sends, Shift+Enter is a newline. Phone (like the session composer): Enter is a
             // newline and the button sends, or Ctrl/Meta+Enter from a hardware keyboard.
             if (mobile ? e.ctrlKey || e.metaKey : !e.shiftKey) {
               e.preventDefault();
-              void send();
+              submit();
             }
           }}
           placeholder={blocked ? "Messaging is unavailable" : running ? `Steer ${sub.name}…` : `Message ${sub.name}…`}
@@ -640,16 +649,16 @@ function SteerComposer({ agentKey, sub, mobile, blocked, onSent }: { agentKey: s
                   label={`${running ? "Steer" : "Send"}${mobile ? "" : " (Enter)"}`}
                   size={mobile ? "lg" : "sm"}
                   variant="primary"
-                  onClick={() => void send()}
-                  disabled={!hasText || sending || !!blocked}
+                  onClick={submit}
+                  disabled={!ready || busy || !!blocked}
                 >
-                  {sending ? <Spinner size={14} /> : running ? <CornerDownRight /> : <ArrowUp />}
+                  {busy ? <Spinner size={14} /> : running ? <CornerDownRight /> : <ArrowUp />}
                 </IconButton>
               </span>
             </>
           }
         />
-      </label>
+      </div>
     </div>
   );
 }

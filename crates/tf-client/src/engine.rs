@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tf_proto::{
-    Answer, ApiError, AppCapabilities, AppEvent, AppInfo, AppMethod, ConnPhase, ConnStatus, Delivery, Empty,
+    Answer, ApiError, AppCapabilities, AppEvent, AppInfo, AppMethod, ConnPhase, ConnStatus, Delivery, DeviceKind, Empty,
     HostKind, HostMethod, HostPreference, HostPreferenceValue, HostProfile, HostSaveParams, HostSecrets, HostState, HostStatusEntry, HostsListResult,
     NeedsKind, NeedsYou, Notification, NotifyKind, Presence, PresenceState, Settings, SshAuth, StatePatch, TunnelListResult, UiPresence,
     WslDistrosResult,
@@ -24,7 +24,7 @@ use crate::deploy::{Artifacts, HOSTD_VERSION};
 use crate::forward::{self, Forwards};
 use crate::lifecycle::{Change, Hold, Lifecycle};
 use crate::link::{Link, host_request_timeout, timeout_for};
-use crate::platform::{BadgeState, NotifyStyle, Platform};
+use crate::platform::{BadgeState, NotifyStyle, Platform, SystemPresence};
 use crate::presence;
 use crate::recording::{self, Recordings};
 use crate::secrets::{self, SecretStore};
@@ -62,6 +62,12 @@ const SESSION_CACHE_EVERY: Duration = Duration::from_secs(15);
 /// Coming back leaves a link alone that the host spoke on this recently: the ping loop watches it
 /// anyway, and a live link hears a pong every `PING_EVERY` (15 s).
 const FRESH: Duration = Duration::from_secs(20);
+/// What was read here is told to a host again when it connects, this long: it sends nothing older
+/// to an app that comes back.
+const READ_KEPT: tf_proto::Millis = 24 * 3_600_000;
+/// Questions reach a device together: all that waited until it was back, several that went unseen for
+/// as long. One rings, and those that come within this long of it don't.
+const ONE_RING: tf_proto::Millis = 10_000;
 /// A quiet link gets this long to answer: a busy WSL VM is slow, not gone, and so is a phone on
 /// poor reception or one just handed from Wi-Fi to cellular, where TCP takes seconds to get a lost
 /// packet through. Closing such a link costs a whole new sign-in over the same bad connection.
@@ -133,6 +139,8 @@ pub(crate) struct Inner {
     presence: Mutex<PresenceInputs>,
     /// One presence refresh at a time, in the order read ([`presence::Refresh`]).
     presence_turns: presence::Refresh,
+    /// When a question last rang here ([`Inner::rings`]).
+    rang_at: Mutex<tf_proto::Millis>,
     /// Host-to-host forwarding: saved rules, offers, relayed streams (`forward.rs`).
     pub forwards: Forwards,
     /// Session recordings of this device (`recording/`).
@@ -189,6 +197,7 @@ impl SessionHost for EngineHost {
             session_id: omp.and_then(|o| o.session_id.clone()),
             live: v.live && omp.is_some_and(|o| o.link == tf_proto::LinkState::Live),
             finished: v.live && agent.is_some_and(turn_ended),
+            last_row: agent.filter(|_| v.live).and_then(|a| a.live.last_row.clone()),
         }
     }
 }
@@ -444,48 +453,96 @@ impl Inner {
     /// mute and quiet hours. A host that routes by presence says whether this device alerts
     /// (`alert: false`: another device is in use; it may escalate here later, `notifyAlert`); a
     /// device that does not share its presence alerts for everything, like older apps. While
-    /// TeleFlock is in front of the user the OS gets nothing and the UI alerts instead (`in_app`). A
-    /// notification this app already has, sent again with new text (the host merged a newer
-    /// version of a presented document into it) or because it waits for the user now, changes in
-    /// place without alerting again.
-    pub fn on_notify(&self, rt: &HostRt, mut n: Notification, alert: Option<bool>) {
+    /// TeleFlock is in front of the user the OS gets nothing and the UI alerts instead (`in_app`).
+    pub fn on_notify(&self, rt: &HostRt, n: Notification, alert: Option<bool>) {
+        let alert = alert.filter(|_| presence::sharing(&self.settings()));
+        self.take_in(rt, n, alert, false);
+    }
+
+    /// The host tells an app that connected what it may have missed: listed, without an alert on
+    /// any device. One that waits for the user and alerted nobody follows as `notifyAlert`.
+    pub fn on_missed(&self, rt: &HostRt, n: Notification) {
+        self.take_in(rt, n, Some(false), true);
+    }
+
+    /// Lists `n`, alerts for it unless `alert` is `false`, and remembers it. One this app already
+    /// has comes again after a reconnect, which changes nothing, or with a new text (the host merged
+    /// a newer version of a presented document into it, or it waits for the user now): that
+    /// changes in place without alerting again.
+    fn take_in(&self, rt: &HostRt, mut n: Notification, alert: Option<bool>, missed: bool) {
         // Hosts before 0.10.2 report an agent that is silent while it works: nobody has to know.
         if n.kind == NotifyKind::Quiet {
             return;
         }
         // A browser request on a core without the browser: Deny only, in the OS and in the app.
         crate::browser::notification_for_device(self, &rt.id, &mut n);
-        if rt.update_notification(&n) {
-            self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n, alert: Some(false), in_app: None });
+        if let Some(changed) = rt.update_notification(&n) {
+            if changed {
+                self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n, alert: Some(false), in_app: None });
+            }
             return;
         }
-        let alert = alert.filter(|_| presence::sharing(&self.settings()));
-        let (style, in_app) = if alert == Some(false) { (None, None) } else { self.route_here(rt, &n) };
-        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n.clone(), alert, in_app });
+        let (mut style, in_app) = if alert == Some(false) { (None, None) } else { self.route_here(rt, &n) };
+        // Live ones come to a phone together, too: a restarted tf-hostd announces every open question
+        // again.
+        if let Some(s) = &mut style
+            && n.waits_for_user()
+            && presence::device_kind(&self.settings(), &self.cfg.platform_name) == DeviceKind::Phone
+        {
+            s.sound &= self.rings();
+        }
         // tf-hostd publishes the state carrying the request before notifying about it.
         let seen = n.kind == NotifyKind::Needs && request_pending(rt, &n) == Some(true);
-        rt.remember_notification(Tracked { n: n.clone(), posted: style.is_some(), seen, read: false, resolved: false });
+        let secret = pending_needs(rt, &n, takes_secret);
+        let read = rt.take_read_early(&n.id);
+        let (posted, alerted) = (style.is_some(), style.is_some() || in_app.is_some());
+        // Before the UI hears of it: a page that subscribes meanwhile gets it with the replay.
+        rt.remember_notification(Tracked { n: n.clone(), posted, alerted, missed, seen, secret, read, resolved: false });
+        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: n.clone(), alert, in_app });
+        if read {
+            self.send(AppEvent::NotifyDone { host_id: rt.id.clone(), ids: vec![n.id.clone()], resolved: false });
+        }
         if let Some(style) = style {
             let profile = self.profile(&rt.id);
             self.platform.notify(profile.as_ref(), &n, style);
         }
     }
 
-    /// The host escalated notification `id` here: nobody saw it on the device in use. Posted now
-    /// (unless it was read, resolved or posted meanwhile, or TeleFlock is in front of the user),
-    /// and the UI alerts for it.
+    /// The host picked this device to alert for notification `id` after all: nobody saw it on the
+    /// device in use, or no app was connected when it came. Posted now (unless it was read or
+    /// resolved meanwhile, this device alerted for it before, or TeleFlock is in front of the user),
+    /// and the UI alerts for it. Of several that come together only the first, which the host sends
+    /// for the one that waits longest, makes a sound and alerts in the UI.
     pub fn on_notify_alert(&self, rt: &HostRt, id: &str) {
         let Some(t) = rt.find_notification(id) else { return };
-        if t.read || t.resolved || t.posted {
+        if t.read || t.resolved || t.alerted {
             return;
         }
         let (style, in_app) = self.route_here(rt, &t.n);
-        if let Some(style) = style {
-            rt.mark_posted(id);
-            let profile = self.profile(&rt.id);
-            self.platform.notify(profile.as_ref(), &t.n, style);
+        let wanted = self.wanted_here(&self.settings(), rt, &t.n);
+        if wanted {
+            rt.mark_alerted(id, style.is_some());
         }
-        self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: t.n, alert: Some(true), in_app });
+        let rings = !wanted || self.rings();
+        if let Some(style) = style {
+            let profile = self.profile(&rt.id);
+            self.platform.notify(profile.as_ref(), &t.n, NotifyStyle { sound: style.sound && rings, ..style });
+        }
+        if rings {
+            self.send(AppEvent::Notify { host_id: rt.id.clone(), notification: t.n, alert: Some(true), in_app });
+        }
+    }
+
+    /// Whether a question that reaches the user now makes a sound: not within [`ONE_RING`] of one
+    /// that did. By the wall clock: a phone's monotonic one stands still while it sleeps.
+    fn rings(&self) -> bool {
+        let mut rang_at = self.rang_at.lock().unwrap();
+        let now = now_ms();
+        if (0..ONE_RING).contains(&(now - *rang_at)) {
+            return false;
+        }
+        *rang_at = now;
+        true
     }
 
     /// Read on another device (`notifyDone`): read here too, like a read in this app, without
@@ -520,11 +577,16 @@ impl Inner {
             return None;
         }
         let settings = self.settings();
-        if !n.wanted(&alert_kinds(&settings, &self.cfg.platform_name)) || is_muted(&settings, &rt.id, &n.agent_id) {
+        if !self.wanted_here(&settings, rt, n) {
             return None;
         }
         let quiet = in_quiet_hours(&settings, local_minutes_now());
         Some(NotifyStyle { sound: settings.notify_sound && !quiet, silent: quiet, reply: reply_allowed(rt, n) })
+    }
+
+    /// This device alerts for what `n` is about, and its agent isn't muted.
+    fn wanted_here(&self, settings: &Settings, rt: &HostRt, n: &Notification) -> bool {
+        n.wanted(&alert_kinds(settings, &self.cfg.platform_name)) && !is_muted(settings, &rt.id, &n.agent_id)
     }
 
     /// Needs-you notifications whose request left host state (answered anywhere, cancelled,
@@ -570,13 +632,28 @@ impl Inner {
     /// The user dismissed the OS notification: it is gone there, and read in the app.
     pub fn os_dismissed(&self, rt: &HostRt, notification_id: &str) {
         let mut done = Settled::default();
-        if let Some(t) = rt.view.lock().unwrap().notifications.iter_mut().find(|t| t.n.id == notification_id) {
-            t.posted = false;
-            done.settle(t, false, false);
+        let known = {
+            let mut v = rt.view.lock().unwrap();
+            let t = v.notifications.iter_mut().find(|t| t.n.id == notification_id);
+            t.map(|t| {
+                (t.posted, t.missed) = (false, false);
+                done.settle(t, false, false);
+            })
+            .is_some()
+        };
+        if !known {
+            return self.read_early(rt, notification_id);
         }
         let ids = done.ids.clone();
         self.finish(rt, done, false);
         tell_read(rt, ids);
+    }
+
+    /// The user dealt in the OS with a notification this process hasn't heard of: an earlier one
+    /// posted it. It is read, for the host too, and in the app once the host sends it.
+    fn read_early(&self, rt: &HostRt, notification_id: &str) {
+        rt.view.lock().unwrap().read_early.push(notification_id.to_string());
+        tell_read(rt, vec![notification_id.to_string()]);
     }
 
     // ───────────────────────────── presence ─────────────────────────────
@@ -641,10 +718,15 @@ impl Inner {
         }
     }
 
-    /// A link to a host that routes by presence came up: it learns this device's presence.
-    pub fn presence_link_up(self: &Arc<Self>, link: &Arc<Link>) {
+    /// A link to a host that routes by presence came up: it learns what was read here meanwhile,
+    /// then this device's presence, which makes it alert for what nobody heard of.
+    pub fn presence_link_up(self: &Arc<Self>, rt: &HostRt, link: &Arc<Link>) {
         if !link.features.presence {
             return;
+        }
+        let read = rt.read_here(now_ms() - READ_KEPT);
+        if !read.is_empty() {
+            let _ = link.notify_read(read);
         }
         let (me, link) = (self.clone(), link.clone());
         tokio::spawn(async move {
@@ -733,15 +815,16 @@ impl Settled {
         }
         t.read = true;
         t.resolved |= resolved;
-        if retract && t.posted {
-            t.posted = false;
+        if retract && (t.posted || t.missed) {
+            (t.posted, t.missed) = (false, false);
             self.retract.push(t.n.clone());
         }
     }
 }
 
 /// Tells a host that routes by presence which of its notifications this device read: it stops
-/// escalating them and retracts them on its other devices.
+/// escalating them and retracts them on its other devices. One that isn't connected hears of it with
+/// the next link ([`Inner::presence_link_up`]).
 fn tell_read(rt: &HostRt, ids: Vec<String>) {
     if ids.is_empty() {
         return;
@@ -807,24 +890,37 @@ fn request_pending(rt: &HostRt, n: &Notification) -> Option<bool> {
 /// Free text can answer this notification's pending request (else replies become prompts).
 fn reply_allowed(rt: &HostRt, n: &Notification) -> bool {
     match n.kind {
+        // The host's own (herdr is down) has nobody who reads one.
+        _ if n.agent_id.is_empty() => false,
         NotifyKind::Finished | NotifyKind::Error | NotifyKind::Presented => true,
         NotifyKind::Info | NotifyKind::Quiet => false,
-        NotifyKind::Needs => pending_needs(rt, n).is_some_and(|needs| text_answerable(&needs)),
+        NotifyKind::Needs => pending_needs(rt, n, text_answerable),
     }
 }
 
-/// The agent's pending request, if it is still the one `n` asks about.
-fn pending_needs(rt: &HostRt, n: &Notification) -> Option<NeedsYou> {
+/// Whether the agent's pending request is still the one `n` asks about, and `is` holds for it.
+fn pending_needs(rt: &HostRt, n: &Notification, is: impl FnOnce(&NeedsYou) -> bool) -> bool {
     let v = rt.view.lock().unwrap();
     v.state
         .as_ref()
         .and_then(|(_, s)| s.agents.iter().find(|a| a.id == n.agent_id))
-        .and_then(|a| a.needs.clone())
-        .filter(|needs| needs.request_id == n.request_id)
+        .and_then(|a| a.needs.as_ref())
+        .is_some_and(|needs| needs.request_id == n.request_id && is(needs))
 }
 
+/// Text typed into a notification can answer it. A form's number, date or address too: the app's
+/// own field takes any text for them, and omp asks once more when it isn't one.
 fn text_answerable(needs: &NeedsYou) -> bool {
-    needs.answerable && (needs.allow_other || needs.kind == NeedsKind::Input)
+    needs.answerable && (needs.allow_other || needs.kind == NeedsKind::Input) && !takes_secret(needs)
+}
+
+/// The answer is a secret the agent asks for, or the password of a form.
+fn takes_secret(needs: &NeedsYou) -> bool {
+    needs.secret.is_some() || needs.step.as_ref().and_then(|s| s.input.as_ref()).is_some_and(|i| i.kind == "password")
+}
+
+fn unknown_notification(id: &str) -> ApiError {
+    ApiError::new("not_found", format!("unknown notification `{id}`"))
 }
 
 fn stale_request() -> ApiError {
@@ -1037,6 +1133,7 @@ impl Engine {
             session_cache,
             presence: Mutex::new(PresenceInputs::default()),
             presence_turns: presence::Refresh::default(),
+            rang_at: Mutex::default(),
             forwards,
             recordings,
             browser,
@@ -1185,6 +1282,20 @@ impl Engine {
             if let Some((rev, state)) = &v.state {
                 out.push(AppEvent::HostSnapshot { host_id: p.id.clone(), rev: *rev, state: state.clone() });
             }
+            // A page that loads has no notifications, one that lost events may show read ones.
+            let (mut read, mut resolved) = (Vec::new(), Vec::new());
+            for t in &v.notifications {
+                match (t.read, t.resolved) {
+                    (false, _) => out.push(AppEvent::Notify { host_id: p.id.clone(), notification: t.n.clone(), alert: Some(false), in_app: None }),
+                    (true, false) => read.push(t.n.id.clone()),
+                    (true, true) => resolved.push(t.n.id.clone()),
+                }
+            }
+            for (ids, resolved) in [(read, false), (resolved, true)] {
+                if !ids.is_empty() {
+                    out.push(AppEvent::NotifyDone { host_id: p.id.clone(), ids, resolved });
+                }
+            }
         }
         out
     }
@@ -1195,7 +1306,8 @@ impl Engine {
     }
 
     /// Atomically: the current state as events (profiles, settings, tunnels, and per host its
-    /// status + latest snapshot, cached or live) plus a receiver for everything after it.
+    /// status + latest snapshot, cached or live, and its unread notifications) plus a receiver for
+    /// everything after it.
     /// On `RecvError::Lagged`, call again and resend the replay.
     pub fn subscribe_with_replay(&self) -> (Vec<AppEvent>, broadcast::Receiver<AppEvent>) {
         let _g = self.inner.emit_lock.lock().unwrap();
@@ -1306,17 +1418,41 @@ impl Engine {
             }
             log::info!("host {}: page closed; releasing {} terminal(s), {} session(s)", rt.id, terms.len(), open.len());
             self.inner.runtime.spawn(async move {
-                let calls = terms
-                    .into_iter()
-                    .map(|t| ("term.close", serde_json::json!({ "termId": t })))
-                    .chain(open.into_iter().map(|a| ("session.close", serde_json::json!({ "agentId": a }))));
-                for (method, params) in calls {
+                let close = async |method: &'static str, params: Value| {
                     if let Err(e) = link.request(method, params, timeout_for(method)).await {
                         log::debug!("{method} on page close: {}", e.message);
                     }
+                };
+                for agent in open {
+                    // The page that came after it may have it open again by now.
+                    if rt.sessions.is_closed(&agent) {
+                        close("session.close", serde_json::json!({ "agentId": agent })).await;
+                    }
+                }
+                for term in terms {
+                    close("term.close", serde_json::json!({ "termId": term })).await;
                 }
             });
         }
+    }
+
+    /// What the system says about its user, read as presence reads it: unknown when it does not
+    /// answer in time.
+    pub async fn system_presence(&self) -> SystemPresence {
+        presence::read_system(self.inner.platform.clone(), presence::SYSTEM_DEADLINE).await
+    }
+
+    /// What runs in this app core that ending the app would cut off, as the log names it: an
+    /// attached agent at work in the TeleFlock Browser, the browser in its own window, a
+    /// host-to-host forward's streams, a recording, a dictation, the download of a browser or of a
+    /// speech model. The desktop shell's unattended updates wait for it.
+    pub fn in_use(&self) -> Option<&'static str> {
+        let i = &self.inner;
+        crate::browser::in_use(&crate::browser::status(i), now_ms())
+            .or_else(|| forward::streaming(i).then_some("a forward between hosts with open streams"))
+            .or_else(|| i.recordings.at_work().then_some("a recording"))
+            .or_else(|| i.dictation.listening().then_some("a dictation"))
+            .or_else(|| i.dictation.downloading().then_some("the download of a speech model"))
     }
 
     /// Stops all host connections and flushes caches, then stops the TeleFlock Browser. A
@@ -1472,11 +1608,80 @@ impl Engine {
             .retryable()
     }
 
+    /// A tap on a notification, or its link (`teleflock://agent/<host>/<agent>?n=<id>`): opens what
+    /// it is about ([`open_event`]) and reads it. One this process hasn't heard of was posted by an
+    /// earlier one (Android keeps them after the app's process is gone): `agent_id`, the link's,
+    /// opens then.
+    pub fn open_notification(&self, host_id: &str, notification_id: &str, agent_id: Option<&str>) -> Result<(), ApiError> {
+        let rt = self.inner.host(host_id).ok_or_else(|| not_found_host(host_id))?;
+        let event = match (rt.find_notification(notification_id), agent_id) {
+            (Some(t), _) => open_event(host_id, &t.n),
+            (None, Some(agent)) => {
+                self.inner.read_early(&rt, notification_id);
+                AppEvent::OpenAgent { host_id: host_id.to_string(), agent_id: agent.to_string() }
+            }
+            (None, None) => return Err(unknown_notification(notification_id)),
+        };
+        self.inner.mark_read(&rt, |n| n.id == notification_id);
+        self.emit(event);
+        Ok(())
+    }
+
+    /// An answer or a reply given on a desktop's OS notification ([`notification_action`]). When it
+    /// doesn't reach the agent, another notification says so: the first one is gone from the
+    /// screen, and the user counts on the answer.
+    ///
+    /// [`notification_action`]: Self::notification_action
+    pub async fn toast_action(&self, host_id: &str, notification_id: &str, action_id: Option<&str>, reply: Option<String>) -> Result<(), ApiError> {
+        let result = self.notification_action(host_id, notification_id, action_id, reply.clone()).await;
+        if let Err(e) = &result {
+            self.not_sent(host_id, notification_id, reply, e);
+        }
+        result
+    }
+
+    /// Posts "Not sent to ana: ‹reason›", which opens the agent, whatever the notification settings
+    /// say: it is about what the user did just now. A typed reply goes on in the agent's composer
+    /// ([`AppEvent::KeepReply`]), unless it may be a secret: that is neither kept nor shown.
+    fn not_sent(&self, host_id: &str, notification_id: &str, reply: Option<String>, e: &ApiError) {
+        let i = &self.inner;
+        let Some(rt) = i.host(host_id) else { return };
+        // Unknown here: an earlier process posted it, maybe an app that took passwords this way.
+        let (agent_id, secret) = rt.find_notification(notification_id).map_or((String::new(), true), |t| (t.n.agent_id, t.secret));
+        let reply = reply.filter(|_| !secret && !agent_id.is_empty());
+        let agent = rt.view.lock().unwrap().state.as_ref().and_then(|(_, s)| s.agents.iter().find(|a| a.id == agent_id).map(|a| a.name.clone()));
+        let profile = i.profile(host_id);
+        let to = agent.or_else(|| profile.as_ref().map(|p| p.name.clone())).unwrap_or_else(|| host_id.to_string());
+        let body = match &reply {
+            Some(_) => "Your reply is in its composer.".to_string(),
+            None => e.hint.clone().unwrap_or_else(|| "Open the agent to answer there".into()),
+        };
+        let n = Notification {
+            id: rand_id("n_"),
+            at: now_ms(),
+            kind: NotifyKind::Error,
+            agent_id: agent_id.clone(),
+            title: format!("Not sent to {to}: {}", e.message),
+            body,
+            request_id: None,
+            actions: vec![],
+            waits: Some(true),
+        };
+        rt.remember_notification(Tracked { n: n.clone(), posted: true, alerted: true, missed: false, seen: false, secret: false, read: false, resolved: false });
+        i.send(AppEvent::Notify { host_id: host_id.to_string(), notification: n.clone(), alert: Some(false), in_app: None });
+        let settings = i.settings();
+        let sound = settings.notify_sound && !in_quiet_hours(&settings, local_minutes_now());
+        i.platform.notify(profile.as_ref(), &n, NotifyStyle { sound, silent: false, reply: false });
+        if let Some(text) = reply {
+            self.emit(AppEvent::KeepReply { host_id: host_id.to_string(), agent_id, text });
+        }
+    }
+
     /// Routes an OS notification interaction: an action with an answer → `agent.answer`;
     /// `reply` text → free-text answer when the request accepts it, else `agent.prompt`;
     /// anything else → `AppEvent::OpenAgent` (and the notification becomes read). Answers to a
     /// needs-you notification whose request was already handled fail with `stale`: they never
-    /// reach whatever the agent asks next.
+    /// reach whatever the agent asks next. A secret is typed in the app only.
     pub async fn notification_action(
         &self,
         host_id: &str,
@@ -1485,14 +1690,13 @@ impl Engine {
         reply: Option<String>,
     ) -> Result<(), ApiError> {
         let rt = self.inner.host(host_id).ok_or_else(|| not_found_host(host_id))?;
-        let unknown = || ApiError::new("not_found", format!("unknown notification `{notification_id}`"));
-        let n = rt.find_notification(notification_id).ok_or_else(unknown)?.n;
-        let open = || {
-            self.inner.mark_read(&rt, |x| x.id == n.id);
-            self.emit(open_event(host_id, &n));
-        };
+        let Tracked { n, secret, .. } = rt.find_notification(notification_id).ok_or_else(|| unknown_notification(notification_id))?;
 
         let reply = reply.filter(|t| !t.trim().is_empty());
+        // Apps before 0.10.3 offered a reply field for a form's password.
+        if secret && reply.is_some() {
+            return Err(ApiError::new("unsupported", "this question takes a secret").with_hint("Open the agent to type it there"));
+        }
         let answer = match (&reply, action_id) {
             (Some(_), _) => None,
             (None, Some(aid)) => {
@@ -1503,16 +1707,10 @@ impl Engine {
                     .ok_or_else(|| ApiError::new("not_found", format!("unknown action `{aid}`")))?;
                 match (&action.answer, &n.request_id) {
                     (Some(answer), Some(_)) => Some(answer.clone()),
-                    _ => {
-                        open();
-                        return Ok(());
-                    }
+                    _ => return self.open_notification(host_id, notification_id, None),
                 }
             }
-            (None, None) => {
-                open();
-                return Ok(());
-            }
+            (None, None) => return self.open_notification(host_id, notification_id, None),
         };
         // Answers and replies to a needs-you request must reach exactly that request.
         let guarded = n.kind == NotifyKind::Needs && n.request_id.is_some();
@@ -1539,11 +1737,11 @@ impl Engine {
                 serde_json::json!({ "agentId": n.agent_id, "requestId": n.request_id, "answer": answer }),
             ),
             (None, Some(text)) => match &n.request_id {
-                Some(req) if pending_needs(&rt, &n).is_some_and(|needs| text_answerable(&needs)) => (
+                Some(req) if pending_needs(&rt, &n, text_answerable) => (
                     "agent.answer",
                     serde_json::json!({
                         "agentId": n.agent_id, "requestId": req,
-                        "answer": Answer { choices: vec![], text: Some(text), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false },
+                        "answer": Answer { choices: vec![], text: Some(text), cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None },
                     }),
                 ),
                 _ => (
@@ -1559,7 +1757,6 @@ impl Engine {
     }
 
     /// The user dismissed (swiped away, closed) an OS notification: it becomes read in the app.
-    /// Unknown ids (older than the notification ring, other process) are ignored.
     pub fn notification_dismissed(&self, host_id: &str, notification_id: &str) {
         if let Some(rt) = self.inner.host(host_id) {
             self.inner.os_dismissed(&rt, notification_id);
@@ -1960,7 +2157,7 @@ mod tests {
         let decided = n("a1", vec![action("open:decisions", None)]);
         assert_eq!(open_event("lab", &decided), AppEvent::OpenPage { host_id: "lab".into(), page: tf_proto::HostPage::Decisions, notification_id: Some("n1".into()) });
         assert_eq!(open_event("lab", &n("a1", vec![])), AppEvent::OpenAgent { host_id: "lab".into(), agent_id: "a1".into() });
-        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+        let answer = Answer { choices: vec!["y".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
         assert_eq!(open_event("lab", &n("a1", vec![action("open:idleShells", Some(answer)), action("open:other", None)])), AppEvent::OpenAgent { host_id: "lab".into(), agent_id: "a1".into() });
         // A document the agent presented: its session, showing that version.
         let presented = n("a1", vec![tf_proto::NotifyAction::open_presented("presented/q3-report-v2.html")]);
@@ -2112,6 +2309,13 @@ mod tests {
             disk_free: 1,
             disk_total: 2,
             uptime_s: 9,
+            disks: Vec::new(),
+            swap_used: None,
+            swap_total: None,
+            io_wait: None,
+            net_down: None,
+            net_up: None,
+            cpu_temp: None,
             agents: Vec::new(),
         };
         i.apply_patch(&rt, 2, vec![StatePatch::Health { health }]);
@@ -2431,6 +2635,8 @@ mod tests {
         assert_eq!(status.attempt, 1);
         assert!(status.next_retry_at.is_some());
         assert!(status.message.unwrap().contains("exiting on request"));
+        // Dismissed in the OS meanwhile: a notification an earlier process of the app had posted.
+        engine.notification_dismissed("lab", "n0");
         wait_event(&mut rx, &mut seen, |e| phase_is(e, ConnPhase::Online)).await;
         wait_event(&mut rx, &mut seen, |e| {
             matches!(e, AppEvent::Session { agent_id, ev: tf_proto::SessionEvent::Ended { .. }, .. } if agent_id == "a1")
@@ -2438,6 +2644,10 @@ mod tests {
         .await;
         let log = std::fs::read_to_string(home.path().join("attach.log")).unwrap();
         assert_eq!(log.lines().count(), 2, "second attach without re-upload");
+        // The host heard what was read meanwhile, and its notification, sent again, is no news.
+        let requests = std::fs::read_to_string(home.path().join("requests.log")).unwrap();
+        assert!(requests.lines().any(|l| l == r#"{"method": "notifyRead", "params": ["n0"]}"#), "{requests}");
+        assert_eq!(seen.iter().filter(|e| matches!(e, AppEvent::Notify { .. })).count(), 1);
 
         // Webview reload (Tauri): page_closed releases the page's terminals at tf-hostd.
         let term = serde_json::json!({"target": {"kind": "pane", "paneId": "w1:p1"}, "cols": 80, "rows": 24, "mode": "control", "takeover": false});
@@ -2570,14 +2780,255 @@ mod tests {
         engine.page_closed();
         assert_eq!(arrive("a1", None), system, "the page is reloading");
 
-        // Escalated here after another device didn't react: the same rule.
-        page(true, true);
-        assert_eq!(arrive("a1", Some(false)), (0, None));
-        engine.inner.on_notify_alert(&rt, &format!("n{n}"));
+        // Escalated here after another device didn't react: the same rule, and once.
+        for (id, shown, posted) in [("later1", true, 0), ("later2", false, 1)] {
+            page(shown, shown);
+            engine.inner.on_notify(&rt, note(id, NotifyKind::Finished, "a1", None), Some(false));
+            for _ in 0..2 {
+                engine.inner.on_notify_alert(&rt, id);
+            }
+            assert_eq!(std::mem::take(&mut *platform.notified.lock().unwrap()).len(), posted, "page shown: {shown}");
+        }
+    }
+
+    /// `Notify` events received so far: (id, alert, in_app).
+    fn told(rx: &mut broadcast::Receiver<AppEvent>) -> Vec<(String, Option<bool>, Option<bool>)> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|e| match e {
+                AppEvent::Notify { notification, alert, in_app, .. } => Some((notification.id, alert, in_app)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What a host sends again to an app that connects is listed once, without a toast or a sound,
+    /// also on a device that doesn't share its presence. What was read here stays read. It alerts
+    /// when the host picks this device for it, once.
+    #[tokio::test]
+    async fn what_the_app_missed_is_listed_quietly_and_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, platform, rt, mut rx) = notify_host(dir.path()).await;
+        let posted = || std::mem::take(&mut *platform.notified.lock().unwrap()).into_iter().map(|(_, n, _)| n.id).collect::<Vec<_>>();
+        for share in [true, false] {
+            *engine.inner.rang_at.lock().unwrap() = 0;
+            let mut s = engine.inner.settings();
+            s.share_presence = Some(share);
+            engine.call(None, "settings.set", to_value(&s).unwrap()).await.unwrap();
+            let [question, done, live] = ["question", "done", "live"].map(|id| format!("{id}-{share}"));
+            let missed = [note(&question, NotifyKind::Needs, "a1", None), note(&done, NotifyKind::Finished, "a2", None)];
+            for n in &missed {
+                engine.inner.on_missed(&rt, n.clone());
+            }
+            assert_eq!(told(&mut rx), [(question.clone(), Some(false), None), (done.clone(), Some(false), None)], "sharing: {share}");
+            engine.call(None, "app.notifyRead", serde_json::json!({"hostId": "lab", "ids": [&done]})).await.unwrap();
+            assert_eq!(self::done(&mut rx), [(vec![done.clone()], false)]);
+            // Connected again: the host sends them again, the read one too if it didn't hear of it.
+            for n in &missed {
+                engine.inner.on_missed(&rt, n.clone());
+            }
+            engine.inner.on_notify_alert(&rt, &done);
+            assert!(told(&mut rx).is_empty() && posted().is_empty(), "sharing: {share}");
+            for _ in 0..2 {
+                engine.inner.on_notify_alert(&rt, &question);
+            }
+            assert_eq!((told(&mut rx), posted()), (vec![(question.clone(), Some(true), None)], vec![question]));
+            // One that alerted when it came doesn't when the host, which can't know, escalates it.
+            engine.inner.on_notify(&rt, note(&live, NotifyKind::Needs, "a3", None), Some(share));
+            engine.inner.on_notify_alert(&rt, &live);
+            assert_eq!(posted(), [live], "sharing: {share}");
+            told(&mut rx);
+        }
+    }
+
+    /// Questions that reach a phone together ring once: the first, which a host sends for the one that
+    /// waits longest. The others are entries of their own without a sound, whichever host they are
+    /// from, and only listed while the app is in front. One a minute later rings by itself. Live ones
+    /// keep to it on a phone, not on a computer; finished turns switched on there don't count.
+    #[tokio::test]
+    async fn questions_that_come_together_ring_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let platform = Arc::new(TestPlatform::default());
+        let (phone, _rx) = Engine::start(EngineConfig { platform_name: "android".into(), ..cfg(dir.path()) }, platform.clone()).await;
+        let mut s = phone.inner.settings();
+        s.notify_finished = true;
+        s.muted_agents = vec!["lab::muted".into()];
+        phone.call(None, "settings.set", to_value(&s).unwrap()).await.unwrap();
+        let ((rt, _cmd), (other, _cmd2)) = (HostRt::new("lab".into(), None), HostRt::new("other".into(), None));
+        let mut rx = phone.subscribe();
+        // The agents the system notifications are about, and how they came.
+        let posted = |p: &TestPlatform| -> Vec<String> {
+            let how = |s: NotifyStyle| if s.silent { "hidden" } else if s.sound { "rings" } else { "silent" };
+            std::mem::take(&mut *p.notified.lock().unwrap()).into_iter().map(|(_, n, s)| format!("{} {}", n.agent_id, how(s))).collect()
+        };
+        // Unseen elsewhere, or with this phone away: listed, then alerted for.
+        let late = |i: &Inner, rt: &HostRt, agent: &str| {
+            i.on_notify(rt, note(agent, NotifyKind::Needs, agent, None), Some(false));
+            i.on_notify_alert(rt, agent);
+        };
+        let live = |i: &Inner, kind, agent: &str| i.on_notify(&rt, note(agent, kind, agent, None), Some(true));
+        let a_minute_later = || *phone.inner.rang_at.lock().unwrap() -= 60_000;
+        let mut alerted = || told(&mut rx).into_iter().filter(|(_, alert, _)| *alert == Some(true)).map(|(id, _, in_app)| (id, in_app)).collect::<Vec<_>>();
+        let i = &phone.inner;
+
+        for agent in ["muted", "a1", "a2", "a3"] {
+            late(i, &rt, agent);
+        }
+        assert_eq!(posted(&platform), ["a1 rings", "a2 silent", "a3 silent"], "a muted agent takes nobody's turn");
+        assert_eq!(alerted(), [("muted".into(), None), ("a1".into(), None)], "the page shows none of a muted agent");
+        a_minute_later();
+        late(i, &rt, "a4");
+        late(i, &other, "b1");
+        assert_eq!(posted(&platform), ["a4 rings", "b1 silent"]);
+        alerted();
+
+        a_minute_later();
+        i.presence.lock().unwrap().ui = Some(UiPresence { visible: true, focused: true, input_at: None });
+        late(i, &rt, "a5");
+        late(i, &rt, "a6");
+        assert_eq!((posted(&platform), alerted()), (vec![], vec![("a5".into(), Some(true))]));
+        i.presence.lock().unwrap().ui = None;
+
+        a_minute_later();
+        for (kind, agent) in [(NotifyKind::Finished, "f1"), (NotifyKind::Needs, "a7"), (NotifyKind::Needs, "a8"), (NotifyKind::Finished, "f2")] {
+            live(i, kind, agent);
+        }
+        assert_eq!(posted(&platform), ["f1 rings", "a7 rings", "a8 silent", "f2 rings"]);
+        phone.shutdown().await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (computer, platform, rt, _rx) = notify_host(dir.path()).await;
+        for agent in ["c1", "c2"] {
+            computer.inner.on_notify(&rt, note(agent, NotifyKind::Needs, agent, None), Some(true));
+        }
+        late(&computer.inner, &rt, "c3");
+        late(&computer.inner, &rt, "c4");
+        assert_eq!(posted(&platform), ["c1 rings", "c2 rings", "c3 rings", "c4 silent"]);
+    }
+
+    /// A page that loads, or one that lost events, gets what this process knows: the unread
+    /// notifications, quietly, and which others are read.
+    #[tokio::test]
+    async fn a_page_that_loads_gets_the_unread_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _platform, rt, _rx) = notify_host(dir.path()).await;
+        let mut st = host_state();
+        st.agents = vec![asking("a1", "r1")];
+        engine.inner.apply_snapshot(&rt, 1, st);
+        engine.inner.on_missed(&rt, note("missed", NotifyKind::Finished, "a2", None));
+        engine.inner.on_notify(&rt, note("answered", NotifyKind::Needs, "a1", Some("r1")), Some(true));
+        engine.inner.on_notify(&rt, note("read", NotifyKind::Finished, "a3", None), Some(true));
+        engine.inner.on_notify(&rt, note("new", NotifyKind::Error, "a4", None), Some(true));
+        engine.inner.apply_patch(&rt, 2, vec![upsert(agent("a1", tf_proto::Column::Running))]);
+        engine.inner.mark_read(&rt, |n| n.id == "read");
+        let (replay, _rx) = engine.subscribe_with_replay();
+        let unread: Vec<_> = replay.iter().filter_map(|e| if let AppEvent::Notify { notification, alert, .. } = e { Some((notification.id.as_str(), *alert)) } else { None }).collect();
+        assert_eq!(unread, [("missed", Some(false)), ("new", Some(false))]);
+        let read: Vec<_> = replay.iter().filter_map(|e| if let AppEvent::NotifyDone { ids, resolved, .. } = e { Some((ids.concat(), *resolved)) } else { None }).collect();
+        assert_eq!(read, [("read".to_string(), false), ("answered".to_string(), true)]);
+    }
+
+    /// Android keeps a notification after the app's process is gone. A tap on it opens the agent
+    /// its link names, though the new process never heard of it, and it is read once the host sends
+    /// it; so is one that was swiped away. One the new process lists leaves the OS when it is read.
+    #[tokio::test]
+    async fn a_notification_of_an_earlier_process_opens_its_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, platform, rt, mut rx) = notify_host(dir.path()).await;
+        engine.open_notification("lab", "n1", Some("a1")).unwrap();
+        engine.notification_dismissed("lab", "n2");
+        let opened: Vec<AppEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(opened, [AppEvent::OpenAgent { host_id: "lab".into(), agent_id: "a1".into() }]);
+        assert_eq!(rt.read_here(0), ["n1", "n2"], "what the host is told when it connects");
+        for id in ["n1", "n2", "n3"] {
+            engine.inner.on_missed(&rt, Notification { at: now_ms(), ..note(id, NotifyKind::Finished, "a1", None) });
+        }
+        assert_eq!(done(&mut rx), [(ids(&["n1"]), false), (ids(&["n2"]), false)]);
+        assert_eq!(rt.read_here(0), ["n1", "n2"]);
+        assert!(platform.take_retracted().is_empty());
+        engine.inner.mark_read(&rt, |n| n.agent_id == "a1");
+        assert_eq!(platform.take_retracted(), ["n3"]);
+        // A page of a host is only known by the notification: nothing to open then.
+        assert_eq!(engine.open_notification("lab", "n4", None).unwrap_err().code, "not_found");
+        assert_eq!(engine.open_notification("gone", "n4", Some("a1")).unwrap_err().code, "not_found");
+    }
+
+    /// An answer or a reply given on a toast that doesn't reach the agent comes back as another
+    /// notification, whatever is muted; the reply waits in the agent's composer. A plain click
+    /// that fails to open anything says nothing.
+    #[tokio::test]
+    async fn an_answer_that_fails_on_a_toast_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, platform, rt, mut rx) = notify_host(dir.path()).await;
+        let mut s = engine.inner.settings();
+        (s.muted_agents, s.notify_errors) = (vec!["lab::a1".into()], false);
+        engine.call(None, "settings.set", to_value(&s).unwrap()).await.unwrap();
+        let mut st = host_state();
+        st.agents = vec![tf_proto::Agent { name: "ana".into(), ..asking("a1", "r1") }];
+        engine.inner.apply_snapshot(&rt, 1, st.clone());
+        engine.inner.on_notify(&rt, note("n1", NotifyKind::Needs, "a1", Some("r1")), None);
+        st.agents[0].needs = None;
+        engine.inner.apply_snapshot(&rt, 2, st);
+        while rx.try_recv().is_ok() {}
+
+        assert_eq!(engine.toast_action("lab", "n1", Some("yes"), None).await.unwrap_err().code, "stale");
+        assert_eq!(engine.toast_action("lab", "n1", None, Some("Use Postgres".into())).await.unwrap_err().code, "stale");
+        let notices: Vec<_> = std::mem::take(&mut *platform.notified.lock().unwrap()).into_iter().map(|(_, n, _)| n).collect();
+        let title = "Not sent to ana: this request was already handled";
+        assert_eq!(notices.iter().map(|n| (n.title.as_str(), n.body.as_str())).collect::<Vec<_>>(), [(title, "Open the agent to see what it needs now"), (title, "Your reply is in its composer.")]);
+        let events: Vec<AppEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert_eq!(events.iter().filter(|e| matches!(e, AppEvent::Notify { alert: Some(false), .. })).count(), 2, "listed, without another toast in the window");
+        assert_eq!(events.last(), Some(&AppEvent::KeepReply { host_id: "lab".into(), agent_id: "a1".into(), text: "Use Postgres".into() }));
+
+        engine.open_notification("lab", &notices[1].id, None).unwrap();
+        assert!(engine.open_notification("lab", "n9", None).is_err());
         assert!(platform.notified.lock().unwrap().is_empty());
-        page(false, false);
-        engine.inner.on_notify_alert(&rt, &format!("n{n}"));
-        assert_eq!(platform.notified.lock().unwrap().len(), 1);
+        let opened = std::iter::from_fn(|| rx.try_recv().ok()).find(|e| matches!(e, AppEvent::OpenAgent { .. }));
+        assert_eq!(opened, Some(AppEvent::OpenAgent { host_id: "lab".into(), agent_id: "a1".into() }));
+    }
+
+    /// A secret an agent asks for and a form's password are typed in the app: their notifications
+    /// have no reply field, and what is typed into one an earlier version posted isn't sent, kept or
+    /// shown, not even once the question is gone. A form's other fields take a reply.
+    #[tokio::test]
+    async fn no_secret_goes_through_a_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, platform, rt, mut rx) = notify_host(dir.path()).await;
+        let field = |id: &str, kind: &str| {
+            let mut a = asking(id, id);
+            let needs = a.needs.as_mut().unwrap();
+            needs.kind = NeedsKind::Input;
+            needs.step = Some(serde_json::from_value(serde_json::json!({ "index": 0, "total": 1, "canBack": false, "input": { "type": kind } })).unwrap());
+            a
+        };
+        let mut asked = asking("secret", "secret");
+        let needs = asked.needs.as_mut().unwrap();
+        (needs.kind, needs.allow_other) = (NeedsKind::Confirm, false);
+        needs.secret = Some(tf_proto::SecretAsk { name: Some("DB_PASSWORD".into()), reason: None, multiline: false });
+        let mut st = host_state();
+        st.agents = ["text", "textarea", "number", "date", "email", "url", "password"].map(|kind| field(kind, kind)).into();
+        st.agents.push(asked);
+        engine.inner.apply_snapshot(&rt, 1, st.clone());
+        for a in &st.agents {
+            engine.inner.on_notify(&rt, note(&a.id, NotifyKind::Needs, &a.id, Some(&a.id)), None);
+        }
+        let posted = std::mem::take(&mut *platform.notified.lock().unwrap());
+        let without_reply: Vec<_> = posted.iter().filter(|(_, _, s)| !s.reply).map(|(_, n, _)| n.id.as_str()).collect();
+        assert_eq!(without_reply, ["password", "secret"]);
+
+        while rx.try_recv().is_ok() {}
+        for id in ["password", "secret"] {
+            assert_eq!(engine.toast_action("lab", id, None, Some("hunter2".into())).await.unwrap_err().code, "unsupported");
+        }
+        st.agents.clear();
+        engine.inner.apply_snapshot(&rt, 2, st);
+        for id in ["password", "secret", "unknown"] {
+            engine.toast_action("lab", id, None, Some("hunter2".into())).await.unwrap_err();
+        }
+        let told = std::mem::take(&mut *platform.notified.lock().unwrap());
+        assert_eq!((told.len(), told[0].1.title.as_str(), told[0].1.body.as_str()), (5, "Not sent to password: this question takes a secret", "Open the agent to type it there"));
+        let events: Vec<AppEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(!events.iter().any(|e| matches!(e, AppEvent::KeepReply { .. })));
+        assert!(!format!("{told:?}{events:?}").contains("hunter2"));
     }
 
     /// A phone interrupts for what needs the user: a question, an agent that stopped and waits (at
@@ -2686,7 +3137,7 @@ mod tests {
     }
 
     fn note(id: &str, kind: NotifyKind, agent: &str, request: Option<&str>) -> Notification {
-        let yes = Answer { choices: vec!["yes".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false };
+        let yes = Answer { choices: vec!["yes".into()], text: None, cancel: false, chat: false, back: false, skip: false, finish: false, decline: false, note: None };
         Notification {
             id: id.into(),
             at: 1,

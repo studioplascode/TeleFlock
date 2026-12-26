@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import type { CleanupOwner, CleanupOwnerState, CleanupReport, CleanupWorktree } from "@/core/gen";
+import type { CleanupOwner, CleanupOwnerState, CleanupReport, CleanupWorktree, DiskSpace } from "@/core/gen";
 import { formatAge } from "@/design/lib/format";
 import { ago, bulkSet, classify, repoForge, sortForPage, totals } from "./classify";
-import { CRITICAL_BYTES, diskLevel, showDiskNotice, SNOOZE_MS } from "./disk";
+import { CRITICAL_BYTES, diskLevel, hostDisks, showDiskNotice, SNOOZE_MS } from "./disk";
 import { type AgentGroup, type AutomationGroup, groupByAutomation, groupByOwner, ownerLabel } from "./groups";
 
 const DAY = 86_400_000;
@@ -141,6 +141,21 @@ describe("low disk", () => {
     expect(diskLevel(9 * GIB, 32 * GIB)).toBe("ok");
     expect(diskLevel(400 * GIB, 1000 * GIB)).toBe("ok");
     expect(diskLevel(0, 0)).toBe("ok");
+    // A 2 TB disk at 91 % is fine; with less than a twentieth left it isn't, however much that is.
+    expect(diskLevel(180 * GIB, 2000 * GIB)).toBe("ok");
+    expect(diskLevel(80 * GIB, 2000 * GIB)).toBe("low");
+  });
+
+  test("of several disks the lowest on space comes first, then the fullest, the home folder's before its equals", () => {
+    const at = (mount: string, free: number, total: number): DiskSpace => ({ mount, free: free * GIB, total: total * GIB });
+    const order = (...disks: DiskSpace[]) => hostDisks({ diskFree: disks[0]?.free ?? 0, diskTotal: disks[0]?.total ?? 0, disks }).map((d) => d.mount);
+    expect(order(at("/home", 400, 1000), at("/data", 180, 2000))).toEqual(["/data", "/home"]);
+    expect(order(at("/home", 400, 1000), at("/data", 180, 2000), at("/var", 5, 60))).toEqual(["/var", "/data", "/home"]);
+    expect(order(at("/home", 5, 60), at("/data", 180, 2000), at("/var", 1, 500))).toEqual(["/var", "/home", "/data"]);
+    expect(order(at("/home", 500, 1000), at("/data", 1000, 2000))).toEqual(["/home", "/data"]);
+    // One disk (or an older host): no name, and it is the home folder's.
+    expect(hostDisks({ diskFree: 5 * GIB, diskTotal: 100 * GIB })).toEqual([{ mount: undefined, home: true, free: 5 * GIB, total: 100 * GIB, pct: 95, level: "low" }]);
+    expect(hostDisks({ diskFree: 0, diskTotal: 0 })).toEqual([]);
   });
 
   test("hiding the notice lasts a day, unless the disk gets worse", () => {

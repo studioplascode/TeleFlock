@@ -10,7 +10,8 @@
 //! on a collab room; after a frame that settles something (an entry follows it) the tail is read
 //! once nothing else is queued, and it is polled every [`TAIL_EVERY`]. Every read of the file
 //! runs on the blocking pool, outside the session lock; only applying what it read takes the lock,
-//! and a resync, the whole session, not even that ([`omp::load_aside`]).
+//! and a resync, the whole session, not even that ([`omp::load_aside`]): it waits for its turn
+//! ([`crate::load_turns`]), the live frames behind it.
 //! A gap in `seq`, a rewritten or moved file (also a resync naming a file omp wrote that is not
 //! there: omp is moving it), a file that cannot be read, or `agent.connect` while the session
 //! loads subscribe again (a fresh resync). Frames that reach a new subscription before its resync
@@ -60,9 +61,10 @@ const TRANSCRIPT_MAX: u64 = 64 * 1024 * 1024;
 /// How deep nested subagent transcripts are searched for (`<Id>/<Id>.<Child>.jsonl`, …).
 const TRANSCRIPT_DEPTH: usize = 6;
 
-/// Session entry types omp's collab host replicates as transcript entries ([`journal::is_wire_type`]).
+/// Session entry types omp's collab host replicates as transcript entries ([`journal::is_wire_type`]),
+/// and the one with a row it leaves out: a shake of the context.
 fn is_wire_entry(entry: &Value) -> bool {
-    entry.get("type").and_then(Value::as_str).is_some_and(journal::is_wire_type)
+    entry.get("type").and_then(Value::as_str).is_some_and(journal::is_wire_type) || tf_collab::replica::is_shake_entry(entry)
 }
 
 fn event_type(frame: &HostFrame) -> Option<&str> {
@@ -854,16 +856,25 @@ async fn catch_up(weak: &Weak<Inner>, session: &Arc<OmpSession>, token: u64, fee
     Ok(())
 }
 
-/// A resync: the file read off the runtime and applied beside the replica that serves the session
-/// until then ([`omp::load_aside`]), then under one lock that one replaced and the session switched
-/// over to the bridge (closing the collab guest that fed it, if any). The row notes kept for the
-/// session go first ([`omp::load_notes`]): the rows the resync rebuilds from the file then come out
-/// as they were built live.
+/// A resync, when it is the session's turn ([`crate::load_turns`]): the file read off the runtime and
+/// applied beside the replica that serves the session until then ([`omp::load_aside`]), then under one
+/// lock that one replaced and the session switched over to the bridge (closing the collab guest that
+/// fed it, if any). The row notes kept for the session go first ([`omp::load_notes`]): the rows the
+/// resync rebuilds from the file then come out as they were built live.
 async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64, resync: Resync, feeder: &mut Feeder) -> Result<(), String> {
     let _loading = session.loading();
-    omp::load_notes(inner, session).await;
     let bridged = inner.bridge.by_session(&session.session_id);
     let path = resync.session_file.clone().or_else(|| bridged.as_ref().and_then(|b| b.session_file.clone())).map(PathBuf::from);
+    // A session omp has not written yet has nothing to read: it waits for nobody.
+    let size = match &path {
+        Some(file) => tokio::fs::metadata(file).await.map_or(0, |m| m.len()),
+        None => 0,
+    };
+    let turn = if size > 0 { Some(session.load_turn(inner, size).await) } else { None };
+    if !current(session, token) || session.is_closed() {
+        return Ok(());
+    }
+    omp::load_notes(inner, session).await;
     let origin = Origin { session_id: session.session_id.clone(), cwd: bridged.as_ref().map(|b| b.cwd.clone()).unwrap_or_default() };
     let caps = bridged.map(|b| b.caps).unwrap_or_default();
     // Bash results' traces come out of the entries where the file is read (the replica never reads
@@ -901,6 +912,7 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
     let (now, started) = (now_ms(), Instant::now());
     let mut fed = std::mem::take(feeder);
     let (loaded, fed) = omp::load_aside(session, move |replica| (fed.resync(replica, resync, read, &origin, now), fed)).await?;
+    drop(turn);
     *feeder = fed;
     debug!(session = %session.session_id, ms = started.elapsed().as_millis() as u64, "session loaded");
     let (update, absorbed, old_guest) = {
@@ -908,7 +920,7 @@ async fn apply_resync(inner: &Arc<Inner>, session: &Arc<OmpSession>, token: u64,
         if !owns(&st, token) || session.is_closed() {
             return Ok(());
         }
-        let mut update = loaded.take_over(&mut st);
+        let mut update = loaded.take_over(session, &mut st);
         let old = std::mem::replace(&mut st.transport, Transport::Bridge { token, caps });
         st.bridge_lost = None;
         st.room_lost = None;

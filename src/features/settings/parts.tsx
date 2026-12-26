@@ -11,7 +11,7 @@ import { VIEWS } from "@/features/shell/vocab";
 import { SETTING_IDS, type SettingId, SETTINGS, worded } from "./catalog";
 import { HostScope, hostHas, useHostScope } from "./host";
 import { bringIntoView, openSetting, settled, useWanted } from "./links";
-import { isSynced, useSettingsSync } from "./sync";
+import { type Reach, reachOf, useSettingsSync } from "./sync";
 
 export const THINKING: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max", "auto"];
 
@@ -171,9 +171,9 @@ export function Row(props: RowProps) {
   return <RowFrame {...props} />;
 }
 
-/** Settings of this page go to the user's other devices while sync is on. */
-export function pageSyncs(page: SettingsPage): boolean {
-  return SETTING_IDS.some((id) => SETTINGS[id].page === page && isSynced(id));
+/** Who has the same settings of this page while this device shares `sets`; null: they stay on the device. No page has both. */
+export function pageReach(page: SettingsPage, sets: { shared: boolean; own: boolean }): Reach | null {
+  return SETTING_IDS.reduce<Reach | null>((reach, id) => reach ?? (SETTINGS[id].page === page ? reachOf(id, sets) : null), null);
 }
 
 /**
@@ -182,11 +182,10 @@ export function pageSyncs(page: SettingsPage): boolean {
  */
 export function SettingRow({ id, label, about, tag, ...rest }: Omit<RowProps, "label"> & { id: SettingId; label?: string }) {
   const host = useContext(HostScope);
-  const syncing = useSettingsSync((s) => s.on);
+  const s = SETTINGS[id];
+  const stays = useSettingsSync((sets) => !s.action && reachOf(id, sets) === null && pageReach(s.page, sets) !== null);
   const mark = useMark(id);
   if (host && !hostHas(id, host)) return null;
-  const s = SETTINGS[id];
-  const stays = syncing && !s.action && !isSynced(id) && pageSyncs(s.page);
   return (
     <RowFrame
       {...rest}

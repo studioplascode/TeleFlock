@@ -518,7 +518,7 @@ impl Forwarder {
     /// A connection to a forwarded port: one stream to the app relaying its forward.
     fn open_port(&self, port: u16, tcp: tokio::net::TcpStream) {
         #[cfg(target_os = "linux")]
-        if !self.same_user(port, &tcp) {
+        if !self.admits(port, &tcp, None) {
             return;
         }
         let _ = tcp.set_nodelay(true);
@@ -576,11 +576,12 @@ impl Forwarder {
     // ───────────────────────────── the TeleFlock Browser (§3.33) ─────────────────────────────
 
     /// A connection to an agent's browser port (`crate::browser`): one stream of kind `browser`
-    /// to the app that lent its browser, whose DevTools proxy serves it. Linux: only this user's
-    /// processes may connect.
-    pub(crate) fn open_browser(&self, client: &ClientHandle, agent_id: &str, port: u16, tcp: tokio::net::TcpStream) {
+    /// to the app that lent its browser, whose DevTools proxy serves it. Linux: only the agent's omp
+    /// (process `omp`) and what it started may connect.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub(crate) fn open_browser(&self, client: &ClientHandle, agent_id: &str, omp: u32, port: u16, tcp: tokio::net::TcpStream) {
         #[cfg(target_os = "linux")]
-        if !self.same_user(port, &tcp) {
+        if !self.admits(port, &tcp, Some(omp)) {
             return;
         }
         let _ = tcp.set_nodelay(true);
@@ -807,24 +808,28 @@ impl Forwarder {
         }
     }
 
-    /// Linux: whether a connection to a forwarded port comes from this user's process. Ports
-    /// listen on 127.0.0.1, which every account on the host can reach; the connecting socket's
-    /// owner is in `/proc/net/tcp`. Refusals are logged at most once a minute.
+    /// Linux: whether a connection to one of the ports comes from this user's process, and with
+    /// `of` from that process or one below it. Ports listen on 127.0.0.1, which every account on
+    /// the host can reach. Refusals are logged at most once a minute.
     #[cfg(target_os = "linux")]
-    fn same_user(&self, port: u16, tcp: &tokio::net::TcpStream) -> bool {
+    fn admits(&self, port: u16, tcp: &tokio::net::TcpStream, of: Option<u32>) -> bool {
         // SAFETY: geteuid cannot fail.
         let me = unsafe { libc::geteuid() };
-        let owner = match (tcp.peer_addr(), tcp.local_addr()) {
-            (Ok(peer), Ok(local)) => peer::uid_of(peer, local),
+        let from = match (tcp.peer_addr(), tcp.local_addr()) {
+            (Ok(peer), Ok(local)) => peer::peer_of(peer, local),
             _ => None,
         };
-        if owner == Some(me) {
+        let mine = from.as_ref().is_some_and(|p| p.uid == me);
+        // A process that can't be looked into can't be told from another: the app still wants its
+        // secret from it.
+        if mine && of.is_none_or(|pid| from.as_ref().and_then(|p| p.held_by(pid)) != Some(false)) {
             return true;
         }
         let mut st = self.lock();
         if st.refused_logged.is_none_or(|t| t.elapsed() >= Duration::from_secs(60)) {
             st.refused_logged = Some(std::time::Instant::now());
-            warn!(port, ?owner, "forward port: refused a connection from another user's process (only this user's processes may use it)");
+            let whose = if mine { "a process that is not the agent's" } else { "another user's process" };
+            warn!(port, uid = ?from.map(|p| p.uid), "forward port: refused a connection from {whose}");
         }
         false
     }

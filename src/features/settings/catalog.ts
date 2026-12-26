@@ -42,7 +42,7 @@ export interface PageDef {
 }
 
 export const PAGES: Readonly<Record<SettingsPage, PageDef>> = {
-  sync: { group: "device", label: "Sync", about: "The same settings on your other {device}s", icon: CloudSync },
+  sync: { group: "device", label: "Sync", about: "The same settings on your other devices", icon: CloudSync },
   appearance: { group: "device", label: "Appearance", about: "Theme, animation, terminal text", icon: Palette },
   notifications: { group: "device", label: "Notifications", about: "What alerts you here, sound, quiet hours", icon: Bell },
   "new-agents": { group: "device", label: "New agents", about: "Model, thinking, names, templates", icon: Bot },
@@ -79,8 +79,8 @@ const TABLE = {
   syncSettings: {
     page: "sync",
     label: "Sync settings",
-    about: "Your {device}s share one set of settings, saved on a host of yours.",
-    words: "synchronise, synchronize, share settings, same settings, other devices, cloud, backup, copy settings, new computer, new phone",
+    about: "Your devices share their settings, saved on a host of yours.",
+    words: "synchronise, synchronize, share settings, same settings, other devices, computer and phone, cloud, backup, copy settings, new computer, new phone",
   },
 
   theme: {
@@ -273,7 +273,7 @@ const TABLE = {
   rambler: {
     page: "dictation",
     label: "Rambler",
-    about: "A model on the host turns what you said into one clear prompt.",
+    about: "A model on the host turns what you said into one clear prompt. It is told the session's newest messages, or in Dispatch what the repository is.",
     words: "voice, tidy, clean up dictation, rewrite, filler words, prompt from speech",
   },
   ramblerModel: {

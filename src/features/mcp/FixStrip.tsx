@@ -69,14 +69,23 @@ interface Place {
 const samePlace = (a: Place, b: Place) =>
   a.later === b.later && a.group?.carrier === b.group?.carrier && a.group?.count === b.group?.count && a.group?.latest === b.group?.latest && a.group?.calls.map((c) => c.fn).join() === b.group?.calls.map((c) => c.fn).join();
 
-export function McpFailureBody({ item, failure, findRow, findText, children }: { item: ToolItem; failure: McpFailure; findRow: string; findText?: string; children: ReactNode }) {
+/** `fold`: `children` are omp's raw error, for the curious; else (an eval call's code and output) they show under the line. */
+export function McpFailureBody({ item, failure, fold = true, findRow, findText, children }: { item: ToolItem; failure: McpFailure; fold?: boolean; findRow: string; findText?: string; children: ReactNode }) {
   const session = useContext(SessionCtx);
   const [raw, setRaw] = useState(false);
   // Find's current match in omp's error opens the fold.
   useOpenOnFind(findRow, () => setRaw(true), findText);
+  const strip = session ? <FixStrip session={session} item={item} failure={failure} /> : <Line failure={failure} />;
+  if (!fold)
+    return (
+      <div data-mcp-failure={failure.kind}>
+        {strip}
+        <div className="border-t border-line">{children}</div>
+      </div>
+    );
   return (
     <div data-mcp-failure={failure.kind}>
-      {session ? <FixStrip session={session} item={item} failure={failure} /> : <Line failure={failure} />}
+      {strip}
       <button
         type="button"
         data-find-skip

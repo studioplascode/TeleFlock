@@ -26,7 +26,7 @@ isCrossRepository,mergeable,mergeStateStatus,reviewDecision,latestReviews,status
 createdAt,updatedAt,mergedAt,closedAt,mergedBy,autoMergeRequest";
 const REPO_FIELDS: &str = "nameWithOwner,url,defaultBranchRef,mergeCommitAllowed,squashMergeAllowed,rebaseMergeAllowed,viewerDefaultMergeMethod,deleteBranchOnMerge,viewerPermission";
 
-pub(crate) const GH_TIMEOUT: Duration = Duration::from_secs(45);
+pub const GH_TIMEOUT: Duration = Duration::from_secs(45);
 /// A pull request whose checks run, whose mergeability GitHub still computes or that waits to
 /// auto-merge is read again after this long.
 const TTL_MOVING: Duration = Duration::from_secs(15);

@@ -81,7 +81,7 @@ export function SelectionBar({ mobile = false }: { mobile?: boolean }) {
     };
   }, [mobile, showing]);
 
-  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], Date.now(), notable);
+  const actions = bulkActions(agents.filter((a) => a !== undefined), muted ?? [], notable);
   const run = (fn: () => void) => () => {
     haptic("select");
     fn();

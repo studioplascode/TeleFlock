@@ -78,7 +78,8 @@ let reportedBusy = false;
 /**
  * Work a restart would lose started or ended (`what`: e.g. `"uploads"`, files going to a host).
  * Desktop app: while any goes on, the shell's updater doesn't restart the app by itself
- * (`drafts_busy`, `src-tauri/src/drafts.rs`).
+ * (`drafts_busy`, `src-tauri/src/drafts.rs`). So it must end by itself: what waits for a host that
+ * may stay away for days counts for a while at most.
  */
 export function setDraftWorkBusy(what: string, on: boolean): void {
   if (on) busy.add(what);

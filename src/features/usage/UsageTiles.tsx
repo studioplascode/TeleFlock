@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 import type { Calendar } from "@/core";
 import type { UsageStat } from "@/core/gen";
 import { agentGlyphTheme, cn, formatCompact, formatInt, formatUsd, Tile, Tooltip } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { derive, formatSpanMs, type HeatCell, type MergedUsage, projectName, type Streaks } from "./usageData";
 
 /** `$1.23`, or `N/A` when the only requests had no price (a subscription without a public rate). */
@@ -113,7 +114,7 @@ export function ModelsTile({ m, className }: { m: MergedUsage; className?: strin
                 <div className="flex items-baseline gap-2 text-xs">
                   <span className="size-2 shrink-0 self-center rounded-full" style={{ background: theme.from }} aria-hidden />
                   <span className="min-w-0 truncate font-mono font-bold text-ink" title={`${x.provider}/${x.model}`}>{x.model}</span>
-                  <span className="shrink-0 text-mute-2">{x.provider}</span>
+                  <span className="shrink-0 text-mute-2">{providerName(x.provider)}</span>
                   <span className="ml-auto w-16 shrink-0 text-right font-bold text-ink tabular">{usd(x.stat.costUsd, x.stat.unpriced)}</span>
                 </div>
                 <Meter value={x.stat.costUsd} max={max} color={`linear-gradient(90deg, ${theme.from}, ${theme.to})`} />

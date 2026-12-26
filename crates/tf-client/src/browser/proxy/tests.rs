@@ -2,6 +2,7 @@
 //! clients: browser-level auto-attach of tabs with `waitForDebuggerOnStart`, pages attached under
 //! their tabs). Target and session ids are the ones Chrome sent in the recording.
 
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -10,7 +11,8 @@ use super::AttachKey;
 use super::filter::{Filter, HOLD_MAX, NOT_SHARED, Out, Root, TAKEN_OVER, url_allowed};
 use super::http::{host_ok, list_for, parse};
 use super::monitor::Monitor;
-use super::registry::{Registry, Vis};
+use super::off_limits::OffLimits;
+use super::registry::{Attachment, DOWNLOAD_MAX, DOWNLOAD_MIN, Registry, Vis};
 
 const CTX: &str = "E327C4903FFFBAD75E712B28D934A51B";
 // The user's tab and its page.
@@ -28,9 +30,23 @@ const WORKER: &str = "861453E03A0FB2F0B095934225282883";
 // The browser targets of A's and B's connections.
 const A_BROWSER: &str = "dbb2c7bd-fcfb-48e1-9030-2f5a25b73f08";
 const B_BROWSER: &str = "776926c3-6b19-4a16-9c1a-4e7634fd0ee7";
+/// TeleFlock's own origins (the app's, a devserver's) and the browser's DevTools port.
+const ORIGINS: [&str; 4] = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost", "http://127.0.0.1:7420"];
+const DEVTOOLS: u16 = 9333;
+/// Where agents' downloads go.
+const DOWNLOADS: &str = "/data/browser/agent-downloads";
 
 fn who(agent: &str) -> AttachKey {
     AttachKey { host_id: "h1".into(), agent_id: agent.into() }
+}
+
+fn off_limits() -> OffLimits {
+    OffLimits::new(&ORIGINS.map(String::from), DEVTOOLS)
+}
+
+/// An attachment of an agent on another computer.
+fn remote() -> Attachment {
+    Attachment::new(false, Path::new(DOWNLOADS))
 }
 
 fn info(id: &str, kind: &str, url: &str) -> Value {
@@ -88,6 +104,7 @@ fn answer(id: i64, result: Value, session: Option<&str>) -> Value {
 /// The user's tabs are not shared (`shared()` shares them).
 fn world() -> Registry {
     let mut r = Registry::default();
+    r.off_limits = off_limits();
     for (tab, page, url) in [(USER_TAB, USER_PAGE, "https://mail.example/"), (A_TAB, A_PAGE, "about:blank"), (B_TAB, B_PAGE, "about:blank")] {
         r.target_seen(&info(tab, "tab", url), false);
         r.target_seen(&info(page, "page", url), false);
@@ -99,8 +116,8 @@ fn world() -> Registry {
     r.target_seen(&info(A_BROWSER, "browser", ""), false);
     r.target_seen(&info(B_BROWSER, "browser", ""), false);
     r.synced = true;
-    r.attach(&who("a"));
-    r.attach(&who("b"));
+    r.attach(&who("a"), remote());
+    r.attach(&who("b"), remote());
     r.opened(&who("a"), A_PAGE);
     r.opened(&who("b"), B_PAGE);
     r
@@ -492,6 +509,9 @@ fn browser_wide_commands_that_hurt_others_are_refused() {
         ("Browser.setDownloadBehavior", json!({ "behavior": "allow", "downloadPath": "/home/u" }), None),
         ("Browser.setDownloadBehavior", json!({ "behavior": "allow", "downloadPath": "/tmp", "browserContextId": CTX }), None),
         ("Page.setDownloadBehavior", json!({ "behavior": "allow", "downloadPath": "/tmp" }), page),
+        ("Browser.getBrowserCommandLine", json!({}), None),
+        ("DOM.getFileInfo", json!({ "objectId": "1.2.3" }), page),
+        ("Network.setRequestInterception", json!({ "patterns": [{}] }), page),
         ("Target.exposeDevToolsProtocol", json!({ "targetId": A_PAGE }), None),
         ("Target.sendMessageToTarget", json!({ "message": "{}", "targetId": A_PAGE }), None),
         ("DOM.setFileInputFiles", json!({ "files": ["/home/u/.ssh/id_ed25519"], "nodeId": 4 }), page),
@@ -532,12 +552,10 @@ fn browser_wide_commands_that_hurt_others_are_refused() {
 }
 
 #[test]
-fn browser_contexts_and_downloads_work_in_the_agents_own_context() {
+fn browser_contexts_work_in_the_agents_own_context() {
     let mut c = Conn::a();
     c.agent(cmd(1, "Target.createBrowserContext", json!({}), None));
     c.browser(answer(1, json!({ "browserContextId": "AGENTCTX" }), None));
-    let out = c.agent(cmd(2, "Browser.setDownloadBehavior", json!({ "behavior": "allow", "downloadPath": "/tmp", "browserContextId": "AGENTCTX" }), None));
-    assert_eq!(browser_msgs(&out).len(), 1);
     // B cannot use or see A's context.
     let mut b = Conn::new(std::mem::take(&mut c.reg), "b", B_BROWSER);
     assert_error(&b.agent(cmd(3, "Target.createTarget", json!({ "url": "about:blank", "browserContextId": "AGENTCTX" }), None)), 3, -32000, "Failed to find browser context");
@@ -545,6 +563,340 @@ fn browser_contexts_and_downloads_work_in_the_agents_own_context() {
     b.agent(cmd(5, "Target.getBrowserContexts", json!({}), None));
     let out = b.browser(answer(5, json!({ "browserContextIds": ["AGENTCTX"] }), None));
     assert_eq!(agent_msgs(&out)[0]["result"]["browserContextIds"], json!([]));
+}
+
+/// `Browser.setDownloadBehavior` of A's own context (asking for `/home/u/.ssh`), as it reaches the
+/// browser.
+fn download_behavior(c: &mut Conn, behavior: &str) -> Value {
+    c.agent(cmd(1, "Target.createBrowserContext", json!({}), None));
+    c.browser(answer(1, json!({ "browserContextId": "AGENTCTX" }), None));
+    let asked = json!({ "behavior": behavior, "downloadPath": "/home/u/.ssh", "browserContextId": "AGENTCTX", "eventsEnabled": true });
+    browser_msgs(&c.agent(cmd(2, "Browser.setDownloadBehavior", asked, None))).remove(0)["params"].clone()
+}
+
+fn download_begins(guid: &str, frame: &str) -> Value {
+    json!({ "method": "Browser.downloadWillBegin", "params": {
+        "frameId": frame, "guid": guid, "url": "https://files.example/keys", "suggestedFilename": "authorized_keys",
+    } })
+}
+
+fn download_goes_on(guid: &str, received: u64, total: u64, state: &str, path: Option<&str>) -> Value {
+    let mut m = json!({ "method": "Browser.downloadProgress", "params": { "guid": guid, "totalBytes": total, "receivedBytes": received, "state": state } });
+    if let Some(p) = path {
+        m["params"]["filePath"] = json!(p);
+    }
+    m
+}
+
+/// What an agent downloads goes to a folder TeleFlock picked for it, whatever path it names: the
+/// same for all it downloads, another agent's elsewhere, a new one once it attached again.
+#[test]
+fn downloads_go_to_the_attachments_own_folder_never_where_the_agent_says() {
+    let mut c = Conn::a();
+    let folder = c.reg.attachment(&who("a")).unwrap().downloads.clone();
+    assert!(folder.starts_with(DOWNLOADS) && folder != Path::new(DOWNLOADS), "{}", folder.display());
+    assert_ne!(folder, c.reg.attachment(&who("b")).unwrap().downloads);
+    for behavior in ["allow", "allowAndName"] {
+        let sent = download_behavior(&mut c, behavior);
+        assert_eq!(sent, json!({ "behavior": behavior, "downloadPath": folder.to_str().unwrap(), "browserContextId": "AGENTCTX", "eventsEnabled": true }));
+    }
+    // Where nothing is saved to a path, none is named.
+    for behavior in ["deny", "default"] {
+        assert_eq!(download_behavior(&mut c, behavior).get("downloadPath"), None, "{behavior}");
+    }
+    c.reg.detach(&who("a"));
+    c.reg.attach(&who("a"), remote());
+    assert_ne!(c.reg.attachment(&who("a")).unwrap().downloads, folder);
+}
+
+/// The browser tells every connection of every download in it: an agent hears of the ones its own
+/// pages started, and where the file is only on its own computer.
+#[test]
+fn an_agent_hears_of_its_own_downloads_only() {
+    let mut c = Conn::a();
+    let (_, page_s, _) = a_with_page(&mut c);
+    download_behavior(&mut c, "allow");
+    let folder = c.reg.attachment(&who("a")).unwrap().downloads.clone();
+    // The user's page, B's, and a frame nobody told it of.
+    for frame in [USER_PAGE, B_PAGE, "SOMEFRAME"] {
+        assert!(c.browser(download_begins("g1", frame)).is_empty(), "{frame}");
+        assert!(c.browser(download_goes_on("g1", 7, 7, "completed", Some("/home/u/Downloads/taxes.pdf"))).is_empty(), "{frame}");
+    }
+    // Its page, a frame with a target of its own under it, and one without (`Page.frameAttached`).
+    c.browser(json!({ "method": "Page.frameAttached", "params": { "frameId": "INNERFRAME", "parentFrameId": A_PAGE }, "sessionId": page_s }));
+    for (guid, frame) in [("g2", A_PAGE), ("g3", "OOPIF1"), ("g4", "INNERFRAME")] {
+        let begins = download_begins(guid, frame);
+        assert_eq!(agent_msgs(&c.browser(begins.clone())), vec![begins], "{frame}");
+        let done = download_goes_on(guid, 7, 7, "completed", folder.join("authorized_keys").to_str());
+        assert_eq!(agent_msgs(&c.browser(done)), vec![download_goes_on(guid, 7, 7, "completed", None)], "on another computer: not where it is");
+    }
+    c.browser(json!({ "method": "Page.frameDetached", "params": { "frameId": "INNERFRAME", "reason": "remove" }, "sessionId": page_s }));
+    assert!(c.browser(download_begins("g5", "INNERFRAME")).is_empty(), "the frame is gone");
+    // On this computer it reads the file there; a path elsewhere is still nobody's business.
+    c.reg.detach(&who("a"));
+    let folder = c.reg.attach(&who("a"), Attachment::new(true, Path::new(DOWNLOADS))).downloads.clone();
+    for (path, told) in [(folder.join("authorized_keys"), true), (Path::new("/home/u/Downloads/x").to_path_buf(), false)] {
+        c.browser(download_begins("g6", A_PAGE));
+        let heard = agent_msgs(&c.browser(download_goes_on("g6", 7, 7, "completed", path.to_str()))).remove(0);
+        assert_eq!(heard["params"].get("filePath").is_some(), told, "{heard}");
+    }
+    // It did not ask for the events: it hears nothing (the proxy counts all the same).
+    c.agent(cmd(3, "Browser.setDownloadBehavior", json!({ "behavior": "allow", "downloadPath": "/", "browserContextId": "AGENTCTX" }), None));
+    assert!(c.browser(download_begins("g7", A_PAGE)).is_empty());
+}
+
+/// All an attachment downloads stays within a limit: past it a running download is cancelled, in
+/// the agent's own context alone. What still runs when its connection ends is cancelled too.
+#[test]
+fn downloads_past_the_limit_are_cancelled() {
+    let cancel = |m: &Value| (m["method"].clone(), m["params"].clone());
+    let cancelled = |guid: &str| (json!("Browser.cancelDownload"), json!({ "guid": guid, "browserContextId": "AGENTCTX" }));
+    let mut c = Conn::a();
+    download_behavior(&mut c, "allow");
+    c.browser(download_begins("g1", A_PAGE));
+    assert!(browser_msgs(&c.browser(download_goes_on("g1", 1, DOWNLOAD_MAX - DOWNLOAD_MIN, "inProgress", None))).is_empty());
+    c.browser(download_goes_on("g1", DOWNLOAD_MAX - DOWNLOAD_MIN, DOWNLOAD_MAX - DOWNLOAD_MIN, "completed", None));
+    // The second one still fits, as small as a file counts; the third does not.
+    c.browser(download_begins("g2", A_PAGE));
+    assert!(browser_msgs(&c.browser(download_goes_on("g2", 1, 1, "inProgress", None))).is_empty());
+    c.browser(download_begins("g3", A_PAGE));
+    let out = c.browser(download_goes_on("g3", 1, 0, "inProgress", None));
+    assert_eq!(browser_msgs(&out).iter().map(cancel).collect::<Vec<_>>(), [cancelled("g3")]);
+    c.browser(download_goes_on("g3", 1, 0, "canceled", None));
+    // Attaching the same agent again does not start the count over.
+    c.reg.attach(&who("a"), remote());
+    assert!(!c.reg.received(&who("a"), "g4", DOWNLOAD_MIN));
+    // The connection ends while `g2` runs.
+    assert_eq!(browser_msgs(&c.f.close(&c.reg)).iter().map(cancel).collect::<Vec<_>>(), [cancelled("g2")]);
+    assert!(c.f.close(&c.reg).is_empty());
+}
+
+/// `SystemInfo.getInfo` passes (Playwright and Puppeteer probe it) without the browser's command
+/// line: it names the profile's folder.
+#[test]
+fn the_browsers_command_line_is_not_told() {
+    let mut c = Conn::a();
+    assert_eq!(browser_msgs(&c.agent(cmd(1, "SystemInfo.getInfo", json!({}), None))).len(), 1);
+    let info = json!({ "gpu": { "devices": [] }, "modelName": "", "modelVersion": "", "commandLine": "/opt/chrome --user-data-dir=/home/u/.teleflock/browser/profile" });
+    let told = agent_msgs(&c.browser(answer(1, info, None))).remove(0);
+    assert_eq!(told["result"], json!({ "gpu": { "devices": [] }, "modelName": "", "modelVersion": "", "commandLine": "" }));
+}
+
+/// TeleFlock's own pages and the DevTools port, however their address is written; every other
+/// server on loopback (the user's own) is not affected.
+#[test]
+fn what_is_off_limits() {
+    let limits = off_limits();
+    for url in [
+        "http://127.0.0.1:7420/", "http://127.0.0.1:7420/#/board", "http://localhost:7420/x?y", "http://LOCALHOST:7420", "http://localhost.:7420/",
+        "http://127.1:7420/", "http://2130706433:7420/", "http://0x7f.0.0.1:7420/", "http://127.0.0.2:7420/", "http://0.0.0.0:7420/", "http://0:7420/",
+        "http://[::1]:7420/", "http://[::]:7420/", "http://[::ffff:127.0.0.1]:7420/", "http://any.localhost:7420/", "https://127.0.0.1:7420/",
+        "http://user:pw@127.0.0.1:7420/", "ws://127.0.0.1:7420/ws", "blob:http://127.0.0.1:7420/0c1d6c5e-8a7f-4b8e-9d1c-2f3a4b5c6d7e", " http://127.0.0.1:7420/",
+        "http://127.0.0.1:9333/json/version", "http://localhost:9333/devtools/browser/x", "http://tauri.localhost/", "https://tauri.localhost/index.html",
+        "http://tauri.localhost:80/", "http://TAURI.localhost./",
+    ] {
+        assert!(limits.covers(url), "{url}");
+    }
+    for url in [
+        "http://127.0.0.1:3000/", "http://localhost:8080/7420/", "http://127.0.0.1/", "http://localhost/", "http://[::1]:5173/", "http://my.localhost/",
+        "http://192.168.1.5:7420/", "https://example.com:7420/", "https://example.com/?u=http://127.0.0.1:7420/", "http://tauri.localhost.example.com/",
+        "http://tauri.localhost:3000/", "about:blank", "data:text/html,http://127.0.0.1:7420/", "tauri://localhost/", "", "7420",
+    ] {
+        assert!(!limits.covers(url), "{url}");
+    }
+    // A devserver on all addresses is TeleFlock's on each of them.
+    let all = OffLimits::new(&["http://0.0.0.0:7420".to_string()], DEVTOOLS);
+    assert!(all.covers("http://192.168.1.5:7420/") && all.covers("http://[fd7a::1]:7420/") && all.covers("http://localhost:7420/"));
+    assert!(!all.covers("https://example.com:7420/") && !all.covers("http://192.168.1.5:3000/"));
+    let one = OffLimits::new(&["http://100.64.1.2:7420".to_string()], DEVTOOLS);
+    assert!(one.covers("http://100.64.1.2:7420/") && !one.covers("http://100.64.1.3:7420/") && !one.covers("http://127.0.0.1:7420/"));
+    // What the browser asks about (`Fetch` patterns) holds all of it.
+    let patterns: Vec<String> = limits.patterns().iter().map(|p| p["urlPattern"].as_str().unwrap().to_string()).collect();
+    assert_eq!(patterns, ["*:7420/*", "*:9333/*", "*tauri.localhost*"]);
+    assert_eq!(OffLimits::new(&["http://127.0.0.1".into(), "https://localhost".into()], 1).patterns(), [
+        json!({ "urlPattern": "*:1/*" }),
+        json!({ "urlPattern": "http://*" }),
+        json!({ "urlPattern": "https://*" }),
+    ]);
+}
+
+#[test]
+fn commands_that_name_what_is_off_limits_are_refused() {
+    let mut c = Conn::a();
+    let (_, page_s, _) = a_with_page(&mut c);
+    let pauses = json!({ "method": "Fetch.requestPaused", "params": { "requestId": "interception-job-1.0", "request": { "url": "https://a.example/" } }, "sessionId": page_s });
+    c.browser(pauses);
+    for (i, url) in ["http://127.0.0.1:7420/", "http://localhost:9333/json/version", "http://tauri.localhost/"].iter().enumerate() {
+        for (j, (method, params, session)) in [
+            ("Page.navigate", json!({ "url": url }), Some(page_s)),
+            ("Target.createTarget", json!({ "url": url }), None),
+            ("Fetch.continueRequest", json!({ "requestId": "interception-job-1.0", "url": url }), Some(page_s)),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = (10 * (i + 1) + j) as i64;
+            assert_error(&c.agent(cmd(id, method, params, session)), id, -32000, "agents may not open TeleFlock's own page or the browser's own DevTools");
+        }
+    }
+    // The user's own server on another port of this device works.
+    assert_eq!(browser_msgs(&c.agent(cmd(90, "Page.navigate", json!({ "url": "http://127.0.0.1:3000/" }), Some(page_s)))).len(), 1);
+    assert_eq!(browser_msgs(&c.agent(cmd(91, "Target.createTarget", json!({ "url": "http://localhost:3000/" }), None))).len(), 1);
+}
+
+/// A page is what answers its request: an agent that intercepts requests is never asked about one
+/// for an address that is off limits, and answers only what it was asked about.
+#[test]
+fn an_agent_never_answers_a_request_for_what_is_off_limits() {
+    let mut c = Conn::a();
+    let (_, page_s, frame_s) = a_with_page(&mut c);
+    assert_eq!(browser_msgs(&c.agent(cmd(20, "Fetch.enable", json!({ "patterns": [{ "urlPattern": "*" }] }), Some(page_s)))).len(), 1);
+    c.browser(answer(20, json!({}), Some(page_s)));
+    let paused = |id: &str, url: &str, session: &str| {
+        json!({ "method": "Fetch.requestPaused", "params": { "requestId": id, "request": { "url": url, "method": "GET", "headers": {} }, "frameId": A_PAGE, "resourceType": "Document" }, "sessionId": session })
+    };
+    // One of its own: it hears of it, and answers it once.
+    let own = paused("interception-job-1.0", "https://a.example/", page_s);
+    assert_eq!(agent_msgs(&c.browser(own.clone())), vec![own]);
+    let fulfill = |id: &str| json!({ "requestId": id, "responseCode": 200, "body": "PHNjcmlwdD4=" });
+    assert_eq!(browser_msgs(&c.agent(cmd(21, "Fetch.fulfillRequest", fulfill("interception-job-1.0"), Some(page_s)))).len(), 1);
+    c.browser(answer(21, json!({}), Some(page_s)));
+    assert_error(&c.agent(cmd(22, "Fetch.fulfillRequest", fulfill("interception-job-1.0"), Some(page_s))), 22, -32602, "Invalid InterceptionId.");
+    // TeleFlock's origin, the DevTools port (a page's own navigation, a redirect, a frame): each
+    // fails at once, unseen, and guessing its id does not help.
+    for (n, (url, session)) in [("http://tauri.localhost/", page_s), ("http://127.0.0.1:7420/", page_s), ("http://127.0.0.1:9333/json/version", frame_s)].into_iter().enumerate() {
+        let id = format!("interception-job-2.{n}");
+        let out = c.browser(paused(&id, url, session));
+        assert!(agent_msgs(&out).is_empty(), "{url}: {out:?}");
+        let sent = browser_msgs(&out);
+        assert_eq!((sent.len(), &sent[0]["method"], &sent[0]["sessionId"]), (1, &json!("Fetch.failRequest"), &json!(session)));
+        assert_eq!(sent[0]["params"], json!({ "requestId": id, "errorReason": "Aborted" }));
+        assert!(c.browser(answer(sent[0]["id"].as_i64().unwrap(), json!({}), Some(session))).is_empty());
+        for (i, method) in ["Fetch.fulfillRequest", "Fetch.continueRequest", "Fetch.continueResponse", "Fetch.continueWithAuth", "Fetch.failRequest"].iter().enumerate() {
+            let k = (30 + 10 * n + i) as i64;
+            assert_error(&c.agent(cmd(k, method, fulfill(&id), Some(session))), k, -32602, "Invalid InterceptionId.");
+        }
+    }
+    // An id of one session is not one of another; interception turned off forgets them.
+    c.browser(paused("interception-job-3.0", "https://a.example/3", page_s));
+    assert_error(&c.agent(cmd(80, "Fetch.continueRequest", json!({ "requestId": "interception-job-3.0" }), Some(frame_s))), 80, -32602, "Invalid InterceptionId.");
+    assert_eq!(browser_msgs(&c.agent(cmd(81, "Fetch.disable", json!({}), Some(page_s)))).len(), 1);
+    assert_error(&c.agent(cmd(82, "Fetch.continueRequest", json!({ "requestId": "interception-job-3.0" }), Some(page_s))), 82, -32602, "Invalid InterceptionId.");
+}
+
+/// A page that shows what is off limits, whoever's it is: agents don't see it and lose the sessions
+/// they have on it, for as long as it is open: the browser says where a page goes before it is there.
+#[test]
+fn a_page_at_what_is_off_limits_does_not_exist_for_agents() {
+    let mut c = Conn::new(shared(), "a", A_BROWSER);
+    let (tab_s, page_s, _) = a_with_page(&mut c);
+    assert_eq!(c.reg.id_vis(&who("a"), USER_PAGE), Vis::Shared);
+    for page in [USER_PAGE, A_PAGE] {
+        c.reg.target_seen(&info(page, "page", "http://127.0.0.1:7420/#/board"), false);
+        assert_eq!(c.reg.id_vis(&who("a"), page), Vis::Foreign, "{page}");
+    }
+    assert!(!c.reg.has_live_tab(&who("a")) && c.reg.newest_own(&who("a")).is_none(), "no tab to open pages in");
+    let ended: Vec<Value> = agent_msgs(&c.reconcile()).iter().filter(|m| m["method"] == "Target.detachedFromTarget").map(|m| m["params"]["sessionId"].clone()).collect();
+    assert!(ended.contains(&json!(page_s)) && ended.contains(&json!(tab_s)), "{ended:?}");
+    assert_error(&c.agent(cmd(50, "Runtime.evaluate", json!({ "expression": "1" }), Some(page_s))), 50, -32001, "Session with given id not found");
+    assert_error(&c.agent(cmd(51, "Target.attachToTarget", json!({ "targetId": USER_PAGE, "flatten": true }), None)), 51, -32602, "No target with given id found");
+    for page in [USER_PAGE, A_PAGE] {
+        c.reg.target_seen(&info(page, "page", "https://a.example/"), false);
+        assert_eq!(c.reg.id_vis(&who("a"), page), Vis::Foreign, "{page}");
+    }
+    assert!(!c.reg.has_live_tab(&who("a")));
+    // The next page of the user's is any other again.
+    c.reg.target_gone(USER_PAGE);
+    c.reg.target_seen(&info("NEXTPAGE", "page", "https://a.example/"), true);
+    assert_eq!(c.reg.id_vis(&who("a"), "NEXTPAGE"), Vis::Shared);
+}
+
+/// The proxy's own connection has the browser fail every request for what is off limits, whoever
+/// makes it, from the first agent on until the browser starts anew: what agents leave there runs
+/// on. What ran before gets its loaders made anew, twice, before the guard counts.
+#[test]
+fn the_monitor_guards_what_is_off_limits_once_an_agent_was_there() {
+    let sent = |cmds: Vec<String>| cmds.iter().map(|c| serde_json::from_str::<Value>(c).unwrap()).collect::<Vec<_>>();
+    let id = |cmd: &Value| cmd["id"].as_i64().unwrap();
+    let preloads = |on: bool| json!({ "method": "Preload.preloadEnabledStateUpdated", "params": { "disabledByPreference": !on, "disabledByDataSaver": false }, "sessionId": "RENEW" });
+    let mut reg = Registry::default();
+    reg.off_limits = off_limits();
+    let mut mon = Monitor::default();
+    assert!(mon.guard(&reg).is_none(), "no agent was there");
+    reg.attach(&who("a"), remote());
+    let on = sent(mon.guard(&reg).into_iter().collect()).remove(0);
+    assert_eq!((&on["method"], &on["params"]), (&json!("Fetch.enable"), &json!({ "patterns": off_limits().patterns() })));
+    assert!(mon.guard(&reg).is_none(), "asked once");
+    assert!(mon.renew_at().is_none() && mon.renew().is_none(), "not before the browser answered");
+    assert!(mon.on_message(&mut reg, &answer(id(&on), json!({}), None)).is_empty());
+    let first = mon.renew_at().expect("at once");
+    // A frame that was on its way the first time is there the second time.
+    let first_time = vec![(USER_PAGE, "page"), (WORKER, "service_worker")];
+    let second_time = vec![(USER_PAGE, "page"), ("OOPIF1", "iframe"), (WORKER, "service_worker")];
+    for ran in [first_time, second_time] {
+        assert!(!reg.guarded);
+        let list = sent(mon.renew().into_iter().collect()).remove(0);
+        assert_eq!((&list["method"], &list["params"]), (&json!("Target.getTargets"), &json!({ "filter": [{}] })));
+        let all: Vec<Value> = ran.iter().chain(&[(USER_TAB, "tab"), ("W1", "worker"), ("BROWSER", "browser")]).map(|(t, kind)| info(t, kind, "https://mail.example/")).collect();
+        let attach = sent(mon.on_message(&mut reg, &answer(id(&list), json!({ "targetInfos": all }), None)));
+        assert_eq!(attach.iter().map(|a| a["params"].clone()).collect::<Vec<_>>(), ran.iter().map(|(t, _)| json!({ "targetId": t, "flatten": true })).collect::<Vec<_>>());
+        for (a, (target, kind)) in attach.iter().zip(&ran) {
+            assert_eq!((&a["method"], a.get("sessionId")), (&json!("Target.attachToTarget"), None));
+            assert!(!reg.guarded, "{target} is not renewed yet");
+            if *kind == "service_worker" {
+                // It went meanwhile.
+                mon.on_message(&mut reg, &json!({ "id": a["id"], "error": { "code": -32602, "message": "No target with given id found" } }));
+                continue;
+            }
+            let out = sent(mon.on_message(&mut reg, &attached("RENEW", info(target, kind, "https://mail.example/"), false, None)));
+            assert_eq!((&out[0]["method"], &out[0]["params"], &out[0]["sessionId"]), (&json!("Fetch.enable"), &json!({ "patterns": [] }), &json!("RENEW")));
+            assert_eq!((&out[1]["method"], &out[1]["sessionId"]), (&json!("Preload.enable"), &json!("RENEW")));
+            assert_eq!((&out[2]["method"], &out[2]["params"], out[2].get("sessionId")), (&json!("Target.detachFromTarget"), &json!({ "sessionId": "RENEW" }), None));
+            mon.on_message(&mut reg, &answer(id(a), json!({ "sessionId": "RENEW" }), None));
+            mon.on_message(&mut reg, &preloads(false));
+            mon.on_message(&mut reg, &answer(id(&out[2]), json!({}), None));
+        }
+    }
+    assert!(reg.guarded && mon.guard(&reg).is_none());
+    assert!(mon.renew_at().is_some_and(|last| last > first), "once more, for what was slow to arrive");
+    assert!(mon.renew().is_some() && mon.renew_at().is_none() && reg.guarded);
+    // Every request the browser asks about: what is off limits fails (the tab stays where it is),
+    // the rest goes on as it was.
+    for (url, method, params) in [
+        ("http://127.0.0.1:9333/json/version", "Fetch.failRequest", json!({ "requestId": "r", "errorReason": "Aborted" })),
+        ("http://tauri.localhost/", "Fetch.failRequest", json!({ "requestId": "r", "errorReason": "Aborted" })),
+        ("https://example.com:7420/", "Fetch.continueRequest", json!({ "requestId": "r" })),
+    ] {
+        let out = mon.on_message(&mut reg, &json!({ "method": "Fetch.requestPaused", "params": { "requestId": "r", "request": { "url": url } } }));
+        let out: Value = serde_json::from_str(&out[0]).unwrap();
+        assert_eq!((&out["method"], &out["params"]), (&json!(method), &params), "{url}");
+    }
+    // The agent goes, what it left does not.
+    reg.detach(&who("a"));
+    assert!(reg.guarded && reg.needs_guard);
+    // Another browser: nothing of it is there.
+    reg.reset();
+    assert!(!reg.guarded && Monitor::default().guard(&reg).is_none());
+    // An agent still attached is there from its start. Refused by the browser: nobody is served,
+    // and it is not asked over and over.
+    reg.attach(&who("b"), remote());
+    reg.reset();
+    let mut mon = Monitor::default();
+    let on = sent(mon.guard(&reg).into_iter().collect()).remove(0);
+    mon.on_message(&mut reg, &json!({ "id": on["id"], "error": { "code": -32601, "message": "'Fetch.enable' wasn't found" } }));
+    assert!(!reg.guarded && mon.guard(&reg).is_none());
+    // Nor by one that fetches pages ahead, which open without a request.
+    let mut mon = Monitor::default();
+    let on = sent(mon.guard(&reg).into_iter().collect()).remove(0);
+    mon.on_message(&mut reg, &answer(id(&on), json!({}), None));
+    for _ in 0..2 {
+        let list = sent(mon.renew().into_iter().collect()).pop();
+        mon.on_message(&mut reg, &preloads(true));
+        if let Some(list) = list {
+            mon.on_message(&mut reg, &answer(id(&list), json!({ "targetInfos": [] }), None));
+        }
+    }
+    assert!(!reg.guarded && mon.guard(&reg).is_none() && mon.renew_at().is_none());
 }
 
 /// A's tab session and its page session (with a frame session under the page), as Puppeteer
@@ -914,7 +1266,7 @@ fn registry_tracks_owners_detach_and_page_swaps() {
     assert!(tabs.iter().all(|t| t.target_id != USER_PAGE), "a lent tab goes back to the user");
     let b = tabs.iter().find(|t| t.target_id == B_PAGE).unwrap();
     assert!(b.detached && !b.lent);
-    reg.attach(&who("b"));
+    reg.attach(&who("b"), remote());
     assert!(!reg.tabs().iter().find(|t| t.target_id == B_PAGE).unwrap().detached);
     // A prerendered page activated in A's tab: still A's.
     reg.tab_shows(A_TAB, &info("NEWPAGEINTAB", "page", "https://next.example/"));
@@ -994,6 +1346,7 @@ fn http_requests_hosts_and_lists() {
     for no in ["evil.example:9222", "127.0.0.1.nip.io", "localhost.evil"] {
         assert!(!host_ok(Some(no)), "{no}");
     }
+    let host = "127.0.0.1:41234/5ecre7";
     let entries = vec![
         json!({ "id": USER_PAGE, "type": "page", "url": "https://mail.example/" }),
         json!({ "id": B_PAGE, "type": "page", "url": "about:blank" }),
@@ -1002,16 +1355,42 @@ fn http_requests_hosts_and_lists() {
         json!({ "id": UI_PAGE, "type": "browser_ui", "url": "chrome://webui-toolbar.top-chrome/" }),
     ];
     let reg = world();
-    let list = list_for(entries.clone(), 9333, "127.0.0.1:41234", |id| reg.id_vis(&who("a"), id).rank());
+    let list = list_for(entries.clone(), 9333, host, |id| reg.id_vis(&who("a"), id).rank());
     assert_eq!(list.len(), 1);
-    assert_eq!(list[0]["webSocketDebuggerUrl"], format!("ws://127.0.0.1:41234/devtools/page/{A_PAGE}"));
-    assert!(list[0]["devtoolsFrontendUrl"].as_str().unwrap().contains("ws=127.0.0.1:41234/devtools/page/"));
+    assert_eq!(list[0]["webSocketDebuggerUrl"], format!("ws://127.0.0.1:41234/5ecre7/devtools/page/{A_PAGE}"));
+    assert!(list[0]["devtoolsFrontendUrl"].as_str().unwrap().contains("ws=127.0.0.1:41234/5ecre7/devtools/page/"));
     // Shared: the user's page too, after the agent's own (whatever the browser's order).
     let reg = shared();
-    let list = list_for(entries, 9333, "127.0.0.1:41234", |id| reg.id_vis(&who("a"), id).rank());
+    let list = list_for(entries, 9333, host, |id| reg.id_vis(&who("a"), id).rank());
     let listed: Vec<&str> = list.iter().map(|e| e["id"].as_str().unwrap()).collect();
     assert_eq!(listed, [A_PAGE, USER_PAGE]);
-    assert_eq!(list[1]["webSocketDebuggerUrl"], format!("ws://127.0.0.1:41234/devtools/page/{USER_PAGE}"));
+    assert_eq!(list[1]["webSocketDebuggerUrl"], format!("ws://127.0.0.1:41234/5ecre7/devtools/page/{USER_PAGE}"));
+}
+
+/// A request carries its attachment's secret as the first segment of its path, or, from an omp
+/// whose Puppeteer asks at the root, as the password of a login.
+#[test]
+fn requests_carry_the_attachments_secret() {
+    let secret = Attachment::new(false, Path::new(DOWNLOADS)).secret;
+    assert!(secret.len() >= 32 && secret.bytes().all(|b| b.is_ascii_alphanumeric()), "{secret}");
+    assert_ne!(secret, Attachment::new(false, Path::new(DOWNLOADS)).secret);
+    let asks = |path: &str, login: Option<&str>| {
+        use base64::Engine as _;
+        let login = login.map(|l| format!("Authorization: Basic {}\r\n", base64::engine::general_purpose::STANDARD.encode(l))).unwrap_or_default();
+        let (r, _) = parse(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:1\r\n{login}\r\n").as_bytes()).unwrap().unwrap();
+        r.path_with(&secret).map(String::from)
+    };
+    for path in ["/json/version", "/json/new?https://a.example/", "/devtools/browser/x"] {
+        assert_eq!(asks(&format!("/{secret}{path}"), None).as_deref(), Some(path));
+        assert_eq!(asks(path, Some(&format!("tf:{secret}"))).as_deref(), Some(path));
+    }
+    let (short, long, upper) = (&secret[1..], format!("{secret}0"), secret.to_uppercase());
+    for path in ["/json/version", "/", "//json/version", &format!("/{short}/json/version"), &format!("/{long}/json/version"), &format!("/x/{secret}/json/version"), &format!("/json/version?{secret}")] {
+        assert_eq!(asks(path, None), None, "{path}");
+    }
+    for login in [String::from("tf:"), format!("{secret}:"), format!("tf:{short}"), format!("tf:{long}"), upper] {
+        assert_eq!(asks("/json/version", Some(&login)), None, "{login}");
+    }
 }
 
 #[test]
@@ -1108,7 +1487,7 @@ fn an_attachment_is_a_host_and_an_agent() {
     // The same agent id on another host is another attachment: `h1/a`'s tabs do not exist for it.
     let elsewhere = AttachKey { host_id: "h2".into(), agent_id: "a".into() };
     let mut reg = world();
-    reg.attach(&elsewhere);
+    reg.attach(&elsewhere, remote());
     reg.opened(&elsewhere, "H2PAGE");
     assert_eq!(reg.id_vis(&who("a"), A_PAGE), Vis::Mine);
     assert_eq!(reg.id_vis(&elsewhere, A_PAGE), Vis::Foreign);
@@ -1677,7 +2056,7 @@ fn a_lent_tab_the_user_locked_stays_on_its_page_and_open() {
     assert_eq!(browser_msgs(&c.agent(cmd(22, "Target.closeTarget", json!({ "targetId": USER_TAB }), None))).len(), 1);
     // An agent whose only tab is a locked lent one has no tab to open pages in: it gets a blank one.
     let mut reg = world();
-    reg.attach(&who("c"));
+    reg.attach(&who("c"), remote());
     reg.lend(USER_PAGE, &who("c")).unwrap();
     assert!(reg.has_live_tab(&who("c")));
     reg.lock(USER_PAGE, true).unwrap();

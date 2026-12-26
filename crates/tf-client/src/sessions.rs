@@ -16,6 +16,11 @@
 //! again, waiting longer each time, as long as the UI has the session open; one that cannot work
 //! ends the session for the UI (`ended`, with the reason).
 //!
+//! The app's page opens with `stream`: all it shows comes as session events, in the order the
+//! mirror applied them, and a copy held of the session shows at once, marked `cached`, while the
+//! mirror catches up behind it like after a lost link. The page never waits for a host to show
+//! what it has, and never keeps an old copy for the newest rows: `cached` stays until they came.
+//!
 //! With an older hostd, opens and events pass through unchanged; the mirror only remembers what
 //! to re-open after a reconnect.
 
@@ -186,6 +191,12 @@ impl Data {
         }
     }
 
+    /// Host state names `last_row` as the transcript's newest row and it is not here: messages
+    /// were lost (or are on their way right now).
+    fn lacks(&self, last_row: Option<&str>) -> bool {
+        last_row.is_some_and(|id| self.index(id).is_none())
+    }
+
     fn index(&self, id: &str) -> Option<usize> {
         self.rows.iter().rposition(|r| r.item.id() == id)
     }
@@ -218,7 +229,13 @@ impl Data {
             cursor: if has_more { self.rows.get(start).map(|r| r.item.id().to_owned()) } else { None },
             ui: self.ui.clone(),
             sync: None,
+            cached: None,
         }
+    }
+
+    /// [`Self::window`] for a page that gets the host's newest rows later.
+    fn copy(&self, agent_id: &str, n: usize) -> SessionSnapshot {
+        SessionSnapshot { cached: Some(true), ..self.window(agent_id, n) }
     }
 
     /// Folds a snapshot hostd sent with `sync` (an open, a live reset) into what `prev` holds.
@@ -420,6 +437,8 @@ pub struct AgentHint {
     /// it working, nothing waits on the user) and hostd's own copy has no tool open and nothing
     /// streaming.
     pub finished: bool,
+    /// The newest row of hostd's transcript (`Liveness::last_row`; hosts ≥ 0.10.3).
+    pub last_row: Option<String>,
 }
 
 /// Where a mirror's subscription stands.
@@ -669,6 +688,14 @@ impl Sessions {
         }
     }
 
+    /// Nobody has `agent_id` open, and no open of it is under way.
+    pub fn is_closed(&self, agent_id: &str) -> bool {
+        self.get(agent_id).is_none_or(|m| {
+            let st = m.lock();
+            !st.wanted && matches!(st.sub, Sub::None)
+        })
+    }
+
     /// The UI went away (webview reload): nothing is open any more. Returns what was.
     pub fn page_closed(&self) -> Vec<String> {
         let mut open = Vec::new();
@@ -755,7 +782,7 @@ pub fn on_event(host: &Arc<dyn SessionHost>, link: u64, agent_id: String, ev: Se
     };
     let gap = m.lock().event(host.as_ref(), &agent_id, link, ev, seq);
     if gap {
-        tokio::spawn(repair(host.clone(), link, m, true));
+        tokio::spawn(repair(host.clone(), link, m, Why::Gap));
     }
 }
 
@@ -921,14 +948,24 @@ async fn sync_open(host: &Arc<dyn SessionHost>, link: &Arc<Link>, m: &Arc<Mirror
     Err(internal("the session kept changing under its re-opens").retryable())
 }
 
-/// Re-opens `m` on link `link`: right away after a gap (`gap`; unless another open got there
-/// first), else after a re-open that failed. One that finds no answer (or no session: the bridge
-/// reconnecting) is tried again after [`RETRY_FIRST`], twice as long each time up to
-/// [`RETRY_MAX`], while the UI has the session open and the link is up (a reconnect re-opens it
-/// otherwise). One that cannot work ends the session for the UI.
-async fn repair(host: Arc<dyn SessionHost>, link: u64, m: Arc<Mirror>, gap: bool) {
+/// Why [`repair`] opens a mirror again.
+#[derive(Clone, Copy, PartialEq)]
+enum Why {
+    /// Messages were lost: at once, unless another open got there first.
+    Gap,
+    /// The UI opened it and shows a copy meanwhile ([`open`]): at once.
+    Asked,
+    /// It is not subscribed (a re-open failed, the self-heal gave the subscription up): in a while.
+    Again,
+}
+
+/// Re-opens `m` on link `link`, now or after a while ([`Why`]). One that finds no answer (or no
+/// session: the bridge reconnecting) is tried again after [`RETRY_FIRST`], twice as long each time
+/// up to [`RETRY_MAX`], while the UI has the session open and the link is up (a reconnect re-opens
+/// it otherwise). One that cannot work ends the session for the UI.
+async fn repair(host: Arc<dyn SessionHost>, link: u64, m: Arc<Mirror>, why: Why) {
     let mut wait = RETRY_FIRST;
-    let mut first = gap;
+    let mut first = why != Why::Again;
     loop {
         if !first {
             tokio::time::sleep(wait).await;
@@ -939,7 +976,7 @@ async fn repair(host: Arc<dyn SessionHost>, link: u64, m: Arc<Mirror>, gap: bool
             let Some(l) = host.link().filter(|l| l.id == link && !l.is_closed()) else { return };
             let (limit, closes) = {
                 let mut st = m.lock();
-                if first {
+                if first && why == Why::Gap {
                     if !matches!(st.sub, Sub::Opening { link: x, .. } if x == link) {
                         return;
                     }
@@ -1014,7 +1051,7 @@ pub fn heal_due(host: &Arc<dyn SessionHost>) {
             true
         };
         if heal {
-            tokio::spawn(repair(host.clone(), link.id, m, false));
+            tokio::spawn(repair(host.clone(), link.id, m, Why::Again));
         }
     }
 }
@@ -1023,21 +1060,38 @@ pub fn heal_due(host: &Arc<dyn SessionHost>) {
 /// window ([`crate::Engine::resend_sessions`]: a UI subscriber lost events). Emitted under the
 /// mirror's lock, like every event of it, so it is in order with them. A plain subscription is left
 /// alone: its events go straight to the UI, so the rows its mirror holds are older than the UI's.
+/// The rows of an agent that ended are with the host alone: asked for again.
 pub fn resend(host: &Arc<dyn SessionHost>) {
+    let link = host.link().filter(|l| l.features.session_sync);
     for m in host.sessions().all() {
-        let st = m.lock();
-        if !st.wanted || !matches!(st.sub, Sub::Live { seq: Some(_), .. }) {
+        let mut st = m.lock();
+        if !st.wanted {
             continue;
         }
-        if let Some(d) = &st.data {
-            host.emit(&m.agent_id, SessionEvent::Reset { snapshot: d.window(&m.agent_id, st.limit.max(1)) });
+        match (&st.sub, &link) {
+            (Sub::Live { seq: Some(_), .. }, _) => {
+                if let Some(d) = &st.data {
+                    host.emit(&m.agent_id, SessionEvent::Reset { snapshot: d.window(&m.agent_id, st.limit.max(1)) });
+                }
+            }
+            (Sub::Live { link: on, seq: None }, Some(l)) if *on == l.id && !st.plain => {
+                st.sub = Sub::None;
+                drop(st);
+                tokio::spawn(repair(host.clone(), l.id, m, Why::Asked));
+            }
+            _ => {}
         }
     }
 }
 
-/// A failed `session.open` worth trying again: no answer, or no session yet.
+/// A failed `session.open` worth trying again: no answer, no session yet, or the host says so.
 fn retry_later(e: &ApiError) -> bool {
-    matches!(e.code.as_str(), "not_connected" | "timeout")
+    e.retryable || matches!(e.code.as_str(), "not_connected" | "timeout")
+}
+
+/// The answer to an open with `stream`: the session events say the rest.
+fn streamed() -> Value {
+    serde_json::json!({ "streamed": true })
 }
 
 /// An open the UI (or a page close) closed before it finished: it does not count as open.
@@ -1062,10 +1116,13 @@ impl OpenTicket {
     }
 }
 
-/// `session.open` from the UI (`t`: taken when it arrived).
+/// `session.open` from the UI (`t`: taken when it arrived). With `stream` a copy held of the session
+/// goes out at once, the answer with it, and [`repair`] brings it up to date for as long as that
+/// takes; an open with nothing to show meanwhile answers, or fails, once hostd did.
 pub async fn open(host: &Arc<dyn SessionHost>, link: &Arc<Link>, p: &SessionOpenParams, t: &OpenTicket) -> Result<Value, ApiError> {
     let agent = p.agent_id.as_str();
     let limit = p.limit.map_or(DEFAULT_LIMIT, |l| (l as usize).clamp(1, 2000));
+    let stream = p.stream == Some(true);
     let (m, closes) = (&t.m, t.closes);
     let _one = m.opening.lock().await;
     if m.lock().closes != closes {
@@ -1087,7 +1144,8 @@ pub async fn open(host: &Arc<dyn SessionHost>, link: &Arc<Link>, p: &SessionOpen
         true
     };
     if !link.features.session_sync {
-        let v = link.request("session.open", serde_json::to_value(p).map_err(internal)?, DEFAULT_TIMEOUT).await?;
+        let ask = SessionOpenParams { stream: None, ..p.clone() };
+        let v = link.request("session.open", serde_json::to_value(ask).map_err(internal)?, DEFAULT_TIMEOUT).await?;
         if !opened(Some(Sub::Live { link: link.id, seq: None })) {
             // hostd subscribed all the same: release it, or it streams to us until the link ends.
             let _ = link.request("session.close", serde_json::json!({ "agentId": agent }), DEFAULT_TIMEOUT).await;
@@ -1095,44 +1153,75 @@ pub async fn open(host: &Arc<dyn SessionHost>, link: &Arc<Link>, p: &SessionOpen
         }
         return Ok(v);
     }
+    let hint = host.agent(agent);
     // Subscribed on this link already (another tab, the UI re-opening after our reconnect).
     {
-        let st = m.lock();
+        let mut st = m.lock();
         if let (Sub::Live { link: l, seq: Some(_) }, Some(d)) = (&st.sub, &st.data)
             && *l == link.id
         {
-            let snap = d.window(agent, limit);
-            drop(st);
-            if !opened(None) {
-                return Err(closed_while_opening());
+            if stream && d.lacks(hint.last_row.as_deref()) {
+                // Not all of it came: hostd has the rest, whatever became of the subscription.
+                log::info!("session {agent}: its newest row at the host is not here; re-opening");
+                st.sub = Sub::None;
+            } else {
+                let snapshot = d.window(agent, limit);
+                if st.closes != closes {
+                    return Err(closed_while_opening());
+                }
+                st.wanted = true;
+                st.limit = limit;
+                st.used = Instant::now();
+                if !stream {
+                    return serde_json::to_value(&snapshot).map_err(internal);
+                }
+                // Under the mirror's lock, like every event of it: in order with them.
+                host.emit(agent, SessionEvent::Reset { snapshot });
+                return Ok(streamed());
             }
-            return serde_json::to_value(&snap).map_err(internal);
         }
     }
-    let hint = host.agent(agent);
     if let Some(sid) = &hint.session_id {
         load(host, m, sid).await;
     }
     {
         // The cached rows show at once; the delta follows.
-        let st = m.lock();
+        let mut st = m.lock();
         if st.closes != closes {
             // Closed while the cache loaded: nothing to open at hostd.
             return Err(closed_while_opening());
         }
-        if !st.wanted
-            && hint.live
-            && let Some(d) = st.data.as_ref().filter(|d| hint.session_id.as_deref() == Some(d.session_id.as_str()))
-        {
-            host.emit(agent, SessionEvent::Reset { snapshot: d.window(agent, limit) });
+        // What a plain subscription's mirror holds is older than what the UI got past it.
+        let held = st.data.as_ref().filter(|d| hint.live && !st.plain && hint.session_id.as_deref() == Some(d.session_id.as_str()));
+        if let Some(snapshot) = held.map(|d| d.copy(agent, limit)) {
+            if stream {
+                host.emit(agent, SessionEvent::Reset { snapshot });
+                st.wanted = true;
+                st.limit = limit;
+                st.used = Instant::now();
+                // An agent that had ended, opened then, left an answer without a subscription.
+                st.sub = Sub::None;
+                drop(st);
+                // Once this open lets go of its turn.
+                tokio::spawn(repair(host.clone(), link.id, m.clone(), Why::Asked));
+                return Ok(streamed());
+            }
+            if !st.wanted {
+                host.emit(agent, SessionEvent::Reset { snapshot });
+            }
         }
     }
-    let plain = sync_open(host, link, m, limit, hint.session_id.as_deref(), false, closes).await?;
+    // A page that has it open already hears of what another caller's open brought.
+    let announce = stream || m.lock().wanted;
+    let plain = sync_open(host, link, m, limit, hint.session_id.as_deref(), announce, closes).await?;
     if !opened(None) {
         // Closed once `sync_open` went live: nothing stays subscribed, here or at hostd.
         m.lock().sub = Sub::None;
         let _ = link.request("session.close", serde_json::json!({ "agentId": agent }), DEFAULT_TIMEOUT).await;
         return Err(closed_while_opening());
+    }
+    if stream {
+        return Ok(streamed());
     }
     match plain {
         Some(v) => Ok(v),
@@ -1170,6 +1259,8 @@ fn offline_caps() -> Capabilities {
         subagent_retry: false,
         refusal_retry: false,
         shell: false,
+        btw_inject: false,
+        btw_aside: false,
     }
 }
 
@@ -1199,12 +1290,16 @@ pub async fn open_offline(host: &Arc<dyn SessionHost>, p: &SessionOpenParams, t:
             // Marked open now, it would be subscribed by the next link, for a UI that let it go.
             return Some(Err(closed_while_opening()));
         }
-        let mut snap = st.data.as_ref().filter(|d| d.session_id == sid)?.window(agent, limit);
+        let mut snap = st.data.as_ref().filter(|d| d.session_id == sid)?.copy(agent, limit);
         snap.meta.caps = offline_caps();
         snap.ui = None;
         st.wanted = true;
         st.limit = limit;
         st.used = Instant::now();
+        if p.stream == Some(true) {
+            host.emit(agent, SessionEvent::Reset { snapshot: snap });
+            return Some(Ok(streamed()));
+        }
         snap
     };
     Some(serde_json::to_value(&snap).map_err(internal))
@@ -1346,7 +1441,7 @@ pub async fn reopen(host: Arc<dyn SessionHost>, link: Arc<Link>) {
             Err(_) if !m.lock().wanted => {}
             Err(e) if retry_later(&e) => {
                 log::info!("session {agent}: re-open failed ({}); trying again", e.message);
-                tokio::spawn(repair(host.clone(), link.id, m.clone(), false));
+                tokio::spawn(repair(host.clone(), link.id, m.clone(), Why::Again));
             }
             Err(e) => {
                 {
@@ -1416,7 +1511,7 @@ pub(crate) mod tests {
     use tf_proto::{ClientInfo, ClientMsg, HostState, OmpMode, PROTOCOL_VERSION, QueueInfo, ServerMsg, StatePatch};
 
     pub(crate) fn user(id: &str, text: &str) -> TranscriptItem {
-        TranscriptItem::User(UserItem { id: id.into(), at: 1, text: text.into(), images: vec![], author: None, steering: false, synthetic: false })
+        TranscriptItem::User(UserItem { id: id.into(), at: 1, text: text.into(), images: vec![], author: None, steering: false, synthetic: false, from_btw: false })
     }
 
     fn assistant(id: &str, text: &str) -> TranscriptItem {
@@ -1441,6 +1536,9 @@ pub(crate) mod tests {
             artifact: None,
             user_run: None,
             mcp: None,
+            label: None,
+            jobs: None,
+            setting: None,
         })
     }
 
@@ -1511,6 +1609,7 @@ pub(crate) mod tests {
                 meta_hash: "m2".into(),
                 meta_same,
             }),
+            cached: None,
         }
     }
 
@@ -1572,6 +1671,7 @@ pub(crate) mod tests {
                 meta_hash: "m".into(),
                 meta_same: false,
             }),
+            cached: None,
         };
         assert_eq!(ids(&Data::merge(Some(&prev), full("h-u3")).unwrap().rows), ["u0", "u1", "u2", "u3", "u4", "u5"]);
         assert_eq!(ids(&Data::merge(Some(&prev), full("other")).unwrap().rows), ["u3", "u4", "u5"]);
@@ -1770,12 +1870,14 @@ pub(crate) mod tests {
         closes: usize,
         /// The next `session.open`s fail with these error codes.
         fail_opens: VecDeque<&'static str>,
+        /// The agent's omp is gone (a parked or ended card): its rows, and no subscription.
+        ended: bool,
         gate: Option<Gate>,
     }
 
     impl HostSide {
         fn new(rows: Vec<TranscriptItem>, meta: SessionMeta) -> HostSide {
-            HostSide { rows, meta, tree_rev: 1, fanout: Fanout::default(), opened: Vec::new(), open_requests: 0, closes: 0, fail_opens: VecDeque::new(), gate: None }
+            HostSide { rows, meta, tree_rev: 1, fanout: Fanout::default(), opened: Vec::new(), open_requests: 0, closes: 0, fail_opens: VecDeque::new(), ended: false, gate: None }
         }
 
         /// The newest `limit` rows, the meta without its tree (the tree goes out as a [`Tree`]).
@@ -1789,6 +1891,7 @@ pub(crate) mod tests {
                 cursor: (start > 0).then(|| self.rows[start].id().to_owned()),
                 ui: None,
                 sync: None,
+                cached: None,
             }
         }
 
@@ -1829,9 +1932,13 @@ pub(crate) mod tests {
         /// `session.open`, the way tf-hostd answers it.
         fn open(&mut self, c: &ClientHandle, p: &SessionOpenParams) -> Result<Value, ApiError> {
             if let Some(code) = self.fail_opens.pop_front() {
-                return Err(ApiError::new(code, "no session here right now").retryable());
+                let e = ApiError::new(code, "no session here right now");
+                return Err(if code == "not_found" { e } else { e.retryable() });
             }
             let snap = self.window(p.limit.unwrap_or(200) as usize);
+            if self.ended {
+                return Ok(serde_json::to_value(snap).unwrap());
+            }
             let tree = Tree { tree: self.meta.tree.as_ref(), rev: self.tree_rev };
             let out = self.fanout.subscribe(c, &p.agent_id, snap, tree, p.have.as_ref(), "s1");
             self.opened.push(out.clone());
@@ -1972,7 +2079,7 @@ pub(crate) mod tests {
             cache: SessionCache::with_budget(cache_dir.to_path_buf(), 1 << 30, idle),
             link: Mutex::new(None),
             ui: Mutex::new(Vec::new()),
-            hint: Mutex::new(AgentHint { session_id: Some("s1".into()), live: true, finished: false }),
+            hint: Mutex::new(AgentHint { session_id: Some("s1".into()), live: true, ..AgentHint::default() }),
         })
     }
 
@@ -2003,6 +2110,8 @@ pub(crate) mod tests {
         meta: Option<SessionMeta>,
         resets: usize,
         ended: Option<String>,
+        /// What it shows is the app's copy, the newest rows are on their way.
+        cached: bool,
     }
 
     impl Ui {
@@ -2012,6 +2121,7 @@ pub(crate) mod tests {
                     self.rows = snapshot.items.clone();
                     self.meta = Some(snapshot.meta.clone());
                     self.resets += 1;
+                    self.cached = snapshot.cached == Some(true);
                 }
                 SessionEvent::Upsert { item, .. } => match self.rows.iter().position(|r| r.id() == item.id()) {
                     Some(i) => self.rows[i] = item.clone(),
@@ -2103,7 +2213,7 @@ pub(crate) mod tests {
     }
 
     fn open_params(limit: u32) -> SessionOpenParams {
-        SessionOpenParams { agent_id: "a".into(), limit: Some(limit), have: None }
+        SessionOpenParams { agent_id: "a".into(), limit: Some(limit), have: None, stream: None }
     }
 
     /// End to end against tf-hostd's subscription and stream code: a first open, live streaming,
@@ -2459,6 +2569,141 @@ pub(crate) mod tests {
         ui
     }
 
+    /// `session.open` as the app's page makes it.
+    async fn page_open(host: &Arc<TestHost>, link: &Arc<Link>) -> Result<Value, ApiError> {
+        let dyn_host: Arc<dyn SessionHost> = host.clone();
+        open_now(&dyn_host, link, &SessionOpenParams { stream: Some(true), ..open_params(200) }).await
+    }
+
+    /// The app looked at the session once, closed it, and `then` happened at the host.
+    async fn visited(dir: &std::path::Path, then: impl FnOnce(&mut HostSide)) -> (Side, Arc<TestHost>, Arc<Link>, ClientHandle) {
+        let side: Side = Arc::new(Mutex::new(long_session()));
+        let host = test_host(dir);
+        let dyn_host: Arc<dyn SessionHost> = host.clone();
+        let (link, ch) = connect(&host, &side, true, true, "c1").await;
+        page_open(&host, &link).await.unwrap();
+        converge(&mut Ui::default(), &host, &side).await;
+        closed(&dyn_host, "a");
+        link.request("session.close", serde_json::json!({ "agentId": "a" }), DEFAULT_TIMEOUT).await.unwrap();
+        settled(&host).await;
+        then(&mut side.lock().unwrap());
+        (side, host, link, ch)
+    }
+
+    /// The page comes back to an agent after a while and the host takes its time: the old copy shows
+    /// at once, marked as one, and the newest rows come however often the host has to be asked. The
+    /// open used to fail with the host, and the page kept the copy for the transcript.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_shows_its_copy_and_gets_the_newest_rows_however_long_the_host_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (side, host, link, _ch) = visited(dir.path(), |s| {
+            s.mutate(&SessionEvent::Upsert { item: assistant("a150", "said meanwhile"), h: None });
+            s.fail_opens.extend(["timeout", "not_connected", "timeout"]);
+        })
+        .await;
+        assert_eq!(page_open(&host, &link).await.unwrap(), streamed());
+        let mut ui = Ui::default();
+        ui.drain(&host);
+        assert_eq!((ui.cached, ui.rows.last().unwrap().id()), (true, "a149"), "the copy, said to be one");
+        converge(&mut ui, &host, &side).await;
+        assert_eq!((ui.cached, ui.rows.last().unwrap().id(), ui.ended.as_deref()), (false, "a150", None));
+        // Live from here on.
+        side.lock().unwrap().change(SessionEvent::Upsert { item: user("u151", "go on"), h: None });
+        converge(&mut ui, &host, &side).await;
+        assert_eq!(ui.resets, 2);
+    }
+
+    /// A page that closes the session while the host is still being asked is done with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_that_leaves_while_the_host_is_asked_is_asked_for_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let (side, host, link, _ch) = visited(dir.path(), |s| s.fail_opens.extend(["timeout"; 3])).await;
+        page_open(&host, &link).await.unwrap();
+        until("the host was asked", || side.lock().unwrap().fail_opens.len() < 3).await;
+        let dyn_host: Arc<dyn SessionHost> = host.clone();
+        closed(&dyn_host, "a");
+        tokio::time::sleep(RETRY_FIRST).await;
+        let asked = side.lock().unwrap().open_requests;
+        tokio::time::sleep(RETRY_MAX * 4).await;
+        assert_eq!(side.lock().unwrap().open_requests, asked);
+        assert!(!wanted(&host.sessions, "a") && side.lock().unwrap().fanout.is_empty());
+    }
+
+    /// The subscription is gone at the host and nothing says so: the transcript stands still. Opened
+    /// again, a mirror that lacks the row host state calls the newest asks the host, not itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_of_a_mirror_without_the_hosts_newest_row_asks_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let (side, host, link, _ch) = visited(dir.path(), |_| ()).await;
+        page_open(&host, &link).await.unwrap();
+        let mut ui = Ui::default();
+        converge(&mut ui, &host, &side).await;
+        until("the mirror is live", || matches!(host.sessions.get("a").unwrap().lock().sub, Sub::Live { .. })).await;
+        ui.drain(&host);
+        {
+            let mut s = side.lock().unwrap();
+            s.fanout.clear();
+            s.change(SessionEvent::Upsert { item: assistant("a150", "nobody heard"), h: None });
+        }
+        let opens = || side.lock().unwrap().open_requests;
+        let before = opens();
+        page_open(&host, &link).await.unwrap();
+        ui.drain(&host);
+        assert_eq!((opens(), ui.cached), (before, false), "nothing says it is behind: the mirror answers");
+        host.hint.lock().unwrap().last_row = Some("a150".into());
+        page_open(&host, &link).await.unwrap();
+        converge(&mut ui, &host, &side).await;
+        assert_eq!((opens(), ui.cached, ui.rows.last().unwrap().id()), (before + 1, false, "a150"));
+        page_open(&host, &link).await.unwrap();
+        assert_eq!(opens(), before + 1, "all there");
+    }
+
+    /// The user opens a card whose agent ended, and its omp is started again: the same agent and
+    /// session. Opened once more, the transcript follows it. It used to stay on the copy for good.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ended_agents_transcript_follows_it_once_it_is_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (side, host, link, _ch) = visited(dir.path(), |s| s.ended = true).await;
+        let dyn_host: Arc<dyn SessionHost> = host.clone();
+        host.hint.lock().unwrap().live = false;
+        assert_eq!(page_open(&host, &link).await.unwrap(), streamed());
+        let mut ui = Ui::default();
+        ui.drain(&host);
+        assert_eq!((ui.resets, ui.cached, ui.rows.last().unwrap().id()), (1, false, "a149"));
+        // The page lost that event: it is asked for again.
+        resend(&dyn_host);
+        until("the rows came again", || {
+            ui.drain(&host);
+            ui.resets == 2
+        })
+        .await;
+
+        side.lock().unwrap().ended = false;
+        host.hint.lock().unwrap().live = true;
+        page_open(&host, &link).await.unwrap();
+        side.lock().unwrap().change(SessionEvent::Upsert { item: assistant("a150", "going on"), h: None });
+        converge(&mut ui, &host, &side).await;
+        assert_eq!((ui.cached, ui.rows.last().unwrap().id()), (false, "a150"));
+    }
+
+    /// Nothing held of the session: the answer waits for the host, and says why when it can't. The
+    /// rows come as events here too, in one order with the live ones.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_without_a_copy_waits_for_the_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let side: Side = Arc::new(Mutex::new(long_session()));
+        let host = test_host(dir.path());
+        let (link, _) = connect(&host, &side, true, true, "c1").await;
+        side.lock().unwrap().fail_opens.push_back("not_connected");
+        assert_eq!(page_open(&host, &link).await.unwrap_err().code, "not_connected");
+        assert!(host.ui.lock().unwrap().is_empty() && !wanted(&host.sessions, "a"));
+        assert_eq!(page_open(&host, &link).await.unwrap(), streamed());
+        side.lock().unwrap().change(SessionEvent::Upsert { item: assistant("a150", "right after"), h: None });
+        let mut ui = Ui::default();
+        converge(&mut ui, &host, &side).await;
+        assert_eq!((ui.resets, ui.cached), (1, false));
+    }
+
     /// A message out of order: the mirror re-opens.
     fn gap(ch: &ClientHandle) {
         ch.send(ServerMsg::Session { agent_id: "a".into(), ev: SessionEvent::Remove { id: "zz".into() }, seq: Some(1_000_000) });
@@ -2497,7 +2742,7 @@ pub(crate) mod tests {
             s.meta.session_id = Some("s2".into());
             s.rows.truncate(60);
         }
-        *host.hint.lock().unwrap() = AgentHint { session_id: Some("s2".into()), live: true, finished: false };
+        *host.hint.lock().unwrap() = AgentHint { session_id: Some("s2".into()), live: true, ..AgentHint::default() };
         host.ui.lock().unwrap().clear();
         let stall = host.cache.stall().await;
         let opening = tokio::spawn({
@@ -3184,7 +3429,7 @@ pub(crate) mod tests {
         let model = serde_json::json!({ "agentId": agent, "model": "openai-codex/gpt-6-luna", "thinking": "low" });
         setup.request("agent.setModel", model, DEFAULT_TIMEOUT).await.expect("agent.setModel");
         let params = serde_json::json!({ "agentId": agent, "limit": 200 });
-        let typed = SessionOpenParams { agent_id: agent.clone(), limit: Some(200), have: None };
+        let typed = SessionOpenParams { agent_id: agent.clone(), limit: Some(200), have: None, stream: None };
 
         // Today's protocol.
         let (old, old_child) = lab_attach(false, Arc::new(Quiet)).await;
@@ -3202,7 +3447,7 @@ pub(crate) mod tests {
         let cache = tempfile::tempdir().unwrap();
         let lab_host = || {
             let h = test_host(cache.path());
-            *h.hint.lock().unwrap() = AgentHint { session_id: Some(sid.clone()), live: true, finished: false };
+            *h.hint.lock().unwrap() = AgentHint { session_id: Some(sid.clone()), live: true, ..AgentHint::default() };
             h
         };
         let host = lab_host();

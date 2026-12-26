@@ -1,12 +1,12 @@
-import { afterAll, beforeEach, describe, expect, test } from "bun:test";
-import { drafts, flushCoreEvents } from "@/core";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { drafts, flushCoreEvents, type Route } from "@/core";
 import { startCoreWith } from "@/core/client";
 import type { ApiError, HostState, SetNoteParams } from "@/core/gen";
 import { initialCoreState } from "@/core/store/state";
 import { coreStore } from "@/core/store/store";
 import type { CoreTransport } from "@/core/transport/types";
 import { useToastStore } from "@/design";
-import { cancelNote, leaveNote, type NoteEditing, openNote, saveNote, useNoteEditor } from "./editor";
+import { cancelNote, dismissNote, followNote, leaveNote, leftNote, leftPage, type NoteEditing, noteKey, openNote, removeNote, saveNote, useNoteEditor } from "./editor";
 
 /** What has the page's focus; no dialog or menu is open. */
 let focused: { matches(): boolean; closest(): null } | null = null;
@@ -69,6 +69,13 @@ function write(keys: string[], text: string): NoteEditing {
   return editing;
 }
 
+/** The open editor, moved into its place on the page (the tests have no page to open it on). */
+function onPage(place: "card" | "panel"): NoteEditing {
+  const editing = { ...open()!, place };
+  useNoteEditor.setState({ open: editing });
+  return editing;
+}
+
 beforeEach(() => {
   startCoreWith(host);
   drafts.clearWhere(() => true);
@@ -77,6 +84,12 @@ beforeEach(() => {
   asks = [];
   focused = null;
   show({ a: "merge after Friday" });
+});
+
+// A note waits for the one sent before it, in the next test too.
+afterEach(async () => {
+  await settle();
+  for (let i = 0; i < asks.length; i++) await asks[i]!.answer();
 });
 
 describe("a note", () => {
@@ -98,7 +111,7 @@ describe("a note", () => {
     await settle();
     await asks[0]!.refuse(DOWN);
     expect(shown(A)).toBe("merge after Friday");
-    expect([typed(), open()?.keys, open()?.refused]).toEqual(["merge now", [A], "h is offline — It reconnects by itself"]);
+    expect([typed(), open()?.keys, open()?.refused?.why]).toEqual(["merge now", [A], "h is offline — It reconnects by itself"]);
     expect(useToastStore.getState().toasts).toHaveLength(0);
   });
 
@@ -111,7 +124,7 @@ describe("a note", () => {
     const said = useToastStore.getState().toasts.at(-1);
     expect([said?.title, said?.action?.label]).toEqual(["The note on ana isn't saved", "Edit note"]);
     said?.action?.onClick();
-    expect([typed(), open()?.refused]).toEqual(["merge now", "h is offline — It reconnects by itself"]);
+    expect([typed(), open()?.refused?.why]).toEqual(["merge now", "h is offline — It reconnects by itself"]);
   });
 
   test("over 500 characters stays in the editor", async () => {
@@ -151,6 +164,104 @@ describe("a note", () => {
     expect(asks.map((x) => x.params.agentId)).toEqual(["b"]);
     await asks[0]!.refuse(DOWN);
     expect([open()?.keys, typed(), shown(A), shown(B)]).toEqual([[B], "release week", "release week", undefined]);
+  });
+
+  test("is saved by going on to something else: a press beside it, another page, another note", () => {
+    leftNote(write([A], "one"));
+    expect([open(), shown(A)]).toEqual([null, "one"]);
+    write([A], "two");
+    onPage("card");
+    leftPage({ name: "board" }, { name: "wall" });
+    expect([open(), shown(A)]).toEqual([null, "two"]);
+    write([A], "three");
+    openNote([B]);
+    expect([open()?.keys, shown(A)]).toEqual([[B], "three"]);
+  });
+
+  test("written in the sidebar goes along when its agent is resumed under a new key", () => {
+    const agent = (agentId: string): Route => ({ name: "agent", hostId: "h", agentId });
+    write([B], "merge now");
+    const editing = onPage("panel");
+    // `followMoved` has given it the new key; the page follows.
+    leftPage(agent("a"), agent("b"));
+    expect(open()).toBe(editing);
+    leftPage(agent("b"), agent("a"));
+    expect([open(), shown(B)]).toEqual([null, "merge now"]);
+  });
+
+  test("that another device changes meanwhile shows the change while nobody typed, and isn't written back", async () => {
+    openNote([A]);
+    show({ a: "on hold" }, 9);
+    followNote();
+    expect(typed()).toBe("on hold");
+    leftNote(open()!);
+    await settle();
+    expect([open(), asks.length, shown(A)]).toEqual([null, 0, "on hold"]);
+    // What was typed stays, and is what counts.
+    write([A], "merge now");
+    show({ a: "tomorrow" }, 12);
+    followNote();
+    expect(typed()).toBe("merge now");
+    leftNote(open()!);
+    expect(shown(A)).toBe("merge now");
+  });
+
+  test("the host refused waits for another word or for Enter: leaving it doesn't send the same text again", async () => {
+    void saveNote(write([A], "merge now"));
+    await settle();
+    await asks[0]!.refuse(DOWN);
+    leftNote(open()!);
+    await settle();
+    expect([typed(), asks.length]).toEqual(["merge now", 1]);
+    drafts.set(open()!.draft, "merge now, Tom said", open()!.before);
+    leftNote(open()!);
+    await settle();
+    expect([open(), asks.length]).toEqual([null, 2]);
+  });
+
+  test("whose dialog is closed is saved; one that can't be is there the next time", async () => {
+    dismissNote(write([A], "merge now"));
+    expect([open(), shown(A)]).toEqual([null, "merge now"]);
+    await settle();
+    await asks[0]!.answer();
+    dismissNote(write([A], "x".repeat(501)));
+    expect([open(), shown(A)]).toEqual([null, "merge now"]);
+    openNote([A]);
+    expect(typed()).toHaveLength(501);
+    // Only Save writes one for several agents.
+    dismissNote(write([A, B], "release week"));
+    await settle();
+    expect([open(), asks.length, shown(B)]).toEqual([null, 1, undefined]);
+    openNote([A, B]);
+    expect(typed()).toBe("release week");
+  });
+
+  test("is saved by Enter, dropped by Esc; a phone's Enter breaks the line and its back button, which comes as Esc, saves", () => {
+    const key = (k: string, over = {}) => ({ key: k, shiftKey: false, isComposing: false, preventDefault() {}, ...over });
+    noteKey(write([A], "one"), false, key("Enter", { shiftKey: true }));
+    // An input method's Enter takes the word it offers.
+    noteKey(open()!, false, key("Enter", { isComposing: true }));
+    expect(typed()).toBe("one");
+    noteKey(open()!, false, key("Enter"));
+    expect([open(), shown(A)]).toEqual([null, "one"]);
+    noteKey(write([A], "two"), false, key("Escape"));
+    expect([open(), shown(A)]).toEqual([null, "one"]);
+    noteKey(write([A], "three"), true, key("Enter"));
+    expect(typed()).toBe("three");
+    noteKey(open()!, true, key("Escape"));
+    expect([open(), shown(A)]).toEqual([null, "three"]);
+  });
+
+  test("taken away is back with Undo, but not over one written since", () => {
+    const undo = () => useToastStore.getState().toasts.at(-1)!.action!.onClick();
+    removeNote(A);
+    expect(shown(A)).toBeUndefined();
+    undo();
+    expect(shown(A)).toBe("merge after Friday");
+    removeNote(A);
+    void saveNote(write([A], "merge now"));
+    undo();
+    expect(shown(A)).toBe("merge now");
   });
 
   test("keeps what was typed for the next time, unless it was cancelled or the note is another one by now", () => {

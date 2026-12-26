@@ -2,7 +2,7 @@ import { MonitorPlay, Share2, X, Zap } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { type AgentView, useCore, useDraft, useDraftImages } from "@/core";
 import { useDraftUploads } from "@/core/draftUploads";
-import { AgentGlyph, Button, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, IconButton, cn } from "@/design";
+import { AgentGlyph, Button, CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList, IconButton, cn, useIsMobile } from "@/design";
 import { dispatchDraftKey } from "@/features/dispatch/send";
 import { ACTIONS, agentStateWord, LANE_ORDER } from "@/features/shell/vocab";
 import { basename } from "@/features/workspace/shared/paths";
@@ -101,9 +101,10 @@ function useAgentChoices(repo: string | null): AgentView[] {
 /** Picks an agent to hand a task to (the thread's repository first). Mounted only while open (it follows every agent's changes). */
 export function AgentPicker({ onClose, repo, onPick, placeholder = "Send the task to which agent?" }: { onClose: () => void; repo: string | null; onPick: (key: string) => void; placeholder?: string }) {
   const choices = useAgentChoices(repo);
+  const mobile = useIsMobile();
   return (
     <CommandDialog open onOpenChange={(o) => !o && onClose()} title={ACTIONS.sendToAgent.label}>
-      <CommandInput placeholder={placeholder} />
+      <CommandInput autoFocus={!mobile} placeholder={placeholder} />
       <CommandList>
         <CommandEmpty>No agent matches.</CommandEmpty>
         <CommandGroup heading="Agents">

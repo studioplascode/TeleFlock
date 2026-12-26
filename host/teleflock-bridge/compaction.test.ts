@@ -263,6 +263,22 @@ describe("compactions against a fake hostd", () => {
 		session.isCompacting = false;
 		await hostd.request("ping");
 
+		// The exact method and the reason are on omp's event object only, under a symbol (omp ≥ 19.7.1).
+		const begun = async (start: Json): Promise<Json | undefined> => {
+			session.isCompacting = true;
+			session.emit(start);
+			await hostd.until(() => hostd.compaction() !== undefined);
+			const run = hostd.compaction();
+			session.emit({ type: "auto_compaction_end", action: start.action, result: undefined, aborted: false, willRetry: false });
+			await hostd.until(() => hostd.compaction() === undefined);
+			session.isCompacting = false;
+			await hostd.request("ping");
+			return run;
+		};
+		const start = Object.defineProperty({ type: "auto_compaction_start", reason: "idle", action: "context-full" }, Symbol("compaction.presentation"), { value: { method: "soft", trigger: "cold-resume" } });
+		expect(await begun(start)).toEqual({ since: Date.now(), mode: "soft", auto: true, trigger: "cold-resume" });
+		expect(await begun({ type: "auto_compaction_start", reason: "idle", action: "handoff" })).toEqual({ since: Date.now(), mode: "handoff", auto: true, trigger: "idle-timer" });
+
 		void session.compact(undefined, { mode: "handoff" });
 		await hostd.until(() => hostd.compaction() !== undefined);
 		expect(hostd.compaction()).toEqual({ since: Date.now(), mode: "handoff", background: true });

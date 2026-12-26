@@ -37,6 +37,10 @@ mod xdg_notify;
 #[cfg(desktop)]
 mod capture;
 #[cfg(desktop)]
+mod comeback;
+#[cfg(desktop)]
+mod place;
+#[cfg(desktop)]
 mod tray;
 mod update;
 
@@ -82,7 +86,8 @@ fn handle_link(app: &AppHandle<Wry>, url: &tauri::Url) {
     }
     reveal(app);
     match link {
-        Link::Agent { host_id, notification_id: Some(n), .. } | Link::Notification { host_id, notification_id: n } => core.notification_action(host_id, n, None, None),
+        Link::Agent { host_id, agent_id, notification_id: Some(n) } => core.open_notification(&host_id, &n, Some(&agent_id)),
+        Link::Notification { host_id, notification_id } => core.open_notification(&host_id, &notification_id, None),
         Link::Agent { host_id, agent_id, notification_id: None } => core.ui_intent(AppEvent::OpenAgent { host_id, agent_id }),
         Link::AnswerNext => core.ui_intent(AppEvent::AnswerNext),
         Link::Open | Link::Capture => {}
@@ -98,8 +103,10 @@ fn notification_sink(app: &AppHandle<Wry>, core: &CoreState) -> present::Sink {
         present::ToastEvent::Activated { host_id, notification_id, action_id, reply } => {
             if action_id.is_none() && reply.is_none() {
                 reveal(&app);
+                core.open_notification(&host_id, &notification_id, None);
+            } else {
+                core.toast_action(host_id, notification_id, action_id, reply);
             }
-            core.notification_action(host_id, notification_id, action_id, reply)
         }
         present::ToastEvent::Dismissed { host_id, notification_id } => core.engine.notification_dismissed(&host_id, &notification_id),
     })
@@ -114,10 +121,14 @@ fn setup(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let handle = app.handle().clone();
-    let shell = Arc::new(Shell::default());
-    let platform = Arc::new(TauriPlatform::new(handle.clone(), Arc::clone(&shell))?);
     let data_dir = app.path().app_data_dir()?;
     std::fs::create_dir_all(&data_dir)?;
+    #[cfg(desktop)]
+    let back = comeback::take(&data_dir);
+    #[cfg(desktop)]
+    place::open(&handle, &data_dir, back.as_ref())?;
+    let shell = Arc::new(Shell::default());
+    let platform = Arc::new(TauriPlatform::new(handle.clone(), Arc::clone(&shell))?);
     let cfg = EngineConfig {
         data_dir,
         platform_name: PLATFORM_NAME.to_owned(),
@@ -143,6 +154,10 @@ fn setup(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
     app.manage(Arc::clone(&core));
     app.manage(Arc::clone(&platform));
     let updater = update::Updater::new(handle.clone(), Arc::clone(&core));
+    #[cfg(desktop)]
+    if let Some(failed) = back.as_ref().and_then(|b| b.failed.clone()) {
+        updater.came_back(failed);
+    }
     updater.start();
     app.manage(updater);
 
@@ -221,7 +236,12 @@ fn setup(app: &mut App<Wry>) -> Result<(), Box<dyn std::error::Error>> {
             handle_link(&link_app, &url);
         }
     });
-    if let Ok(Some(urls)) = app.deep_link().get_current() {
+    // After an update's restart the link among the arguments is the old process's, followed then.
+    #[cfg(desktop)]
+    let followed = back.is_some();
+    #[cfg(mobile)]
+    let followed = false;
+    if !followed && let Ok(Some(urls)) = app.deep_link().get_current() {
         for url in urls {
             handle_link(&handle, &url);
         }
@@ -258,6 +278,8 @@ fn watch_motion(core: CoreState, tray: Arc<tray::Tray<Wry>>) {
 /// Process teardown: `RunEvent::Exit`, and the Windows updater right before it runs the
 /// installer and exits the process (no `RunEvent::Exit` then).
 fn before_exit(app: &AppHandle<Wry>) {
+    #[cfg(desktop)]
+    place::save(app);
     #[cfg(desktop)]
     if let Some(p) = app.try_state::<Arc<TauriPlatform>>() {
         p.end_notifications();
@@ -447,6 +469,13 @@ pub fn run() {
         docs::doc_release,
         docs::doc_open,
     ]);
+    #[cfg_attr(mobile, allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+    // Desktop: `setup` builds the main window at its place (`place.rs`).
+    #[cfg(desktop)]
+    for w in &mut context.config_mut().app.windows {
+        w.create = false;
+    }
     let app = builder
         // Which pages save their drafts when asked (before an update ends the process, Quit) and
         // which hold work a restart would lose.
@@ -474,14 +503,20 @@ pub fn run() {
             #[cfg(desktop)]
             tauri::WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
+                if window.label() == place::LABEL {
+                    place::save(window.app_handle());
+                }
                 let _ = window.hide();
                 if let Some(u) = window.try_state::<update::UpdaterState>() {
                     u.left_front();
                 }
             }
-            // Hidden behind another window or minimized, or Quick capture lost the focus: a
-            // waiting update may install once the user has been away for a whole grace
-            // (`update::apply`); either window getting the focus again voids that.
+            #[cfg(desktop)]
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) if window.label() == place::LABEL => place::changed(window.app_handle()),
+            // Hidden behind another window or minimized, or Quick capture lost the focus: on a
+            // system that doesn't say whether anyone is at the computer, a waiting update may
+            // install once the user has been away for a whole grace (`update::apply`); either window
+            // getting the focus again starts that over.
             #[cfg(desktop)]
             tauri::WindowEvent::Focused(false) if matches!(window.label(), "main" | capture::LABEL) => {
                 if let Some(u) = window.try_state::<update::UpdaterState>() {
@@ -503,7 +538,7 @@ pub fn run() {
             _ => {}
         })
         .setup(setup)
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building TeleFlock");
 
     #[cfg(target_os = "android")]

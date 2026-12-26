@@ -6,18 +6,23 @@
 //! filtered view of the browser) or `/devtools/page/<id>` (one of those pages). Like Chrome,
 //! requests with a `Host` that is not an IP address or `localhost` (DNS rebinding) and WebSocket
 //! upgrades that carry an `Origin` (web pages) are refused.
+//!
+//! The port the agent connects to on its host is open to every process of the user there, other
+//! agents too: a request that does not carry the attachment's secret ([`Request::path_with`]) is
+//! refused, whatever it asks for. The URLs in the answers carry it, so what follows them does.
 
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 
-use super::filter::{Root, url_allowed};
+use super::filter::{OFF_LIMITS, Root, WEB_ONLY, url_allowed};
 use super::registry::Vis;
 use super::{AttachKey, CdpProxy, session};
 
@@ -35,10 +40,34 @@ pub(super) struct Request {
     pub path: String,
     pub host: Option<String>,
     pub origin: Option<String>,
+    pub authorization: Option<String>,
     pub ws_key: Option<String>,
     pub upgrade: bool,
     pub close: bool,
     pub body: usize,
+}
+
+impl Request {
+    /// What the request asks for, when it carries the attachment's `secret`: as the first segment
+    /// of its path (then what follows it), or as the password of its `Authorization` (omp before
+    /// 19.3 asks for `/json/version` at the root of `browser.cdpUrl`; of what tf-hostd put there
+    /// only the user and password are left).
+    pub fn path_with(&self, secret: &str) -> Option<&str> {
+        let path = self.path.strip_prefix('/')?;
+        let end = path.find(['/', '?']).unwrap_or(path.len());
+        if same(&path[..end], secret) {
+            return Some(&self.path[end + 1..]);
+        }
+        let login = self.authorization.as_deref()?.strip_prefix("Basic ")?;
+        let login = base64::engine::general_purpose::STANDARD.decode(login.trim()).ok()?;
+        let (_, password) = std::str::from_utf8(&login).ok()?.split_once(':')?;
+        same(password, secret).then_some(self.path.as_str())
+    }
+}
+
+/// Compares without telling by the time it takes how much of a guess was right.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
 }
 
 /// Parses a request head at the start of `buf`: `Ok(None)` while it is incomplete, else the
@@ -67,6 +96,7 @@ pub(super) fn parse(buf: &[u8]) -> Result<Option<(Request, usize)>, ()> {
         path: req.path.unwrap_or_default().to_string(),
         host: header("Host"),
         origin: header("Origin"),
+        authorization: header("Authorization"),
         ws_key: header("Sec-WebSocket-Key"),
         upgrade: has("Upgrade", "websocket") && has("Connection", "upgrade"),
         close,
@@ -113,6 +143,7 @@ async fn respond<IO: AsyncWrite + Unpin>(io: &mut IO, code: u16, body: &str, clo
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         502 => "Bad Gateway",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let head = format!(
@@ -132,7 +163,7 @@ where
 {
     let mut buf: Vec<u8> = Vec::with_capacity(2048);
     loop {
-        let (req, head) = loop {
+        let (mut req, head) = loop {
             match parse(&buf) {
                 Ok(Some(r)) => break r,
                 Ok(None) if buf.len() > MAX_HEAD => {
@@ -171,19 +202,28 @@ where
         }
         let rest = buf.split_off(head + req.body);
         buf = rest;
-        if !px.with_reg(|r| r.is_attached(&who)) || stop.borrow().is_some() {
+        let Some(secret) = px.secret(&who).filter(|_| stop.borrow().is_none()) else {
             let _ = respond(&mut io, 403, "This agent is not attached to the browser.", true).await;
             return;
-        }
+        };
         if !host_ok(req.host.as_deref()) {
             let _ = respond(&mut io, 500, "Host header is specified and is not an IP address or localhost.", true).await;
+            return;
+        }
+        let Some(path) = req.path_with(&secret).map(String::from) else {
+            let _ = respond(&mut io, 403, "The user lent the browser to one agent, and this address lacks the key that agent was given.", true).await;
+            return;
+        };
+        req.path = path;
+        if !px.wait_guarded().await {
+            let _ = respond(&mut io, 503, "The browser does not keep agents off TeleFlock's own pages yet: try again.", true).await;
             return;
         }
         if req.upgrade {
             upgrade(px, io, buf, who, conn, stop, req).await;
             return;
         }
-        let (code, body) = json_command(&px, &who, &req).await;
+        let (code, body) = json_command(&px, &who, &secret, &req).await;
         if respond(&mut io, code, &body, req.close).await.is_err() || req.close {
             return;
         }
@@ -232,9 +272,9 @@ async fn upgrade<IO>(
     session::run(px, io, leftover, who, root, conn, stop).await;
 }
 
-/// A `/json/…` request: status and body.
-async fn json_command(px: &Arc<CdpProxy>, who: &AttachKey, req: &Request) -> (u16, String) {
-    let host = req.host.clone().unwrap_or_else(|| "localhost".into());
+/// A `/json/…` request (`req.path` without the `secret`): status and body.
+async fn json_command(px: &Arc<CdpProxy>, who: &AttachKey, secret: &str, req: &Request) -> (u16, String) {
+    let base = format!("{}/{secret}", req.host.as_deref().unwrap_or("localhost"));
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
     let path = path.trim_end_matches('/');
     let port = px.port();
@@ -251,14 +291,14 @@ async fn json_command(px: &Arc<CdpProxy>, who: &AttachKey, req: &Request) -> (u1
             Ok((200, body)) => match serde_json::from_str::<Value>(&body) {
                 Ok(mut v) => {
                     let id = v.get("webSocketDebuggerUrl").and_then(Value::as_str).and_then(|u| u.rsplit('/').next()).unwrap_or("browser");
-                    v["webSocketDebuggerUrl"] = json!(format!("ws://{host}/devtools/browser/{id}"));
+                    v["webSocketDebuggerUrl"] = json!(format!("ws://{base}/devtools/browser/{id}"));
                     (200, pretty(&v))
                 }
                 Err(_) => (502, "The browser answered nonsense.".into()),
             },
             other => upstream_failed(other),
         },
-        "list" => match px.list(who, &host).await {
+        "list" => match px.list(who, &base).await {
             Ok(v) => (200, pretty(&Value::Array(v))),
             Err(e) => (502, e),
         },
@@ -268,11 +308,14 @@ async fn json_command(px: &Arc<CdpProxy>, who: &AttachKey, req: &Request) -> (u1
         "new" => {
             let url = if query.is_empty() { "about:blank".to_string() } else { percent_decode(query) };
             if !url_allowed(&url) {
-                return (403, "TeleFlock refused /json/new: agents may only open web pages (http, https, data, blob, about:blank)".into());
+                return (403, format!("TeleFlock refused /json/new: {WEB_ONLY}"));
+            }
+            if px.with_reg(|r| r.off_limits.covers(&url)) {
+                return (403, format!("TeleFlock refused /json/new: {OFF_LIMITS}"));
             }
             match px.open_tab(who, &url).await {
                 Ok(page) => {
-                    let entry = px.list(who, &host).await.ok().and_then(|l| l.into_iter().find(|e| e["id"] == json!(page)));
+                    let entry = px.list(who, &base).await.ok().and_then(|l| l.into_iter().find(|e| e["id"] == json!(page)));
                     let entry = entry.unwrap_or_else(|| {
                         json!({
                             "description": "",
@@ -280,7 +323,7 @@ async fn json_command(px: &Arc<CdpProxy>, who: &AttachKey, req: &Request) -> (u1
                             "title": "",
                             "type": "page",
                             "url": url,
-                            "webSocketDebuggerUrl": format!("ws://{host}/devtools/page/{page}"),
+                            "webSocketDebuggerUrl": format!("ws://{base}/devtools/page/{page}"),
                         })
                     });
                     (200, pretty(&entry))
@@ -340,8 +383,8 @@ fn pretty(v: &Value) -> String {
 }
 
 /// The browser's own `/json/list` entries of the pages `who` may use, ordered by `rank` (`None`:
-/// not shown; the browser's order within a rank), their URLs pointing at `host`.
-pub(super) fn list_for(entries: Vec<Value>, port: u16, host: &str, rank: impl Fn(&str) -> Option<u8>) -> Vec<Value> {
+/// not shown; the browser's order within a rank), their URLs pointing at `base` (host and secret).
+pub(super) fn list_for(entries: Vec<Value>, port: u16, base: &str, rank: impl Fn(&str) -> Option<u8>) -> Vec<Value> {
     let ours = format!("127.0.0.1:{port}");
     let mut shown: Vec<(u8, Value)> = entries
         .into_iter()
@@ -353,9 +396,9 @@ pub(super) fn list_for(entries: Vec<Value>, port: u16, host: &str, rank: impl Fn
         .into_iter()
         .map(|(_, mut e)| {
             let id = e.get("id").and_then(Value::as_str).unwrap_or_default().to_string();
-            e["webSocketDebuggerUrl"] = json!(format!("ws://{host}/devtools/page/{id}"));
+            e["webSocketDebuggerUrl"] = json!(format!("ws://{base}/devtools/page/{id}"));
             if let Some(f) = e.get("devtoolsFrontendUrl").and_then(Value::as_str) {
-                let f = f.replace(&ours, host);
+                let f = f.replace(&ours, base);
                 e["devtoolsFrontendUrl"] = json!(f);
             }
             e

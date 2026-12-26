@@ -1,10 +1,11 @@
 import { BookOpen, ChevronDown, FileText, FolderGit2, Globe2, Pin, ScrollText, Trash2, Zap } from "lucide-react";
 import { type ReactNode, useState } from "react";
-import { core, toApiError } from "@/core";
+import { core, draftKey, drafts, toApiError, useDraftState, useDrafts } from "@/core";
 import type { ApiError, RuleInfo, RuleSaveParams } from "@/core/gen";
 import { Button, cn, Field, Input, SegmentedControl, Select, Textarea, type ToastInput, useIsMobile } from "@/design";
 import { Banner, ErrorText } from "@/features/mcp/parts";
 import { Markdown } from "@/features/session/markdown/Markdown";
+import { KeptNote } from "@/features/workspace/shared/KeptNote";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import {
   conditionProblem,
@@ -70,6 +71,23 @@ interface Draft {
   was: RuleMode;
 }
 
+/** What the editor holds until it is saved, with the file it began from: typed text over an older version of it says so. */
+interface Typed {
+  /** `EditorRequest.editing`; absent: it saves a new file. */
+  editing?: EditorRequest["editing"];
+  placeIx: number;
+  name: string;
+  /** The name was typed: until then a new rule's follows its description. */
+  named: boolean;
+  draft: Draft;
+}
+
+/** Where it is kept: the rule being edited or copied, or the new one, of its host and folder. */
+function typedKey({ place, editing, sourceName }: EditorRequest): string {
+  const what = editing ? ["edit", editing.name] : sourceName ? ["copy", sourceName] : ["new"];
+  return draftKey("rule.editor", place.hostId, place.at, place.cwd ?? "", ...what);
+}
+
 /** The editor's state for a file; an empty new rule starts as one in every prompt. */
 function draftOf(text: string, fresh: boolean): Draft {
   if (fresh) return { raw: false, rawText: "", note: null, doc: null, fields: { ...NO_FIELDS, alwaysApply: true }, body: "", mode: "always", was: "always" };
@@ -114,27 +132,39 @@ function Section({ title, children, aside }: { title: string; children: ReactNod
 /**
  * The rule editor (desktop dialog, phone full-height sheet): name and place, "When it applies" with
  * the frontmatter fields as controls, the Markdown text with a preview, or the whole file as text.
- * Saving runs `rules.save` (a rename names the old file in `from`); every refusal keeps the text:
- * omp's validation under the editor, a taken name on the name field, a file changed on the host
- * since it was opened as a banner with Load theirs and Overwrite.
+ * What is typed is a draft (per host, folder and rule; a copy and a new rule have their own): closing
+ * keeps it. Saving runs `rules.save` (a rename names the old file in `from`); every refusal keeps the
+ * text: omp's validation under the editor, a taken name on the name field, a file changed on the host
+ * since the text was begun as a banner with Load theirs and Overwrite.
  */
 export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabel, showAction, onSaved, onDelete }: RuleEditorProps) {
   const mobile = useIsMobile();
-  const [editing, setEditing] = useState(request.editing);
   const places = request.places?.length ? request.places : [request.place];
-  const [placeIx, setPlaceIx] = useState(() => Math.max(0, places.findIndex((p) => samePlace(p, request.place))));
-  const place = places[placeIx] ?? request.place;
-  const [name, setName] = useState(request.name);
-  const [nameTouched, setNameTouched] = useState(request.name !== "");
-  const [draft, setDraft] = useState(() => draftOf(request.text, !request.editing && request.text === ""));
+  const key = typedKey(request);
+  const [start, setStart] = useState<Typed>(() => ({
+    editing: request.editing,
+    placeIx: Math.max(0, places.findIndex((p) => samePlace(p, request.place))),
+    name: request.name,
+    named: request.name !== "",
+    draft: draftOf(request.text, !request.editing && request.text === ""),
+  }));
+  const [typed, setTyped, clearTyped] = useDraftState(key, start);
+  const changed = useDrafts((s) => key in s.drafts);
+  const [kept] = useState(changed);
+  const { editing, name, draft } = typed;
+  const place = places[typed.placeIx] ?? request.place;
+  const setDraft = (next: (d: Draft) => Draft) => setTyped((t) => ({ ...t, draft: next(t.draft) }));
   const [bodyTab, setBodyTab] = useState<"write" | "preview">("write");
   const [more, setMore] = useState(() => draft.fields.astCondition.length > 0 || draft.fields.agents.length > 0 || !!draft.fields.interruptMode || !!draft.fields.repeatMode);
   const [tried, setTried] = useState(false);
   const [saving, setSaving] = useState(false);
   const [failure, setFailure] = useState<ApiError | null>(null);
   const [nameProblem, setNameProblem] = useState<string | null>(null);
+  /** The host refused to save over a file it has a newer version of. */
   const [conflict, setConflict] = useState(false);
   const [gone, setGone] = useState(false);
+  // Typed over a version older than the one listed (the text waited while something else saved the file).
+  const outdated = !!editing && editing.hash !== start.editing?.hash;
   const host = hostName(place.hostId);
   const where = placeLabel(place);
   const rename = { from: editing?.name ?? request.sourceName ?? request.name, to: name };
@@ -190,6 +220,7 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
       ...(hash ? { expectedHash: hash } : {}),
       ...(hash && from && from !== name ? { from } : {}),
     };
+    const sent = drafts.get(key);
     setSaving(true);
     setFailure(null);
     setConflict(false);
@@ -202,6 +233,8 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
         inline: true,
         action: showAction(place, name),
       });
+      // What was typed while the host saved is the next save's.
+      if (drafts.get(key) === sent) clearTyped();
       onSaved(name, place);
       onOpenChange(false);
     } catch (raw) {
@@ -216,6 +249,13 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
     }
   };
 
+  /** From here on it changes this version of the file (none: it makes a new one); `theirs` takes the place of what was typed. */
+  const rebase = (file: Typed["editing"], theirs?: Pick<Typed, "name" | "draft">) => {
+    setStart((s) => ({ ...s, editing: file, ...theirs }));
+    if (theirs) clearTyped();
+    else setTyped((t) => ({ ...t, editing: file }));
+  };
+
   /** Their version replaces the text (the user asked for it). */
   const loadTheirs = async () => {
     setSaving(true);
@@ -226,9 +266,7 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
         setGone(true);
         return;
       }
-      setEditing({ name: now.name, hash: now.file.hash, path: now.path });
-      setName(now.name);
-      setDraft(draftOf(now.file.text, false));
+      rebase({ name: now.name, hash: now.file.hash, path: now.path }, { name: now.name, draft: draftOf(now.file.text, false) });
       setConflict(false);
       setFailure(null);
       setTried(false);
@@ -252,33 +290,33 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
     }
     setSaving(false);
     if (now?.file) {
-      setEditing({ name: now.name, hash: now.file.hash, path: now.path });
+      rebase({ name: now.name, hash: now.file.hash, path: now.path });
       await save(now.file.hash, now.name);
     } else {
-      setEditing(undefined);
+      rebase(undefined);
       await save(undefined, undefined);
     }
   };
 
   const saveAsNew = () => {
-    setEditing(undefined);
+    rebase(undefined);
     void save(undefined, undefined);
   };
 
   const remove = async () => {
-    if (!onDelete) return;
-    if (await onDelete()) onOpenChange(false);
+    if (!onDelete || !(await onDelete())) return;
+    clearTyped();
+    onOpenChange(false);
   };
 
   const onName = (v: string) => {
-    setName(v);
-    setNameTouched(true);
+    setTyped((t) => ({ ...t, name: v, named: true }));
     setNameProblem(null);
   };
   const onDescription = (v: string) => {
     set("description", v);
     // A new rule is named after its description until a name is typed (omp's kind of name).
-    if (!nameTouched && !editing) setName(slugRuleName(v.split(/\s+/).slice(0, 5).join(" ")));
+    if (!typed.named && !editing) setTyped((t) => ({ ...t, name: slugRuleName(v.split(/\s+/).slice(0, 5).join(" ")) }));
   };
 
   const placePicker =
@@ -286,8 +324,8 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
       <SegmentedControl
         aria-label="Where it applies"
         size="sm"
-        value={String(placeIx)}
-        onValueChange={(v) => setPlaceIx(Number(v))}
+        value={String(typed.placeIx)}
+        onValueChange={(v) => setTyped((t) => ({ ...t, placeIx: Number(v) }))}
         options={places.map((p, i) => ({ value: String(i), label: placeLabel(p).label, icon: p.at === "user" ? <Globe2 /> : <FolderGit2 /> }))}
       />
     ) : (
@@ -451,7 +489,7 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
 
   const body = (
     <div className="flex flex-col gap-5">
-      {conflict && (
+      {(conflict || outdated) && (
         <Banner
           tone="warn"
           title={`Changed on ${host} since you opened it`}
@@ -468,6 +506,19 @@ export function RuleEditor({ request, open, onOpenChange, q, hostName, placeLabe
         >
           Another device or an editor saved it meanwhile. Your text is still here: load theirs instead, or save yours over it.
         </Banner>
+      )}
+      {kept && changed && !conflict && !outdated && (
+        <KeptNote
+          fresh={!request.editing}
+          onDiscard={() => {
+            const was = drafts.get(key);
+            clearTyped();
+            setFailure(null);
+            setNameProblem(null);
+            setTried(false);
+            return () => drafts.set(key, was);
+          }}
+        />
       )}
       {gone && (
         <Banner

@@ -24,6 +24,11 @@ const KNOWN: Record<string, ProviderLook> = {
   "github-copilot": { name: "GitHub Copilot", glyph: "GH", bg: "linear-gradient(135deg,#4b5260,#22262d)", blurb: "Sign in with GitHub" },
   "google-gemini-cli": { name: "Gemini CLI", glyph: "sparkle", bg: "linear-gradient(135deg,#5b8cff,#9a63f2)", blurb: "Sign in with Google" },
   "google-antigravity": { name: "Antigravity", glyph: "sparkle", bg: "linear-gradient(135deg,#2fa866,#3f7ff0)", blurb: "Gemini, Claude and GPT-OSS" },
+  "antigravity-cli": { name: "Antigravity CLI", glyph: "sparkle", bg: "linear-gradient(135deg,#2fa866,#3f7ff0)", blurb: "Gemini, Claude and GPT-OSS" },
+  "google-ai-ultra": { name: "Google AI Ultra", glyph: "sparkle", bg: "linear-gradient(135deg,#5b8cff,#9a63f2)", blurb: "Sign in with Google" },
+  google: { name: "Gemini API", glyph: "sparkle", bg: "linear-gradient(135deg,#5b8cff,#9a63f2)" },
+  stencil: { name: "Stencil", glyph: "S", bg: "linear-gradient(135deg,#f053d0,#7b4ce8)", blurb: "omp pass" },
+  "anthropic-long-lived": { name: "Claude", glyph: "burst", bg: "linear-gradient(135deg,#e59273,#c25d3a)", blurb: "Pro or Max plan, 1-year token" },
   cursor: { name: "Cursor", glyph: "Cu", bg: "linear-gradient(135deg,#3a3a44,#131317)", blurb: "Claude, GPT and more" },
   "xai-oauth": { name: "Grok", glyph: "x", bg: "linear-gradient(135deg,#34343c,#0c0c0e)", blurb: "SuperGrok or X Premium+" },
   xai: { name: "xAI API", glyph: "x", bg: "linear-gradient(135deg,#34343c,#0c0c0e)" },
@@ -32,6 +37,7 @@ const KNOWN: Record<string, ProviderLook> = {
   "zai-coding-plan": { name: "Z.AI", glyph: "Z", bg: "linear-gradient(135deg,#4b6bff,#2b3fd1)" },
   "zhipu-coding-plan": { name: "Zhipu", glyph: "Z", bg: "linear-gradient(135deg,#4b6bff,#2b3fd1)" },
   "kimi-code": { name: "Kimi Code", glyph: "K", bg: "linear-gradient(135deg,#3b3b46,#111116)" },
+  "kimi-code-global": { name: "Kimi Code", glyph: "K", bg: "linear-gradient(135deg,#3b3b46,#111116)" },
   moonshot: { name: "Moonshot", glyph: "K", bg: "linear-gradient(135deg,#3b3b46,#111116)" },
   deepseek: { name: "DeepSeek", glyph: "DS", bg: "linear-gradient(135deg,#5b78ff,#3550e8)" },
   "gitlab-duo": { name: "GitLab Duo", glyph: "GL", bg: "linear-gradient(135deg,#fc8a3c,#e2491b)" },
@@ -47,14 +53,93 @@ const KNOWN: Record<string, ProviderLook> = {
   "muse-code": { name: "Muse Code", glyph: "M", bg: "linear-gradient(135deg,#4f7dff,#1f4fe0)" },
   "cloudflare-ai-gateway": { name: "Cloudflare AI Gateway", glyph: "CF", bg: "linear-gradient(135deg,#f9a03f,#e86d10)" },
   "cloudflare-workers-ai": { name: "Cloudflare Workers AI", glyph: "CF", bg: "linear-gradient(135deg,#f9a03f,#e86d10)" },
+  "amazon-bedrock": { name: "Amazon Bedrock", glyph: "BR", bg: "linear-gradient(135deg,#37b08a,#146b57)" },
+  "bedrock-mantle": { name: "Bedrock Mantle", glyph: "BR", bg: "linear-gradient(135deg,#37b08a,#146b57)" },
+  kiro: { name: "Kiro", glyph: "Ki", bg: "linear-gradient(135deg,#a56bff,#6a35d9)" },
+  fireworks: { name: "Fireworks", glyph: "FW", bg: "linear-gradient(135deg,#8a4dff,#5a1fd1)" },
+  "fireworks-nexus": { name: "Fireworks Nexus", glyph: "FN", bg: "linear-gradient(135deg,#8a4dff,#5a1fd1)" },
+  firepass: { name: "Fire Pass", glyph: "FP", bg: "linear-gradient(135deg,#8a4dff,#5a1fd1)" },
+  "charm-hyper": { name: "Charm Hyper", glyph: "CH", bg: "linear-gradient(135deg,#ff6ac1,#8a5cff)" },
+  neuralwatt: { name: "Neuralwatt", glyph: "NW", bg: "linear-gradient(135deg,#3fc36b,#1b7f56)" },
+  sarvam: { name: "Sarvam", glyph: "Sa", bg: "linear-gradient(135deg,#ff9a3d,#e2571b)" },
+  subq: { name: "SubQ", glyph: "SQ", bg: "linear-gradient(135deg,#3aa6d8,#1c5f9e)" },
   ollama: { name: "Ollama", glyph: "OL", bg: "linear-gradient(135deg,#4a4a56,#24242c)" },
   "ollama-cloud": { name: "Ollama Cloud", glyph: "OL", bg: "linear-gradient(135deg,#4a4a56,#24242c)" },
   "lm-studio": { name: "LM Studio", glyph: "LM", bg: "linear-gradient(135deg,#5b5bd6,#3434a8)" },
   vllm: { name: "vLLM", glyph: "vL", bg: "linear-gradient(135deg,#f2b33d,#d98a10)" },
 };
 
-/** Subscriptions most people link first (in this order), shown as big tiles in the picker. */
-export const POPULAR: readonly string[] = ["openai-codex", "anthropic", "github-copilot", "google-gemini-cli", "google-antigravity", "cursor", "xai-oauth", "openrouter"];
+/** omp's names (19.8.14) of other providers, for where only the id is at hand (a model's, a usage report's). */
+const NAMES: Record<string, string> = {
+  abliteration: "Abliteration",
+  aiand: "ai&",
+  apple: "Apple",
+  arkanecloud: "ArkaneCloud",
+  azure: "Azure OpenAI",
+  baseten: "Baseten",
+  bifrost: "Bifrost",
+  cerebras: "Cerebras",
+  chutes: "Chutes",
+  "cline-pass": "ClinePass",
+  commandcode: "Command Code",
+  coralbricks: "CoralBricks",
+  "coralbricks-subscription": "CoralBricks",
+  coreweave: "CoreWeave",
+  deepinfra: "DeepInfra",
+  exa: "Exa",
+  "gmi-cloud": "GMI Cloud",
+  "google-vertex": "Vertex AI",
+  groq: "Groq",
+  helmcode: "Helmcode",
+  huggingface: "Hugging Face",
+  inception: "Inception",
+  kagi: "Kagi",
+  kilo: "Kilo Gateway",
+  kimi: "Kimi",
+  liquid: "Liquid AI",
+  litellm: "LiteLLM",
+  meta: "Meta",
+  mistral: "Mistral",
+  modal: "Modal",
+  modular: "Modular",
+  nace: "Nace",
+  nanogpt: "NanoGPT",
+  novita: "Novita",
+  nvidia: "NVIDIA",
+  openai: "OpenAI",
+  "opencode-go": "OpenCode Go",
+  "opencode-zen": "OpenCode Console",
+  otari: "Otari",
+  parallel: "Parallel",
+  qianfan: "Qianfan",
+  refuseless: "Refuseless",
+  sakana: "Sakana AI",
+  sambanova: "SambaNova",
+  scaleway: "Scaleway",
+  siliconflow: "SiliconFlow",
+  "siliconflow-cn": "SiliconFlow (China)",
+  "singularityapi-dev": "SingularityAPI",
+  "singularityapi-tech": "SingularityAPI Lanes",
+  snowflake: "Snowflake Cortex",
+  stepfun: "StepFun",
+  synthetic: "Synthetic",
+  tavily: "Tavily",
+  together: "Together",
+  typesafe: "TypeSafe",
+  umans: "Umans AI",
+  venice: "Venice",
+  "vercel-ai-gateway": "Vercel AI Gateway",
+  verda: "Verda",
+  "wafer-serverless": "Wafer",
+  xiaomi: "Xiaomi MiMo",
+  zenmux: "ZenMux",
+};
+
+/**
+ * Subscriptions most people link first (in this order), shown as big tiles in the picker. omp 19.3 dropped
+ * Gemini CLI and Antigravity; Google AI Ultra and Stencil came later.
+ */
+export const POPULAR: readonly string[] = ["openai-codex", "anthropic", "github-copilot", "google-gemini-cli", "google-antigravity", "google-ai-ultra", "cursor", "xai-oauth", "openrouter", "stencil"];
 
 function hue(id: string): number {
   let h = 0;
@@ -71,7 +156,7 @@ export function shortOmpName(ompName: string): string {
 export function providerLook(id: string, ompName?: string): ProviderLook {
   const known = KNOWN[id];
   if (known) return known;
-  const name = ompName ? shortOmpName(ompName) : id;
+  const name = ompName ? shortOmpName(ompName) : (NAMES[id] ?? id);
   const words = name.split(/[\s\-_.]+/).filter(Boolean);
   const glyph = (words.length > 1 ? `${words[0]?.[0] ?? ""}${words[1]?.[0] ?? ""}` : name.slice(0, 2)).toUpperCase();
   const h = hue(id);

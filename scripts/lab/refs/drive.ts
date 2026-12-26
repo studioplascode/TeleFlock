@@ -9,7 +9,9 @@
  *               leaves unknown numbers and GitHub's !n plain, answers again from its cache; with `detail`
  *               a merge request's pipeline checks and approvals
  *             forge.items lists the open ones, the latest updated first, narrowed by Assigned to me,
- *               a label, words, kind; a typed number comes first whatever its state
+ *               a label, words, kind; a typed number comes first whatever its state; GitHub's rows without
+ *               description and checks, which a hover card reads; an old list at once, the newer one with
+ *               the next ask
  *             forge.issue: text, comments oldest first (GitLab's system notes left out), each author's role
  *               (GitHub's association; GitLab's role from one members/all read, a non-member none), image
  *               links made absolute; a pull request's or an unknown number is not_found
@@ -127,7 +129,7 @@ async function unpaused(cwd: string) {
 }
 
 async function refsCase() {
-	for (const f of ["GH_SIGNED_OUT", "GL_SIGNED_OUT", "GH_RATE_LIMITED", "GL_RATE_LIMITED"]) flag(f, false);
+	for (const f of ["GH_SIGNED_OUT", "GL_SIGNED_OUT", "GH_RATE_LIMITED", "GL_RATE_LIMITED", "GH_SLOW"]) flag(f, false);
 	await unpaused(gh);
 	await unpaused(gl);
 
@@ -161,6 +163,12 @@ async function refsCase() {
 	await list({ query: "drag" }, ["#138"], "gh: words", /sort:updated-desc drag/);
 	await list({ kind: "pull" }, ["#142"], "gh: pull requests only", /is:pr/);
 	await list({ query: "120" }, ["#120"], "gh: a typed number first, closed or not");
+	const rows = await call("forge.items", { cwd: gh });
+	const listedAt = Date.now();
+	check(rows.items?.every((i: Json) => i.detailed === false && !i.excerpt && !i.checks), "gh: the picker's rows come without description and checks", rows.items?.[0]);
+	calls = ghCalls().length;
+	const card = (await call("forge.refs", { cwd: gh, refs: ["#141"], detail: true })).items?.[0];
+	check(card?.detailed === true && !!card?.excerpt && ghCalls().length === calls + 1, "gh: a hover card on such a row reads them", card);
 
 	// GitHub: an issue to work on.
 	const issue = await call("forge.issue", { cwd: gh, number: 138 });
@@ -232,6 +240,18 @@ async function refsCase() {
 	const out3 = await fails("forge.refs", { cwd: gl, refs: ["#5555"] });
 	check(out3?.code === "not_signed_in" && /code\.example\.org/.test(out3?.message ?? "") && /glab auth login --hostname code\.example\.org/.test(out3?.hint ?? ""), "glab signed out: not_signed_in naming the host", { message: out3?.message, hint: out3?.hint });
 	flag("GL_SIGNED_OUT", false);
+
+	// The picker again half a minute later: the last list at once, the newer one with the next ask.
+	await sleep(Math.max(0, 31_000 - (Date.now() - listedAt)));
+	flag("GH_SLOW", true);
+	calls = ghCalls().length;
+	const asked = Date.now();
+	const old = await call("forge.items", { cwd: gh, waitMs: 0 });
+	const oldAfter = Date.now() - asked;
+	const newer = await call("forge.items", { cwd: gh, waitMs: 20_000 });
+	check(oldAfter < 1000 && old.refreshing === true && same(ids(old.items), ids(rows.items)), "gh slow: the last list at once, a newer one on its way", { ms: oldAfter, refreshing: old.refreshing, items: ids(old.items) });
+	check(!newer.refreshing && same(ids(newer.items), ids(rows.items)) && ghCalls().length === calls + 1, "gh slow: the next ask gets the newer one, gh ran once for both", { ms: Date.now() - asked, gh: ghCalls().slice(calls) });
+	flag("GH_SLOW", false);
 
 	// Typed failures: a rate limit.
 	const young = 10_500 - (Date.now() - readAt);
@@ -340,7 +360,7 @@ try {
 	failures.push(String(e));
 	note("FAIL", e instanceof Error ? (e.stack ?? e.message) : String(e));
 } finally {
-	for (const f of ["GH_SIGNED_OUT", "GL_SIGNED_OUT", "GH_RATE_LIMITED", "GL_RATE_LIMITED"]) flag(f, false);
+	for (const f of ["GH_SIGNED_OUT", "GL_SIGNED_OUT", "GH_RATE_LIMITED", "GL_RATE_LIMITED", "GH_SLOW"]) flag(f, false);
 	clearInterval(pings);
 	attach.kill();
 }

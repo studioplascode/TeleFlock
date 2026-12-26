@@ -10,7 +10,8 @@ import { historyFor } from "./seeds";
  * idle agent after a 10 s undo window (its pane leaves the workspace); `agent.resume`, unarchiving
  * or prompting brings it back under a new id with the same omp session (a chat in a new tab of the
  * Chats workspace, in its folder); a parked agent whose session file "gets deleted" is pruned
- * (`HostInfo.pruned`), and so is a deleted chat, whatever state it was in (`./chats`).
+ * (`HostInfo.pruned`), and so is a deleted chat, whatever state it was in (`./chats`). An agent whose
+ * omp quit (`agent.stop`) leaves its session, which `host.resume` goes on with.
  *
  * Ended cards (architecture §3.25: an agent's omp ended without anyone closing it) wait in Review with
  * `Parked.ended` and come back the way tf-hostd brings them back. soak ended when herdr stopped and
@@ -61,8 +62,11 @@ export interface ParkingHost {
    * stays known by path, since the workspace may close with the pane.
    */
   parkWorktree(workspaceId: string): { path: string; repoRoot: string } | undefined;
-  /** A pane for a resumed agent: in its workspace when that still exists, else in a new one at its folder; a chat's in a new tab of the Chats workspace. */
-  openPane(agentId: string, place: Place): Omit<Started, "agentId"> & { tabId: string };
+  /**
+   * A pane for a resumed agent: the `shell` its omp quit in, else a new one: in its workspace when that still exists, else
+   * in a new workspace at its folder; a chat's in a new tab of the Chats workspace.
+   */
+  openPane(agentId: string, place: Place, shell?: string): Omit<Started, "agentId"> & { tabId: string };
   /** Move an agent to a new id: the old id leaves and the new one arrives in the same patch. */
   rekey(sim: AgentSim, id: string): void;
   remove(agentId: string): void;
@@ -166,6 +170,8 @@ function note(e: AgentEnded): string {
 
 export class DemoParking {
   private readonly places = new Map<string, Place>();
+  /** Agents whose omp quit, by session file. */
+  readonly exited = new Map<string, AgentSim>();
   /** Pending pane closes (agent id → cancel) during the undo window. */
   private readonly closing = new Map<string, () => void>();
   private pruned: PrunedAgent[] = [];
@@ -256,7 +262,7 @@ export class DemoParking {
       case "agent.prompt": {
         const text = typeof p.text === "string" ? p.text.trim() : "";
         if (!text) throw apiError("invalid_params", "Empty prompt");
-        this.resume(sim, text);
+        this.resume(sim, { prompt: text });
         return {};
       }
       default:
@@ -277,10 +283,30 @@ export class DemoParking {
     this.closing.set(id, cancel);
   }
 
+  private remember({ id, workspaceId, cwd = "", repo, branch, chat }: AgentSim["agent"]): void {
+    this.places.set(id, { workspaceId, cwd, repo, branch, worktree: cwd.startsWith(`${WORKTREES}/`), chat });
+  }
+
+  /** Its omp quits: the turn or question it had is over, its session stays on the host. */
+  exit(sim: AgentSim): void {
+    sim.abort("omp exited");
+    const file = sim.agent.omp?.sessionFile;
+    if (!file) return;
+    this.remember(sim.agent);
+    this.exited.set(file, sim);
+  }
+
+  /** `host.resume` of a session an agent left here: in the pane it ran in, under the id it had there, else in a new one. */
+  reopen(file: string, paneId: string | undefined): Started | undefined {
+    const sim = this.exited.get(file);
+    this.exited.delete(file);
+    return sim && this.resume(sim, { shell: paneId === sim.agent.paneId });
+  }
+
   private park(sim: AgentSim, at: number, live: boolean): void {
     const a = sim.agent;
     const { workspaceId, paneId } = a;
-    this.places.set(a.id, { workspaceId, cwd: a.cwd ?? "", repo: a.repo, branch: a.branch, worktree: (a.cwd ?? "").startsWith(`${WORKTREES}/`), chat: a.chat });
+    this.remember(a);
     const worktree = this.host.parkWorktree(workspaceId);
     a.paneId = "";
     a.tabId = "";
@@ -404,14 +430,17 @@ export class DemoParking {
     this.host.activity(a.id, "archived", title, detail);
   }
 
-  /** omp --resume in a new pane, under a new id; `prompt` runs once omp is up. An ended card's ticket goes with the card. */
-  private resume(sim: AgentSim, prompt?: string): Started {
+  /**
+   * omp --resume in a new pane, under a new id, or in the `shell` it left, under the id it had (tf-hostd derives ids from
+   * panes); `prompt` runs once omp is up. An ended card's ticket goes with the card.
+   */
+  private resume(sim: AgentSim, { prompt, shell = false }: { prompt?: string; shell?: boolean } = {}): Started {
     const a = sim.agent;
     const old = a.id;
     const place = this.places.get(old) ?? { cwd: a.cwd ?? "", repo: a.repo, branch: a.branch, worktree: false, chat: a.chat };
-    let id = `${a.name}-r${++this.resumes}`;
-    while (this.host.sims.has(id)) id = `${a.name}-r${++this.resumes}`;
-    const pane = this.host.openPane(id, place);
+    let id = old;
+    while (!shell && (id === old || this.host.sims.has(id))) id = `${a.name}-r${++this.resumes}`;
+    const pane = this.host.openPane(id, place, shell ? a.paneId : undefined);
     this.host.rekey(sim, id);
     this.places.delete(old);
     a.paneId = pane.paneId;

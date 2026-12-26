@@ -19,8 +19,8 @@ import {
 import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { agentKey, core, draftKey, drafts, navigate, openSession, suggestCommitMessage, suggestPullRequest, useAgent, useAiNaming, useCore, useDraft, useSession, useUi } from "@/core";
 import { type ForgeWords, forgeWords, prForge } from "@/core/forge";
-import type { Agent, ChangedFile, Forge, GitDiffResult, GitStatusResult, MergeMethod, PrInfo, PrStatusResult, Workspace } from "@/core/gen";
-import { Badge, Button, Input, Kbd, SegmentedControl, Shimmer, Spinner, Switch, Textarea, Tooltip, cn, spring, toast } from "@/design";
+import type { Agent, ChangedFile, Forge, GitDiffResult, GitStatusResult, PrInfo, PrStatusResult, Workspace } from "@/core/gen";
+import { Badge, Button, Input, Kbd, Shimmer, Spinner, Switch, Textarea, Tooltip, cn, spring, toast } from "@/design";
 import { archiveWithUndo, markDoneAndRemove } from "@/features/board/agentActions";
 import { Term } from "@/features/shell/Term";
 import { ACTIONS } from "@/features/shell/vocab";
@@ -32,6 +32,7 @@ import { type HostQuery, useHostQuery } from "../workspace/shared/useHostQuery";
 import { fileList, patchExcerpt } from "./diff/excerpt";
 import { mergeChecking, prNext } from "./fix";
 import { FixActions } from "./FixPanel";
+import { MERGE_CHOICE, MergeChoices, mergePr } from "./merge";
 
 const COMMIT_PROMPT = [
   "Write a git commit message for the current uncommitted changes in this worktree (look at `git status` and `git diff`).",
@@ -759,19 +760,6 @@ function ChecksBar({ checks }: { checks: NonNullable<PrInfo["checks"]> }) {
   );
 }
 
-/** GitHub's merge methods; GitLab merges with a merge commit or a squash (its project's merge method decides the rest). */
-const MERGE_METHODS: Record<Forge, { value: MergeMethod; label: string }[]> = {
-  github: [
-    { value: "squash", label: "Squash" },
-    { value: "merge", label: "Merge" },
-    { value: "rebase", label: "Rebase" },
-  ],
-  gitlab: [
-    { value: "squash", label: "Squash" },
-    { value: "merge", label: "Merge" },
-  ],
-};
-
 function PrCard({
   hostId,
   cwd,
@@ -798,10 +786,7 @@ function PrCard({
   active: boolean;
 }) {
   const words = forgeWords(prForge(pr) ?? repoWords.forge);
-  const methods = MERGE_METHODS[words.forge];
-  const [picked, setMethod] = useState<MergeMethod>("squash");
-  const method = methods.some((m) => m.value === picked) ? picked : "squash";
-  const [deleteBranch, setDeleteBranch] = useState(true);
+  const [choice, setChoice] = useState(MERGE_CHOICE);
   const [busy, setBusy] = useState(false);
   const merged = pr.state === "MERGED";
   const closed = pr.state === "CLOSED";
@@ -809,19 +794,9 @@ function PrCard({
   const ref = words.ref(pr.number);
   const merge = async () => {
     setBusy(true);
-    try {
-      // Pinned to the head shown here: a push since then is not merged unseen (hosts ≥ 0.10.0; older ones ignore it).
-      await core.host(hostId).call("gh.prMerge", { cwd, method, deleteBranch, ...(pr.headSha ? { head: pr.headSha } : {}) });
-      toast({ title: `Merged ${ref}`, description: pr.title, status: "done" });
-      onMerged();
-    } catch (e) {
-      const d = describeError(e);
-      toast({ title: `Couldn't merge ${ref}`, description: d.hint ?? d.title, status: "error" });
-    } finally {
-      setBusy(false);
-    }
+    if (await mergePr(hostId, cwd, pr, choice)) onMerged();
+    setBusy(false);
   };
-  const branchSwitch = words.forge === "gitlab" ? { label: "Delete source branch after merge", text: "Delete source branch" } : { label: "Delete branch after merge", text: "Delete branch" };
   return (
     <Section
       icon={<GitMerge />}
@@ -846,13 +821,7 @@ function PrCard({
         {!merged && !closed && <FixActions hostId={hostId} cwd={cwd} workspace={workspace} pr={pr} defaultBranch={defaultBranch} />}
         {!merged && !closed && (
           <div className="flex flex-col gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <SegmentedControl size="sm" value={method} onValueChange={setMethod} options={methods} aria-label="Merge method" />
-              <label className="flex items-center gap-2 text-xs font-semibold text-mute">
-                <Switch checked={deleteBranch} onCheckedChange={setDeleteBranch} label={branchSwitch.label} />
-                {branchSwitch.text}
-              </label>
-            </div>
+            <MergeChoices forge={words.forge} value={choice} onChange={setChoice} />
             <div className="flex items-center gap-2">
               <span className="flex-1 text-2xs text-mute-2">
                 {pr.draft
@@ -868,7 +837,7 @@ function PrCard({
                         : "Ready to merge"}
               </span>
               <Button size="sm" variant={failing ? "danger" : "primary"} icon={<GitMerge />} onClick={() => void merge()} loading={busy} disabled={pr.mergeable === false || pr.draft}>
-                {method === "squash" ? "Squash & merge" : method === "rebase" ? "Rebase & merge" : "Merge"}
+                {choice.method === "squash" ? "Squash & merge" : choice.method === "rebase" ? "Rebase & merge" : "Merge"}
               </Button>
             </div>
           </div>

@@ -4,11 +4,12 @@
  * every change, the host's `HostInfo.idleShells` (settings, listed shells, last automatic close),
  * the herdr workspaces with their panes (process, agent), and every notification.
  *
- * Usage: bun scripts/lab/idleshells/watch.ts [ws://127.0.0.1:7446/ws?token=…] [seconds]
- * Default URL from the lab's token; runs until killed, or for `seconds`.
+ * Usage: LAB=<lab> bun scripts/lab/idleshells/watch.ts [seconds]
+ * Runs until killed, or for `seconds`.
  */
-const url = process.argv[2] || "ws://127.0.0.1:7446/ws?token=idleshells-lab-token-0123456789";
-const seconds = Number(process.argv[3] || 0);
+import { labWs } from "./ws";
+
+const seconds = Number(process.argv[2] || 0);
 type Json = Record<string, any>;
 let state: Json | null = null;
 let last = "";
@@ -34,8 +35,9 @@ function show() {
 	line(text);
 }
 
+const url = labWs();
 const sock = new WebSocket(url);
-sock.onopen = () => line(`connected ${url}`);
+sock.onopen = () => line(`connected ${url.split("?")[0]}`);
 sock.onclose = () => {
 	line("closed");
 	process.exit(0);

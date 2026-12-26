@@ -1,6 +1,5 @@
-import { useEffect, useRef } from "react";
-import { toast } from "@/design";
-import { navigate, parseAgentKey, type Route, type UiState, useRoute, useUi } from "@/core";
+import { openDialogs, toast, useWindowEvent } from "@/design";
+import { getRoute, navigate, parseAgentKey, type Route, type UiState, useUi } from "@/core";
 import { toggleSidebar } from "./sidebarState";
 import { ACTIONS, SEND_KEYS, VIEWS } from "./vocab";
 
@@ -64,12 +63,21 @@ export const SHORTCUTS: readonly ShortcutGroup[] = [
     ],
   },
   {
+    title: "Inbox",
+    items: [
+      { keys: ["1", "…", "9"], label: "Answer the question that shows the numbers" },
+      { keys: ["J"], label: "Next question" },
+      { keys: ["K"], label: "Previous question" },
+    ],
+  },
+  {
     title: "Session",
     items: [
       { keys: caps(ACTIONS.stopTurn.shortcut), label: ACTIONS.stopTurn.label },
       { keys: caps(ACTIONS.resumeTurn.shortcut), label: `${ACTIONS.resumeTurn.description}, or restart a stalled request (also Alt R)` },
       { keys: ["1", "…", "9"], label: "Pick an answer" },
       { keys: ["N+1"], label: "Other… (the number after the last option)" },
+      { keys: caps(ACTIONS.sendDraft.shortcut), label: ACTIONS.sendDraft.description },
       { keys: caps(ACTIONS.focusMode.shortcut), label: ACTIONS.focusMode.label },
       { keys: caps(ACTIONS.olderAgentMessage.shortcut), label: ACTIONS.olderAgentMessage.label },
       { keys: caps(ACTIONS.newerAgentMessage.shortcut), label: ACTIONS.newerAgentMessage.label },
@@ -105,72 +113,89 @@ function isTyping(target: EventTarget | null): boolean {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
+/** Something a key opens, toggles or goes to (a view). */
+export type AppKey = "palette" | "answerNext" | "sidebar" | "split" | Route;
+
+/** What a press with Ctrl (⌘) asks of the app, wherever the focus is. */
+export function appKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">): AppKey | null {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return null;
+  const key = e.key.toLowerCase();
+  if (key === "k") return "palette";
+  if (key === "j") return "answerNext";
+  if (key === "b") return "sidebar";
+  if (key === "\\") return "split";
+  return VIEW_KEYS[Number(key) - 1]?.route ?? null;
+}
+
+/** In a terminal the keys are the shell's, but for these: the palette, the views, and Ctrl+\, which closes the terminal it opened beside. */
+export function leavesTerminal(e: KeyboardEvent): boolean {
+  const key = appKey(e);
+  return key !== null && key !== "answerNext" && key !== "sidebar";
+}
+
+/**
+ * Whether a key of the page (a view, the split, the sidebar) works under what is open over it. The palette and Answer next
+ * (`quick`) close for it; a viewer (a subagent, a picture) goes with its page; any other dialog keeps the page as it is.
+ */
+export function reachesPage(key: AppKey, open: { quick: boolean; dialogs: number; viewers: number }): boolean {
+  return open.dialogs - (open.quick ? 1 : 0) - (typeof key === "object" ? open.viewers : 0) <= 0;
+}
+
+function onAppKey(key: AppKey): void {
+  const u = useUi.getState();
+  if (key === "palette") {
+    u.setAnswerNext(false);
+    u.setPalette(!u.paletteOpen);
+    return;
+  }
+  if (key === "answerNext") {
+    u.setPalette(false);
+    u.setAnswerNext(!u.answerNextOpen);
+    return;
+  }
+  const quick = u.paletteOpen || u.answerNextOpen;
+  const dialogs = openDialogs(document);
+  if (!reachesPage(key, { quick, dialogs: dialogs.length, viewers: dialogs.filter((d) => "viewer" in d.dataset).length })) return;
+  if (quick) {
+    u.setPalette(false);
+    u.setAnswerNext(false);
+  }
+  if (key === "sidebar") toggleSidebar();
+  else if (key === "split") toggleSplit(u, getRoute());
+  else navigate(key);
+}
+
+/** What letters are typed into (a menu goes to the item that starts with them). */
+const TAKES_LETTERS = ["dialog", "alertdialog", "menu", "listbox"].map((role) => `[role="${role}"][data-state="open"]`).join();
+
 /**
  * Install the global keyboard map (desktop, bubble phase). Single-key shortcuts are ignored while
- * typing or while a modal is open. Inside a terminal, FrontTerminal stops propagation of every key
- * the shell owns and lets only Ctrl+K / Ctrl+1…6 reach us.
+ * typing or while a dialog, a popover or a menu is open. A terminal keeps every key its shell takes (`leavesTerminal`).
  */
 export function useGlobalShortcuts(): void {
-  const ui = useUi();
-  const route = useRoute();
-  const live = useRef({ ui, route });
-  useEffect(() => {
-    live.current = { ui, route };
+  useWindowEvent("keydown", (e) => {
+    if (e.defaultPrevented || e.isComposing) return;
+    const asked = appKey(e);
+    if (asked) {
+      e.preventDefault();
+      onAppKey(asked);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || isTyping(e.target)) return;
+    if (document.querySelector(TAKES_LETTERS)) return;
+    const u = useUi.getState();
+    const key = e.key.toLowerCase();
+    if (e.key === "?") {
+      e.preventDefault();
+      u.openDialog({ kind: "shortcuts" });
+    } else if (key === "n" && !e.shiftKey) {
+      e.preventDefault();
+      u.openDialog({ kind: "newWorktree" });
+    } else if (key === "d" && !e.shiftKey && getRoute().name !== "dispatch") {
+      e.preventDefault();
+      navigate({ name: "dispatch" });
+    }
   });
-
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing) return;
-      const { ui: u, route: r } = live.current;
-      const ctrl = e.ctrlKey || e.metaKey;
-      const key = e.key.toLowerCase();
-
-      if (ctrl && !e.altKey && !e.shiftKey) {
-        if (key === "k") {
-          e.preventDefault();
-          u.setPalette(!u.paletteOpen);
-          return;
-        }
-        if (key === "j") {
-          e.preventDefault();
-          u.setAnswerNext(!u.answerNextOpen);
-          return;
-        }
-        if (key === "b") {
-          e.preventDefault();
-          toggleSidebar();
-          return;
-        }
-        if (key === "\\") {
-          e.preventDefault();
-          toggleSplit(u, r);
-          return;
-        }
-        const n = Number.parseInt(e.key, 10);
-        const view = VIEW_KEYS[n - 1];
-        if (view && !Number.isNaN(n)) {
-          e.preventDefault();
-          navigate(view.route);
-        }
-        return;
-      }
-
-      if (ctrl || e.altKey || isTyping(e.target)) return;
-      if (document.querySelector('[role="dialog"][data-state="open"], [role="alertdialog"][data-state="open"]')) return;
-      if (e.key === "?") {
-        e.preventDefault();
-        u.openDialog({ kind: "shortcuts" });
-      } else if (key === "n" && !e.shiftKey) {
-        e.preventDefault();
-        u.openDialog({ kind: "newWorktree" });
-      } else if (key === "d" && !e.shiftKey && r.name !== "dispatch") {
-        e.preventDefault();
-        navigate({ name: "dispatch" });
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, []);
 }
 
 /** Ctrl+\ : close the split, or open the most useful one for where you are. */

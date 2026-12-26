@@ -224,7 +224,7 @@ export class DemoPrFeedback {
         kind: "info",
         agentId: sam.agentId,
         title: `💬 ${who(sam.author)} · ${place(sam)} on #${sam.number}`,
-        body: `gobump is done · ${sam.text.split("\n")[0]}`,
+        body: `gobump is done · ${sam.text.split("\n")[0]?.replaceAll("`", "")}`,
         requestId: `prfb:${id}`,
         actions: [
           { id: "send", label: "Revive & address", answer: { choices: ["send"], cancel: false, chat: false } },

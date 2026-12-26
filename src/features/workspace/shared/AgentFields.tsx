@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useCore, useDraftState, useHosts } from "@/core";
 import type { AgentSpec, AutoAnswer, ModelCatalog, Settings, ThinkingLevel } from "@/core/gen";
 import { Field, Input, Select, type SelectOption, Switch, Textarea, cn, spring } from "@/design";
+import { providerName } from "@/features/accounts/providers";
 import { AgentRolesSection, rolesSummaryChip, useHostTakesRoles } from "@/features/agentRoles/AgentRolesSection";
 import { ModelPresetsSection, presetChip, useMatchingPreset } from "@/features/agentRoles/ModelPresets";
 import { launchMainText, launchOverrides, selectorLabel } from "@/features/agentRoles/roles";
@@ -11,11 +12,11 @@ import { hostTakesRoleModel, mainRoles, mainSelector, ROLE_MODEL_MIN_HOSTD, role
 import { specAutoAnswer } from "@/features/autoAnswer/format";
 import { useHostAutoAnswer } from "@/features/autoAnswer/hooks";
 import { AutoAnswerSection, autoAnswerChip } from "@/features/autoAnswer/PolicyEditor";
+import { useModels } from "@/features/session/header/useModels";
 import { AgentOptions } from "./AgentOptions";
 import { AiMark } from "./ai";
 import { AGENT_NAME_MAX, uniqueAgentName } from "./paths";
 import { TemplatePicker } from "./templates";
-import { useHostQuery } from "./useHostQuery";
 
 /** Editable agent launch options shared by the New worktree and New agent flows. */
 export interface AgentDraft {
@@ -112,7 +113,7 @@ export function autoAgentName(suggestion: string | null, fallback: string, taken
 }
 
 export function useModelCatalog(hostId: string | undefined): ModelCatalog | undefined {
-  return useHostQuery(hostId, "host.models", {}, { keep: true }).data;
+  return useModels(hostId ?? "", hostId !== undefined).catalog ?? undefined;
 }
 
 export interface AgentFieldsProps {
@@ -127,9 +128,11 @@ export interface AgentFieldsProps {
   /** Show the "start an agent" switch (worktree flow). */
   toggleable?: boolean;
   compact?: boolean;
+  /** The initial prompt has the focus as the fields appear. */
+  promptFocus?: boolean;
 }
 
-export function AgentFields({ hostId, draft, onChange, derivedName, suggestedName, takenNames, toggleable, compact }: AgentFieldsProps) {
+export function AgentFields({ hostId, draft, onChange, derivedName, suggestedName, takenNames, toggleable, compact, promptFocus }: AgentFieldsProps) {
   const catalog = useModelCatalog(hostId);
   const defaultRole = catalog?.roles.find((r) => r.role === "default")?.model;
   const decides = !!useHostAutoAnswer(hostId);
@@ -151,7 +154,7 @@ export function AgentFields({ hostId, draft, onChange, derivedName, suggestedNam
         disabled: !takesRoleModel,
       });
     }
-    for (const m of catalog?.models ?? []) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: m.provider });
+    for (const m of catalog?.models ?? []) opts.push({ value: `${m.provider}/${m.id}`, label: m.label ?? m.id, hint: providerName(m.provider) });
     if (draft.model !== DEFAULT && !opts.some((o) => o.value === draft.model)) opts.push({ value: draft.model, label: draft.model, hint: "from settings" });
     return opts;
   }, [catalog, defaultRole, draft.model, draft.roleModels, takesRoleModel]);
@@ -223,6 +226,7 @@ export function AgentFields({ hostId, draft, onChange, derivedName, suggestedNam
             id={id}
             value={draft.prompt}
             onChange={(e) => onChange({ prompt: e.target.value })}
+            autoFocus={promptFocus}
             placeholder="What should the agent work on? Sent as soon as it's ready."
             maxHeight={180}
             className="min-h-[3lh]"

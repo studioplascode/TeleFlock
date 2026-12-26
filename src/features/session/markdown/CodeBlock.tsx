@@ -1,8 +1,8 @@
 import { Check, ChevronDown, Copy } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { memo, type ReactNode, useState } from "react";
 import { cn, toast } from "@/design";
 import { useOpenOnFind } from "../find/reveal";
-import { highlight, languageFor, TOKEN_CLASS } from "../lib/highlight";
+import { highlightRuns, languageFor, type Token, TOKEN_CLASS } from "../lib/highlight";
 
 /** `copy()` puts `text` on the clipboard (a function: read when copying); `copied` shows for a moment afterwards. */
 export function useCopy(text: string | (() => string)): { copied: boolean; copy: () => void } {
@@ -137,19 +137,33 @@ function FoldedCode({ code, lang, fold, findRow }: { code: string; lang?: string
   );
 }
 
+/** Coloured source text. While it streams in, a chunk reads and draws its last lines again, not the whole text (`highlightRuns`). */
 export function Highlighted({ code, lang }: { code: string; lang?: string }) {
-  const tokens = highlight(code, lang);
+  const [shown, setShown] = useState(() => highlightRuns(code, lang));
+  let now = shown;
+  if (shown.code !== code || shown.lang !== lang) {
+    now = highlightRuns(code, lang, shown);
+    setShown(now);
+  }
   return (
     <>
-      {tokens.map((t, i) =>
-        t.kind === "plain" ? (
-          t.text
-        ) : (
-          <span key={i} className={TOKEN_CLASS[t.kind]}>
-            {t.text}
-          </span>
-        ),
-      )}
+      {now.runs.map((tokens, i) => (
+        <TokenRun key={i} tokens={tokens} whole={i < now.runs.length - 1} />
+      ))}
     </>
   );
 }
+
+/** `whole`: more runs follow. It is a block then, so its lines are laid out once, not on every chunk that adds to the last run. */
+const TokenRun = memo(function TokenRun({ tokens, whole }: { tokens: Token[]; whole: boolean }) {
+  const text = tokens.map((t, i) =>
+    t.kind === "plain" ? (
+      t.text
+    ) : (
+      <span key={i} className={TOKEN_CLASS[t.kind]}>
+        {t.text}
+      </span>
+    ),
+  );
+  return whole ? <span className="block">{text}</span> : <>{text}</>;
+});

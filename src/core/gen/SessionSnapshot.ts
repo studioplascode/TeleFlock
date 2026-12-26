@@ -17,4 +17,8 @@ cursor?: string, ui?: UiRequest,
 /**
  * Present when the client passed `have` (`sessionSync` feature).
  */
-sync?: SessionSync, };
+sync?: SessionSync, 
+/**
+ * The app's own copy: the host's newest rows are still on their way (set by the app core).
+ */
+cached?: boolean, };

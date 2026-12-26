@@ -5,9 +5,11 @@ import { opt, read, say, type Step, think, todo, type UiSpec } from "./scripts";
 /*
  * omp's ask forms as tf-hostd hands them on from bridge 2.9.0: each question of a form offers Skip and,
  * once one has an answer, Send answers so far; Dismiss asks before it throws answers away.
- *   onboard: a five-question form (its text with a highlight, a Mermaid diagram and a picture); the port
- *     question is the one to skip
- *   triage: an omp 19.4 `<booldeck>` of five cards (Fix / Ignore): swipe, tap a side, Y / N, S skips, U undoes
+ *   onboard: a five-question form (its text with a highlight, a Mermaid diagram and a picture), two of them
+ *     text (bridge 2.13.0): what the first release does, in the person's own words (typed or spoken), and
+ *     the port, a number, which is the one to skip
+ *   triage: an omp 19.4 `<booldeck>` of five cards (Fix / Ignore): swipe, tap a side, Y / N, S skips, U undoes,
+ *     ↑ adds a note (bridge 2.13.0)
  */
 
 /** What the demo host gives these agents (closures over its state). */
@@ -45,11 +47,11 @@ const ONBOARD: AgentDef = {
   files: [],
 };
 
-const ONBOARD_SAID = `The gateway already emits \`user.*\` events on the internal bus, so the new service only has to subscribe and deliver. Five decisions shape the scaffold; skip any you'd rather leave to me.`;
+const ONBOARD_SAID = `The gateway already emits \`user.*\` events on the internal bus, so the new service only has to subscribe and deliver. Five questions shape the scaffold; skip any you'd rather leave to me.`;
 
 const ONBOARD_STEPS: Step[] = [
   { t: "user", text: "Scaffold a notifications service next to the gateway. Ask me what you need first." },
-  think("Before scaffolding: runtime, channels, where receipts go, the port, who reviews. One form, so the user can skip what they don't care about.", 2400),
+  think("Before scaffolding: runtime, what the first release does, channels, where receipts go, the port. One form, so the user can skip what they don't care about.", 2400),
   read("internal/bus/events.go", 64),
   say(ONBOARD_SAID),
   {
@@ -61,7 +63,7 @@ const ONBOARD_STEPS: Step[] = [
       options: [],
       form: true,
       media: [TOPOLOGY],
-      tool: { tool: "ask", title: "Notifications service: runtime, channels, receipts, port, review", args: {}, ms: 0 },
+      tool: { tool: "ask", title: "Notifications service: runtime, first release, channels, receipts, port", args: {}, ms: 0 },
       questions: [
         {
           kind: "select",
@@ -74,6 +76,7 @@ const ONBOARD_STEPS: Step[] = [
           ],
           allowOther: true,
         },
+        { kind: "editor", message: "What should the first release do, in your own words?", options: [], input: { type: "textarea", placeholder: "Who gets notified, about what, and what can wait" } },
         {
           kind: "multiSelect",
           message: "Which channels ship in the first release?",
@@ -96,26 +99,20 @@ const ONBOARD_STEPS: Step[] = [
           allowOther: true,
         },
         {
-          kind: "select",
+          kind: "editor",
           message: "Which port should it listen on?",
           about: "Optional: skip it and I'll take the next free one in `deploy/ports.yaml`.",
-          options: [opt("8080"), opt("9090")],
-          allowOther: true,
-        },
-        {
-          kind: "select",
-          message: "Who reviews the first deploy?",
-          options: [opt("Platform team", { recommended: true }), opt("Me")],
-          allowOther: true,
+          options: [],
+          input: { type: "number", placeholder: "8080" },
         },
       ],
     } satisfies UiSpec,
     then: (a, all) => {
       if (a.cancel) return [say("Leaving the scaffold for now.")];
       const given = all.map((x) => (x.skip ? undefined : (x.text ?? x.choices.join(" and "))));
-      const [runtime, channels, receipts, port, reviewer] = given;
+      const [runtime, scope, channels, receipts, port] = given;
       return [
-        say(`Scaffolding with **${runtime ?? "TypeScript (my pick)"}**, ${channels ? `**${channels}**` : "email only to start"}, receipts in **${receipts ?? "Postgres"}**${port ? `, port **${port}**` : ", the next free port"}; ${reviewer ?? "the platform team"} reviews the first deploy.`),
+        say(`Scaffolding with **${runtime ?? "TypeScript (my pick)"}**, ${channels ? `**${channels}**` : "email only to start"}, receipts in **${receipts ?? "Postgres"}**${port ? `, port **${port}**` : ", the next free port"}.${scope ? ` The first release does what you wrote:\n\n> ${scope.replaceAll("\n", "\n> ")}` : ""}`),
         todo("Notifications service scaffold", "inProgress"),
       ];
     },
@@ -173,7 +170,11 @@ const TRIAGE_STEPS: Step[] = [
       const fix = all.filter((x) => x.choices[0] === "Fix").length;
       const ignored = all.filter((x) => x.choices[0] === "Ignore").length;
       const skipped = all.filter((x) => x.skip).length;
-      return [say(`Fixing ${fix}, ignoring ${ignored}${skipped ? `, ${skipped} left for later` : ""}. Starting with the state bucket's versioning.`), todo("Audit fixes", "inProgress")];
+      const notes = all.filter((x) => x.note).length;
+      return [
+        say(`Fixing ${fix}, ignoring ${ignored}${skipped ? `, ${skipped} left for later` : ""}${notes ? `; ${notes === 1 ? "your note goes" : `your ${notes} notes go`} into the backlog with them` : ""}. Starting with the state bucket's versioning.`),
+        todo("Audit fixes", "inProgress"),
+      ];
     },
   },
 ];

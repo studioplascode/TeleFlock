@@ -18,9 +18,9 @@ export interface Before {
   steps?: Step[];
 }
 
-/** The newest message sent, the one Undo takes back; none once omp summed it up. */
+/** The newest message sent, the one Undo takes back; none once omp summed it up (a shake and a spotlight sum nothing up). */
 export function lastSent(items: readonly TranscriptItem[]): UserItem | undefined {
-  const item = items.findLast((x) => x.kind === "compaction" || (x.kind === "user" && !x.synthetic));
+  const item = items.findLast((x) => (x.kind === "compaction" && x.method !== "shake" && x.method !== "spotlight") || (x.kind === "user" && !x.synthetic));
   return item?.kind === "user" ? item : undefined;
 }
 

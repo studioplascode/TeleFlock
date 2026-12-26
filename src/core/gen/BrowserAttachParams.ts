@@ -11,4 +11,10 @@ export type BrowserAttachParams = { agentId: string, port?: number,
 /**
  * Default `session`.
  */
-scope?: BrowserScope, };
+scope?: BrowserScope, 
+/**
+ * What the calling app wants to see in every request (letters and digits): the port is
+ * open to every process of the host's user, so the address the agent gets carries it.
+ * Apps ≥ 0.10.3 send it; absent, the address is the port's alone.
+ */
+secret?: string, };

@@ -19,8 +19,8 @@ their own button; a commit message written while a commit is on its way stays.
 
 Review's diff review is also how a presented pull request's changes show (`features/pulls/PullChanges.tsx`,
 architecture §6.29): `useDiffReview(files, mobile)` (tree order, noisy files folded, viewed marks that hold while a
-file's diff is unchanged, layout, wrap, jump to a file: the desktop viewer scrolls, phones drill in with a history
-entry), `useDiffKeys` (j / k / x / v / s / w, plus the view's own keys), `DiffControls`, `DiffFilesRail`, `DiffBody`,
+file's diff is unchanged, layout, wrap, the file filter, which goes with the page, jump to a file: the desktop viewer
+scrolls, phones drill in with a history entry), `useDiffKeys` (j / k / x / v / s / w, plus the view's own keys), `DiffControls`, `DiffFilesRail`, `DiffBody`,
 `MobileFilePage`, `BaseRef`, `ViewedProgress`, `DiffSkeleton`. A diff whose new side is a revision rather than the
 working tree passes it as `MediaView.head` (media previews read it with `git.show`) and to `useRenderedDocs(…, rev)`
 (Rendered Markdown reads the file at that revision).

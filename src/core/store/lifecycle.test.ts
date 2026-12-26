@@ -103,7 +103,7 @@ describe("following a resumed parked agent", () => {
   });
 
   test("a full snapshot swapping the agents links them too", () => {
-    const s = reduceEvents(start([parked("old", "S1")]), [{ type: "$stateGet", hostId: "h", state: hostState([agent("new", "S1")]) }], T0).state;
+    const s = reduceEvents(start([parked("old", "S1")]), [{ type: "$stateGet", hostId: "h", state: hostState([agent("new", "S1")]), asked: rev }], T0).state;
     expect(s.successors).toEqual({ "h::old": "h::new" });
   });
 

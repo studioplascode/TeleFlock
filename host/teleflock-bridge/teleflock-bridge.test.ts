@@ -23,6 +23,7 @@ import teleflockBridge, {
 	roleModelsRequest,
 	runGuestAsk,
 	selectorLevel,
+	slimProgress,
 	Throttle,
 	type Timers,
 	wireEvent,
@@ -345,6 +346,33 @@ describe("frames", () => {
 		expect(up).toEqual({ type: "message_update", message, assistantMessageEvent: { type: "text_delta", delta: "hi" } });
 		expect(wireEvent({ type: "agent_end", messages: [message], isTerminal: true })).toEqual({ type: "agent_end", isTerminal: true });
 		expect(wireEvent({ type: "turn_end", message, toolResults: [] })).toEqual({ type: "turn_end" });
+	});
+
+	test("a subagent's progress leaves without what every step repeats: its task, its tools' data, its children", () => {
+		const assignment = "Read the parser. ".repeat(900);
+		const progress = {
+			id: "Lead",
+			status: "running",
+			task: `Complete assignment thoroughly:\n\n${assignment}`,
+			assignment,
+			lastIntent: "Reading",
+			recentTools: [{ tool: "read", args: "a.ts" }],
+			tokens: 900,
+			extractedToolData: { task: [{ results: [assignment] }] },
+			inflightTaskDetails: { progress: [{ id: "Lead.Kid", task: assignment }] },
+		};
+		const shown = { id: "Lead", status: "running", lastIntent: "Reading", recentTools: [{ tool: "read", args: "a.ts" }], tokens: 900 };
+		const slim = slimProgress({ index: 0, agent: "lead", task: assignment, assignment, parentToolCallId: "c1", progress });
+		const cut = slim.assignment as string;
+		expect(cut).toHaveLength(400);
+		expect(assignment.startsWith(cut.slice(0, -1)) && cut.endsWith("…")).toBe(true);
+		expect(slim).toEqual({ index: 0, agent: "lead", assignment: cut, parentToolCallId: "c1", progress: { ...shown, assignment: cut } });
+		expect(progress.task).toContain(assignment); // omp's own object stays as it was
+		// A `task` call the agent waits for carries the same progress of each of its subagents.
+		const partialResult = { content: [], details: { progress: [progress, null] } };
+		const update = wireEvent({ type: "tool_execution_update", toolCallId: "c1", toolName: "task", partialResult });
+		expect(update).toEqual({ type: "tool_execution_update", toolCallId: "c1", toolName: "task", partialResult: { content: [], details: { progress: [{ ...shown, assignment: cut }, null] } } });
+		expect(slimProgress({ id: "Kid", assignment: "Explore" })).toEqual({ id: "Kid", assignment: "Explore" });
 	});
 });
 
@@ -1075,7 +1103,7 @@ describe("extension against a fake hostd", () => {
 		const hostd = await startHostd();
 		const omp = await bridged(hostd);
 		const hello = hostd.lines.find(l => l.t === "hello")!;
-		expect(hello.bridgeVersion).toBe("2.12.0");
+		expect(hello.bridgeVersion).toBe("2.13.0");
 		// The fake omp has no shell visualization: no `shellViz` (shellviz.test.ts has one).
 		expect(hello.caps).toMatchObject({ live: 1, dialogs: true, subagentCtl: false, prompt: true, shell: true, shellViz: false });
 
@@ -1274,7 +1302,7 @@ describe("extension against a fake hostd", () => {
 		await request(hostd, "ping");
 		const bus = hostd.live().filter(l => l.f?.t === "bus").map(l => l.f);
 		expect(bus).toEqual([
-			{ t: "bus", channel: "task:subagent:progress", data: nested },
+			{ t: "bus", channel: "task:subagent:progress", data: { index: 0, agent: "deep", progress: { id: "0-Explore.1-Deep", status: "running" } } },
 			{ t: "bus", channel: "task:subagent:lifecycle", data: { id: "0-Explore.1-Deep.2-Leaf", agent: "leaf", status: "started", index: 2 } },
 		]);
 		// Subagent bindings never talk to hostd themselves.
@@ -1799,6 +1827,32 @@ describe("omp's own dialogs", () => {
 		expect(requests()[1]).toMatchObject({ kind: "editor", title: "Describe what to detect and fix" });
 		hub.answer(requests()[1]!.reqId, "ts errors");
 		expect(await input).toBe("ts errors");
+	});
+
+	test("the consent for tool calls a model writes as text (omp ≥ 19.8.12) reaches hostd with what each choice means", async () => {
+		const tui = fakeTui();
+		const { hub, requests, ends } = hubWithFrames();
+		installDialogWrappers(tui.runnerUi, {}, (name, original) =>
+			function (this: unknown, ...args: unknown[]) {
+				return raceMember(hub, name, original, this, args, fallbackApproval) ?? original.apply(this, args);
+			},
+		);
+		// `session/text-tool-call-consent.ts` asks through the UI context, for five minutes at most.
+		const title = "Dangerously enable in-band text tool calls?\n\nlocal/qwen-coder tried to run this tool call by writing plain text. Nothing ran.\n  bash\n    command: ls\n\nAnything the model reads (a file, a web page, an image) can get it to write out a tool call.";
+		const options = [
+			{ label: "Keep off (recommended)", description: "Refuse such calls; do not ask again this session." },
+			{ label: "Dangerously enable for this model (saved)", description: "Saved for every session; undo with /text-tools off." },
+		];
+		const consent = () => tui.runnerUi.select(title, options, { signal: new AbortController().signal, timeout: 300_000, onTimeout: () => {} });
+		const answered = consent();
+		expect(requests()[0]).toMatchObject({ kind: "select", title, options });
+		hub.answer(requests()[0]!.reqId, "Dangerously enable for this model (saved)");
+		expect(await answered).toBe("Dangerously enable for this model (saved)");
+		// omp's own time ran out: hostd's request ends, and omp hears no choice.
+		const late = consent();
+		tui.open[1]!.answer(undefined);
+		expect(await late).toBeUndefined();
+		expect(ends()).toContain(requests()[1]!.reqId);
 	});
 
 	test("one set of wrappers per process: a later copy stacks none, the copy bridging now answers, a status write names omp's controller", async () => {

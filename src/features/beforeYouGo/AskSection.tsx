@@ -1,7 +1,10 @@
 import { MessageCircleQuestion, PenLine, Send } from "lucide-react";
-import { useState } from "react";
-import { useCore, useHosts } from "@/core";
-import { Button, cn, Input, Shimmer } from "@/design";
+import { useRef, useState } from "react";
+import { draftKey, parseAgentKey, useCore, useHosts } from "@/core";
+import { Button, cn, Shimmer } from "@/design";
+import { DictatedField, type DictatedFieldHandle } from "@/features/dictation/DictatedField";
+import { lessonFor } from "@/features/dictation/dictionaryLedger";
+import type { SetText } from "@/features/dictation/edit";
 import { OptionTile } from "@/features/inbox/AnswerParts";
 import { type AheadAgent, askAhead, sendAhead, setAheadAnswer, useAhead } from "./ahead";
 import { type AheadDecision, askEstimate, askTargets, formatTokens, MAX_DECISIONS } from "./askAhead";
@@ -63,8 +66,25 @@ export function AskSection({ open, mobile }: { open: boolean; mobile: boolean })
   );
 }
 
+/** What dictation remembers an answer in one's own words under, so sending it learns the person's corrections. */
+const ownBox = (agentKey: string, index: number) => draftKey("ahead", agentKey, index);
+
 function AheadCard({ a, mobile }: { a: AheadAgent; mobile: boolean }) {
   const answered = Object.keys(a.answers).length;
+  // The answers' own fields: Send waits for the words still on their way into one.
+  const fields = useRef(new Map<number, DictatedFieldHandle>());
+  const [speaking, setSpeaking] = useState<Readonly<Record<number, boolean>>>({});
+  const [waiting, setWaiting] = useState(false);
+  const send = async () => {
+    setWaiting(true);
+    const said = await Promise.all([...fields.current.values()].map((f) => f.settle()));
+    setWaiting(false);
+    // Some words won't come: what is there stays, to look at.
+    if (said.includes(null)) return;
+    const own = Object.entries(useAhead.getState().agents[a.key]?.answers ?? {}).filter(([, x]) => x.typed);
+    const lessons = own.map(([i, x]) => lessonFor(ownBox(a.key, Number(i)), x.answer));
+    if (await sendAhead(a.key)) for (const learn of lessons) learn();
+  };
   return (
     <li className={cn("card-surface flex flex-col gap-2 rounded-xl", mobile ? "p-3" : "px-4 py-3")}>
       <div className="flex items-center justify-between gap-2">
@@ -85,9 +105,25 @@ function AheadCard({ a, mobile }: { a: AheadAgent; mobile: boolean }) {
       </div>
       {a.error && <p className="text-xs text-error-ink">{a.error}</p>}
       {(a.status === "answered" || a.status === "sending") &&
-        a.decisions.map((d, i) => <DecisionCard key={i} agentKey={a.key} index={i} d={d} answer={a.answers[i]?.answer} typed={a.answers[i]?.typed ?? false} mobile={mobile} />)}
+        a.decisions.map((d, i) => (
+          <DecisionCard
+            key={i}
+            agentKey={a.key}
+            index={i}
+            d={d}
+            answer={a.answers[i]?.answer}
+            typed={a.answers[i]?.typed ?? false}
+            mobile={mobile}
+            sent={a.status === "sending"}
+            field={(f) => {
+              if (f) fields.current.set(i, f);
+              else fields.current.delete(i);
+            }}
+            onVoice={(on) => setSpeaking((cur) => ({ ...cur, [i]: on }))}
+          />
+        ))}
       {(a.status === "answered" || a.status === "sending") && a.decisions.length > 0 && (
-        <Button size="sm" variant="primary" icon={<Send />} className="self-end" loading={a.status === "sending"} disabled={answered === 0} onClick={() => void sendAhead(a.key)}>
+        <Button size="sm" variant="primary" icon={<Send />} className="self-end" loading={a.status === "sending" || waiting} disabled={answered === 0 && !Object.values(speaking).includes(true)} onClick={() => void send()}>
           Send {answered} answer{answered === 1 ? "" : "s"} to {a.name}
         </Button>
       )}
@@ -95,10 +131,36 @@ function AheadCard({ a, mobile }: { a: AheadAgent; mobile: boolean }) {
   );
 }
 
-/** One decision as an ask card: its options (★ the agent's recommendation) and an answer in your own words. */
-function DecisionCard({ agentKey, index, d, answer, typed, mobile }: { agentKey: string; index: number; d: AheadDecision; answer?: string; typed: boolean; mobile: boolean }) {
+interface DecisionCardProps {
+  agentKey: string;
+  index: number;
+  d: AheadDecision;
+  answer?: string;
+  typed: boolean;
+  mobile: boolean;
+  /** The answers are on their way. */
+  sent: boolean;
+  field(f: DictatedFieldHandle | null): void;
+  onVoice(on: boolean): void;
+}
+
+/** One decision as an ask card: its options (★ the agent's recommendation) and an answer in your own words, typed or spoken. */
+function DecisionCard({ agentKey, index, d, answer, typed, mobile, sent, field, onVoice }: DecisionCardProps) {
   const [own, setOwn] = useState(typed ? (answer ?? "") : "");
   const [writing, setWriting] = useState(d.options.length === 0 || typed);
+  // The text as last written, and whether it is the answer: dictation writes faster than this renders, and on once the field is closed.
+  const latest = useRef({ text: own, answers: writing });
+  const answerOwn = () => setAheadAnswer(agentKey, index, latest.current.text.trim() ? { answer: latest.current.text, typed: true } : undefined);
+  const write: SetText = (update) => {
+    latest.current.text = update(latest.current.text);
+    setOwn(latest.current.text);
+    if (latest.current.answers) answerOwn();
+  };
+  const show = (on: boolean) => {
+    latest.current.answers = on;
+    setWriting(on);
+  };
+  const { hostId, agentId } = parseAgentKey(agentKey);
   return (
     <div className="flex flex-col gap-1.5 rounded-lg bg-ink/[0.035] p-2.5">
       <p className="text-sm font-bold break-words text-ink">{d.question}</p>
@@ -111,22 +173,37 @@ function DecisionCard({ agentKey, index, d, answer, typed, mobile }: { agentKey:
             option={o}
             on={!typed && answer === o.label}
             onClick={() => {
-              setWriting(false);
+              show(false);
               setAheadAnswer(agentKey, index, answer === o.label && !typed ? undefined : { answer: o.label, typed: false });
             }}
           />
         ))}
-        {d.options.length > 0 && !writing && <OptionTile skin="card" option={{ label: "Other…" }} icon={<PenLine />} onClick={() => setWriting(true)} />}
+        {d.options.length > 0 && !writing && (
+          <OptionTile
+            skin="card"
+            option={{ label: "Other…" }}
+            icon={<PenLine />}
+            onClick={() => {
+              show(true);
+              if (own.trim()) answerOwn();
+            }}
+          />
+        )}
       </div>
       {writing && (
-        <Input
+        <DictatedField
+          ref={field}
+          onVoice={(v) => onVoice(v !== null)}
+          target={{ hostId, agentId }}
+          about={`Answers in advance the agent's question: ${d.question}`}
+          say="Say your answer…"
+          draftKey={ownBox(agentKey, index)}
+          mobile={mobile}
+          sent={sent}
           value={own}
+          setValue={write}
           placeholder={d.options.length > 0 ? "Your answer in your own words" : "Your answer"}
           aria-label={`Answer: ${d.question}`}
-          onChange={(e) => {
-            setOwn(e.target.value);
-            setAheadAnswer(agentKey, index, e.target.value.trim() ? { answer: e.target.value, typed: true } : undefined);
-          }}
         />
       )}
     </div>

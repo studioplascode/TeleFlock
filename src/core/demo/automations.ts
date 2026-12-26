@@ -38,6 +38,7 @@ export interface AutomationHostEnv {
 
 const DAY = 86_400_000;
 const HOUR = 3_600_000;
+const MIN = 60_000;
 const MAX_RUNS = 100;
 /** tf-hostd checks each watched repository about once a minute. */
 const WATCH_EVERY = 60_000;
@@ -461,6 +462,21 @@ export class DemoAutomations {
       plan: false,
       catchUp: true,
     }, now - 9 * DAY);
+    // A one-time run, on the board's next two hours.
+    this.add({
+      name: "Release notes draft",
+      enabled: true,
+      schedule: "",
+      triggers: [{ kind: "once", at: Math.ceil((now + 70 * MIN) / (5 * MIN)) * 5 * MIN }],
+      cwd: `${HOME}/code/teleflock`,
+      worktree: false,
+      worktreeMode: "inPlace",
+      prompt: "Draft the release notes of everything merged since the last tag, grouped by what people notice. Don't change any files.",
+      model: "anthropic/claude-sonnet-5",
+      thinking: "low",
+      plan: false,
+      catchUp: true,
+    }, now - 2 * HOUR);
 
     // History, oldest first (unshift keeps `runs` newest first).
     const nights = pastRuns(audit.schedule, now, 4);

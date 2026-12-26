@@ -7,8 +7,8 @@ export function completionHint(pct: number): string {
   return `About ${Math.round(pct)}% done: the subagent's own estimate of how far along its task is. omp asks each running subagent every few minutes (first after 2 min); this is the percentage omp's terminal shows next to it.`;
 }
 
-/** The subagent's completion estimate: a small ring and "40% done", then "· ~3m left" once its pace tells (`estimate`). */
-export function CompletionMeter({ pct, estimate, size = "sm", className }: { pct: number; estimate?: Estimate; size?: "sm" | "md"; className?: string }) {
+/** The subagent's completion estimate: a small ring and "40% done", then "· ~3m left" once its pace tells (`estimate`); `terse`: "40% · ~3m". */
+export function CompletionMeter({ pct, estimate, size = "sm", terse = false, className }: { pct: number; estimate?: Estimate; size?: "sm" | "md"; terse?: boolean; className?: string }) {
   const ring = size === "md" ? 18 : 13;
   const now = useNow(estimate ? TIME_LEFT_TICK_MS : null);
   const left = estimate && timeLeft(estimate, now);
@@ -25,7 +25,8 @@ export function CompletionMeter({ pct, estimate, size = "sm", className }: { pct
         <ProgressRing done={pct} total={100} size={ring} stroke={size === "md" ? 2.5 : 2} label={null} ariaLabel={`About ${Math.round(pct)}% done (subagent's own estimate)`} />
         <span className={cn("font-bold tabular text-accent-hi", size === "md" ? "text-xs" : "text-2xs")}>{Math.round(pct)}%</span>
         <span className={cn("text-mute-2", size === "md" ? "text-xs" : "text-2xs")}>
-          done{left && ` · ${timeLeftText(left)}`}
+          {!terse && "done"}
+          {left && ` · ${timeLeftText(left, terse)}`}
         </span>
       </span>
     </Tooltip>

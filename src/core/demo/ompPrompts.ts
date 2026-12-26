@@ -5,7 +5,8 @@ import { opt, say, type Step, think, type UiSpec } from "./scripts";
 /*
  * omp's own dialogs on the demo host, as tf-hostd turns them into `Agent.needs`: not a question or a tool call of
  * the agent's, so no "Agent said" (`context: ""`), no Skip (Deny / No are the options) and no Decide for me.
- *   cfg: the approval of a settings change (kind approval, ⚙️ line with `inline code`, detail old → new)
+ *   cfg: the approval of a settings change (kind approval, ⚙️ line with `inline code`, detail old → new); allowed, its
+ *     batch reaches a local model that writes a tool call as text, which omp asks about once per model (omp ≥ 19.8.12)
  *   toolissue: the report_tool_issue consent (kind confirm, Yes / No, nothing recommended)
  *   revert: the same approval for an agent whose omp loaded TeleFlock bridge 2.2.0 before the host updated: it
  *     waits in omp's terminal, so tf-hostd reports the running `cfg://` write as Needs you `blocked`, answered
@@ -86,6 +87,20 @@ const TOOL_ISSUE_CONFIRM: UiSpec = {
   options: [opt("Yes"), opt("No")],
 };
 
+/** omp's consent to tool calls a model writes as text. */
+const TEXT_CALLS: UiSpec = {
+  kind: "select",
+  title: "Choose",
+  message: "Dangerously enable in-band text tool calls?",
+  detail:
+    "ollama/qwen3-coder tried to run this tool call by writing plain text. Nothing ran.\n  bash\n    command: rg -n perCallModel docs\n\nAnything the model reads (a file, a web page, an image) can get it to write out a tool call, and omp cannot tell that from a call it meant to make. If enabled, such calls from this model run like any other, under your approval mode, in this and every later session.",
+  context: "",
+  options: [
+    opt("Keep off", { recommended: true, description: "Refuse such calls; do not ask again this session." }),
+    opt("Dangerously enable for this model (saved)", { tone: "danger", description: "Saved for every session; undo with /text-tools off." }),
+  ],
+};
+
 const REVERT_WRITE = { path: "cfg://task/perCallModel", content: "off" };
 
 /**
@@ -113,7 +128,16 @@ const CFG_STEPS: Step[] = [
     ui: CFG_APPROVAL,
     then: (a) =>
       !a.cancel && a.choices.some((c) => /^(Allow|Always)/.test(c))
-        ? [{ t: "notice", level: "info", text: "task.perCallModel is now on for this session", source: "omp" }, say("`task.perCallModel` is on: every task call in this batch picks its own model.")]
+        ? [
+            { t: "notice", level: "info", text: "task.perCallModel is now on for this session", source: "omp" },
+            say("`task.perCallModel` is on: every task call in this batch picks its own model."),
+            think("The lookups go to the local model: they are short and nothing leaves this machine.", 6_000),
+            {
+              t: "ui",
+              ui: TEXT_CALLS,
+              then: (b) => [say(b.choices.includes("Keep off") || b.cancel ? "The local model can't call tools here, so the lookups run on your model instead." : "The local model's written tool calls run from now on. The lookups are under way.")],
+            },
+          ]
         : [{ t: "notice", level: "warn", text: "Settings change denied: task.perCallModel", source: "omp" }, say("Leaving `task.perCallModel` off: the batch runs on your model.")],
   },
 ];

@@ -7,10 +7,15 @@ import type { ClientSettingsKind } from "./ClientSettingsKind";
  */
 export type ClientSettingsParams = { kind: ClientSettingsKind, 
 /**
- * The set the app shares; absent: whichever is saved.
+ * The set the app shares; absent: whichever is saved, for a look at it.
  */
 id?: string, 
 /**
  * The revision the app has; absent: every setting is answered.
  */
-since?: number, };
+since?: number, 
+/**
+ * This device's name, and an id it gave itself, which stays when it is renamed: who shares the
+ * set `id` ([`ClientSettingsRev::devices`]). Apps ≥ 0.10.3.
+ */
+device?: string, deviceId?: string, };

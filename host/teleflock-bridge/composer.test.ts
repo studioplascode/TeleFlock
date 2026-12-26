@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import teleflockBridge, {
 	type BtwTurnEvent,
+	btwDraft,
 	btwHistoryModel,
 	installBtwTurnTap,
 	legacyComposer,
@@ -335,11 +336,8 @@ describe("omp's /btw turns (installBtwTurnTap)", () => {
 		expect(await s.runEphemeralTurn({ purpose: "btw", conversationKey: "btw:1234:0", history, onTextDelta: (d: string) => own.push(d) })).toEqual({ replyText: "Side answer." });
 		await Promise.resolve();
 		expect(own).toEqual(["Side ", "answer."]);
-		expect(seen).toEqual([
-			{ session: s, id: "1234", turn: 2, delta: "Side " },
-			{ session: s, id: "1234", turn: 2, delta: "answer." },
-			{ session: s, id: "1234", turn: 2, end: { status: "complete", answer: "Side answer." } },
-		]);
+		const step = { session: s, id: "1234", turn: 2, call: seen[0]!.call };
+		expect(seen).toEqual([step, { ...step, delta: "Side " }, { ...step, delta: "answer." }, { ...step, end: { status: "complete", answer: "Side answer." } }]);
 		seen.length = 0;
 		await s.runEphemeralTurn({ purpose: "extension", conversationKey: "btw:tf-btw-1:0", onTextDelta: () => {} });
 		await s.runEphemeralTurn({ purpose: "teleflock-progress-probe" });
@@ -415,18 +413,25 @@ async function startHostd() {
 type Hostd = Awaited<ReturnType<typeof startHostd>>;
 
 /** A fake omp 19.3 TUI: its interactive mode (composer and input loop, queue band, overlays, /btw
- *  with its history sheet) behind the ExtensionUiController the process slot names. */
-async function bridgedOmp19(hostd: Hostd) {
+ *  with its history sheet) behind the ExtensionUiController the process slot names. The bridge looks
+ *  every second, or every `tickMs`. */
+async function bridgedOmp19(hostd: Hostd, tickMs?: number) {
 	process.env.TF_BRIDGE_SOCK = hostd.sock;
 	const artifacts = path.join(hostd.dir, "artifacts");
 	fs.mkdirSync(path.join(artifacts, "btw-history"), { recursive: true });
+	/** The conversation: what `lands` of the user's. */
+	const branch: Json[] = [];
+	const lands = (message: Json) => branch.push({ type: "custom_message", id: `e${branch.length + 1}`, timestamp: new Date().toISOString(), ...message });
+	/** What omp was given as a prompt of its own kind, and why it drops the next one. */
+	const prompts: Json[] = [];
+	const drops: string[] = [];
 	const sm = {
 		id: "S19",
 		getSessionId: () => sm.id,
 		getSessionFile: () => path.join(hostd.dir, "S19.jsonl"),
 		getLeafId: () => null,
 		getEntries: () => [],
-		getBranch: () => [],
+		getBranch: () => branch,
 		getCwd: () => "/w",
 		getArtifactsDir: () => artifacts,
 		getEntry: () => undefined,
@@ -455,20 +460,29 @@ async function bridgedOmp19(hostd: Hostd) {
 		waitForUser<T>(dialog: () => Promise<T>): Promise<T> {
 			return dialog();
 		}
-		/** omp's ephemeral side turn: held until the test lets it answer, then three deltas. */
+		/** While a turn runs the message waits in the steering queue; else it is a turn of its own, over when that is. */
+		async promptCustomMessage(message: Json, options: Json): Promise<unknown> {
+			prompts.push(message);
+			const dropped = drops.shift();
+			if (dropped !== undefined) throw new Error(dropped);
+			if (this.isStreaming) return queue.steering.push(String(options.queueChipText));
+			lands(message);
+			return new Promise(() => {});
+		}
+		/** omp's ephemeral side turn: held until the test lets it answer, then a delta per word. */
 		async runEphemeralTurn(args: Json): Promise<Json> {
 			const onTextDelta = args.onTextDelta as (d: string) => void;
-			const gate = Promise.withResolvers<void>();
+			const gate = Promise.withResolvers<string>();
 			btwGates.push(gate);
-			await gate.promise;
-			for (const d of ["The ", "side ", "answer."]) {
+			const replyText = await gate.promise;
+			for (const d of replyText.split(/(?<= )/)) {
 				onTextDelta(d);
 				await Promise.resolve();
 			}
-			return { replyText: "The side answer." };
+			return { replyText };
 		}
 	}
-	const btwGates: Array<PromiseWithResolvers<void>> = [];
+	const btwGates: Array<PromiseWithResolvers<string>> = [];
 	const session = new Session();
 	const composer = new FakeComposer();
 	const overlays: unknown[] = [];
@@ -479,10 +493,32 @@ async function bridgedOmp19(hostd: Hostd) {
 	const newSessions: unknown[] = [];
 	const btw = { records: [] as Json[], followUps: [] as string[] };
 	const writeRecord = (rec: Json) => fs.writeFileSync(path.join(artifacts, "btw-history", `entry-${String(rec.id)}.json`), JSON.stringify(rec));
+	let answering = new AbortController();
 	const runBtw = async (rec: Json, turn: Json, history: unknown[]) => {
-		const reply = (await session.runEphemeralTurn({ purpose: "btw", conversationKey: `btw:${String(rec.id)}:0`, history, onTextDelta: () => {} })) as { replyText: string };
-		Object.assign(turn, { answer: reply.replyText, status: "complete", updatedAt: Date.now() });
+		answering = new AbortController();
+		try {
+			const reply = (await session.runEphemeralTurn({ purpose: "btw", conversationKey: `btw:${String(rec.id)}:0`, history, signal: answering.signal, onTextDelta: () => {} })) as { replyText: string };
+			Object.assign(turn, { answer: reply.replyText, status: "complete", updatedAt: Date.now() });
+		} catch (err) {
+			if (turn.status === "running") Object.assign(turn, { status: "error", error: String(err), updatedAt: Date.now() });
+		}
 		writeRecord(rec);
+	};
+	/** omp 19.8.2's side conversation of the agent's run: one answer at a time, only the answered turns replayed. */
+	const span = { rec: undefined as Json | undefined, answering: false, queue: [] as string[], replay: [] as Json[], ended: false };
+	const askInSpan = async (question: string): Promise<void> => {
+		span.answering = true;
+		const now = Date.now();
+		const turn: Json = { question, answer: "", status: "running", createdAt: now, updatedAt: now };
+		if (span.rec) (span.rec.followUps as Json[]).push(turn);
+		else btw.records.push((span.rec = Object.assign(turn, { id: "aside", leafId: null, followUps: [] })));
+		writeRecord(span.rec);
+		void runBtw(span.rec, turn, [...span.replay]).then(() => {
+			if (turn.status === "complete") span.replay.push({ role: "user" }, { role: "assistant" });
+			span.answering = false;
+			const next = span.queue.shift();
+			if (next !== undefined) void askInSpan(next);
+		});
 	};
 	const startBtw = async (question: string) => {
 		const now = Date.now();
@@ -515,6 +551,14 @@ async function bridgedOmp19(hostd: Hostd) {
 			btw.followUps.push(c.draft.text);
 			writeRecord(rec);
 			void runBtw(rec, turn, [{ role: "user" }, { role: "assistant" }]);
+		},
+		options: {
+			onCancel: (rec: Json) => {
+				for (const turn of [rec, ...(rec.followUps as Json[])]) if (turn.status === "running") turn.status = "cancelled";
+				answering.abort();
+				btwGates.shift()?.reject(new Error("aborted"));
+			},
+			onClose: () => overlays.pop(),
 		},
 	};
 	// omp 19.3's input loop (InputController.setupEditorSubmitHandler): the attachments are read
@@ -573,6 +617,14 @@ async function bridgedOmp19(hostd: Hostd) {
 		},
 		hasActiveBtw: () => false,
 		handleBtwEscape: () => false,
+		/** omp's Alt+I: sends what the newest answer drafted, where the TUI shows it. */
+		handleBtwInjectKey: () => false,
+		askBtwWhileWorking: async ({ question }: { question: string }) => {
+			if (span.ended) lands({ type: "message", message: { role: "user", content: question, timestamp: Date.now() } });
+			else if (span.answering) span.queue.push(question);
+			else await askInSpan(question);
+			return true;
+		},
 	};
 	// The process slot names omp's controller (its `setHookStatus` wrapper would).
 	(globalThis as Record<symbol, unknown>)[SLOT] = { owners: {}, attachWaiters: [], ompController: { ctx: mode } };
@@ -598,7 +650,7 @@ async function bridgedOmp19(hostd: Hostd) {
 		model: { provider: "openai", id: "gpt-6" },
 		isIdle: () => true,
 		getContextUsage: () => undefined,
-		setInterval: (fn: () => void, ms: number) => setInterval(fn, ms),
+		setInterval: (fn: () => void, ms: number) => setInterval(fn, tickMs ?? ms),
 		clearTimer: (t: Timer) => clearInterval(t),
 		setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
 		abort: () => {},
@@ -606,7 +658,7 @@ async function bridgedOmp19(hostd: Hostd) {
 		getPendingPlanReview: () => undefined,
 	};
 	const pi = {
-		pi: { VERSION: "19.3.0", AgentRegistry: class {
+		pi: { VERSION: "19.3.0", BTW_INJECT_MESSAGE_TYPE: "btw-inject", AgentRegistry: class {
 			static global() {
 				return registry;
 			}
@@ -629,12 +681,14 @@ async function bridgedOmp19(hostd: Hostd) {
 	(handlers.get("session_start") ?? []).forEach(fn => fn({ type: "session_start" }, ctx));
 	cleanups.push(() => (handlers.get("session_shutdown") ?? []).forEach(fn => fn({ type: "session_shutdown" }, ctx)));
 	await until(() => hostd.lines.some(l => l.t === "hello"), 5_000);
-	/** Lets omp's waiting /btw turn answer. */
-	const answerBtw = async () => {
+	/** Lets omp's waiting /btw turn answer, or fail. */
+	const answerBtw = async (reply: string | Error = "The side answer.") => {
 		await until(() => btwGates.length > 0);
-		btwGates.shift()!.resolve();
+		const gate = btwGates.shift()!;
+		if (typeof reply === "string") gate.resolve(reply);
+		else gate.reject(reply);
 	};
-	return { session, sm, ctx, composer, queue, overlays, submitted, builtins, newSessions, btw, custom, answerBtw };
+	return { session, sm, ctx, composer, queue, overlays, submitted, builtins, newSessions, btw, custom, answerBtw, branch, lands, prompts, drops, mode, span };
 }
 
 describe("the TUI operations on omp 19.3", () => {
@@ -773,6 +827,121 @@ describe("the TUI operations on omp 19.3", () => {
 		expect((await followed).data).toEqual({ btwId: "t1", turn: 1, text: "The side answer.", done: true });
 	});
 
+	test("btwDraft: the last closed block, as omp's splitBtwInject reads it", () => {
+		expect(btwDraft("Yes.\n\n<inject>\nFix the logout too.\n</inject>")).toBe("Fix the logout too.");
+		expect(btwDraft("<inject>one</inject> or <inject>two</inject> it is")).toBe("two");
+		expect(btwDraft("<inject>\x1b[1mgo\x1b[0m\r\n</inject> then <inject>still writing")).toBe("go");
+		for (const none of ["Yes.", "<inject>still writing", "<inject> \n</inject>", "</inject> nothing opened"]) expect(btwDraft(none)).toBeUndefined();
+	});
+
+	/** Asks a side question of `omp` and has it answered `reply`: the conversation's id. */
+	async function answered(hostd: Hostd, omp: Awaited<ReturnType<typeof bridgedOmp19>>, reply: string): Promise<string> {
+		const { btwId } = (await hostd.request("btw", { question: `Q${omp.btw.records.length + 1}` })).result as { btwId: string };
+		const done = hostd.next(l => l.event === "btw_delta" && (l.data as Json).btwId === btwId && (l.data as Json).done === true);
+		await omp.answerBtw(reply);
+		await done;
+		return btwId;
+	}
+
+	test("btwInject: what an answer drafted reaches the agent once, a steer while it works, a turn of its own when it rests (2.13.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		expect(hostd.lines.find(l => l.t === "hello")).toMatchObject({ caps: { btwInject: true, btwAside: true } });
+		const draft = { customType: "btw-inject", content: "Fix the logout too.\nThen run the tests.", display: true, attribution: "user" };
+		const steers = await answered(hostd, omp, "Easily.\n\n<inject>\nFix the logout too.\nThen run the tests.\n</inject>");
+		omp.session.isStreaming = true;
+		// Two devices at once, then a third while it waits in omp's queue, and one more once it landed.
+		const send = () => hostd.request("btwInject", { btwId: steers, turn: 0 });
+		expect((await Promise.all([send(), send()])).map(r => r.ok)).toEqual([true, true]);
+		expect((await send()).ok).toBe(true);
+		expect(omp.queue.steering).toEqual(["Fix the logout too.\nThen run the tests."]);
+		omp.lands({ ...draft, content: omp.queue.steering.pop() });
+		expect((await send()).ok).toBe(true);
+		expect(omp.prompts).toEqual([draft]);
+
+		// omp's promise lasts as long as the turn: the answer comes once the message is in the conversation.
+		omp.session.isStreaming = false;
+		const starts = await answered(hostd, omp, "<inject>Ship it.</inject>");
+		expect((await hostd.request("btwInject", { btwId: starts, turn: 0 })).ok).toBe(true);
+		expect(omp.branch.at(-1)).toMatchObject({ customType: "btw-inject", content: "Ship it." });
+		expect(omp.prompts).toHaveLength(2);
+	});
+
+	test("btwInject: what omp drops comes back in its words and can be sent again; only the newest complete answer goes (2.13.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		const btwId = await answered(hostd, omp, "<inject>Ship it.</inject>");
+		omp.drops.push("Session switched");
+		expect(await hostd.request("btwInject", { btwId, turn: 0 })).toMatchObject({ ok: false, error: { code: "omp_error", message: "Session switched" } });
+		expect(await hostd.request("btwInject", { btwId, turn: 0 })).toMatchObject({ ok: true });
+		expect(omp.branch).toHaveLength(1);
+
+		const plain = await answered(hostd, omp, "It ships on Friday.");
+		expect(await hostd.request("btwInject", { btwId: plain, turn: 0 })).toMatchObject({ ok: false, error: { code: "not_found" } });
+		await hostd.request("btw", { btwId, question: "And then?" });
+		expect(await hostd.request("btwInject", { btwId, turn: 0 })).toMatchObject({ ok: false, error: { code: "conflict" } });
+		expect(await hostd.request("btwInject", { btwId, turn: 1 })).toMatchObject({ ok: false, error: { code: "conflict" } });
+		expect(omp.prompts).toHaveLength(2);
+	});
+
+	test("btwInject: where omp's TUI offers to send the message, omp sends it (2.13.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		const older = await answered(hostd, omp, "<inject>One.</inject>");
+		const newest = await answered(hostd, omp, "<inject>Two.</inject>");
+		let keys = 0;
+		omp.mode.handleBtwInjectKey = () => {
+			keys++;
+			omp.lands({ customType: "btw-inject", content: "Two.", attribution: "user" });
+			return true;
+		};
+		expect((await hostd.request("btwInject", { btwId: newest, turn: 0 })).ok).toBe(true);
+		expect([keys, omp.prompts.length]).toEqual([1, 0]);
+		// omp's key would send the other one.
+		expect((await hostd.request("btwInject", { btwId: older, turn: 0 })).ok).toBe(true);
+		expect([keys, omp.prompts.map(p => p.content)]).toEqual([1, ["One."]]);
+	});
+
+	test("btw {aside}: while the agent works it is asked in the run's own side conversation, one answer at a time; once it rests it is a /btw (2.13.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		omp.session.isStreaming = true;
+		const ask = async (question: string) => (await hostd.request("btw", { question, aside: true })).result;
+		expect(await ask("Which port?")).toEqual({ btwId: "aside", turn: 0 });
+		expect(await ask("And the host?")).toEqual({ btwId: "aside", turn: 0, queued: true });
+		expect(omp.submitted).toEqual([]);
+		const ends = (turn: number) => hostd.next(l => l.event === "btw_delta" && (l.data as Json).turn === turn && (l.data as Json).done === true);
+		const [first, second] = [ends(0), ends(1)];
+		await omp.answerBtw("7420.");
+		expect((await first).data).toEqual({ btwId: "aside", turn: 0, text: "7420.", done: true });
+		await omp.answerBtw(new Error("provider down"));
+		expect((await second).data).toMatchObject({ turn: 1, done: true, error: expect.stringContaining("provider down") });
+		// omp replays the answered turn alone: what it streams next is still the third turn's.
+		expect(await ask("Which user?")).toEqual({ btwId: "aside", turn: 2 });
+		const third = ends(2);
+		await omp.answerBtw("The bot one.");
+		await third;
+		expect(hostd.events("btw_delta").filter(d => d.turn === 2 && !d.done).map(d => d.text).join("")).toBe("The bot one.");
+		expect(hostd.events("btw_delta").filter(d => d.turn === 1).at(-1)).toMatchObject({ done: true });
+
+		// The run ended while the question was on its way: omp gave it to the agent.
+		omp.span.ended = true;
+		expect(await ask("One more?")).toEqual({ btwId: "", turn: 0, toAgent: true });
+		omp.session.isStreaming = false;
+		expect(await ask("What is this?")).toEqual({ btwId: "t2", turn: 0 });
+		expect(omp.submitted.at(-1)).toEqual(["/btw What is this?", 0]);
+	});
+
+	test("btwCancel: an aside has no panel in omp's TUI, so its history sheet opens for the cancel and closes again (2.13.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd);
+		omp.session.isStreaming = true;
+		await hostd.request("btw", { question: "Which port?", aside: true });
+		expect((await hostd.request("btwCancel", { btwId: "aside" })).ok).toBe(true);
+		expect(hostd.events("btw_delta").at(-1)).toMatchObject({ btwId: "aside", turn: 0, done: true, error: "cancelled" });
+		expect([omp.submitted.at(-1), omp.overlays.length]).toEqual([["/btw", 0], 0]);
+	});
+
 	test("a wait for the user reports the overlay omp shows", async () => {
 		const hostd = await startHostd();
 		const omp = await bridgedOmp19(hostd);
@@ -788,6 +957,58 @@ describe("the TUI operations on omp 19.3", () => {
 		jest.useRealTimers();
 		answer.resolve("y");
 		await waited;
+	});
+
+	test("omp's question about a changed default is hostd's to answer too; answered in the terminal, it is taken back (2.13.0)", async () => {
+		const hostd = await startHostd();
+		const omp = await bridgedOmp19(hostd, 10);
+		await hostd.request("liveSubscribe");
+		/** omp 19.8.14's page (`ui/setup/scenes/changed-default.tsx`) in the frame of its setup wizard. */
+		const picked: string[] = [];
+		const page = (name: string) => {
+			const role = (part: string) => ({ role: `omp.setup.changed-default${part}` });
+			const card = (key: string, term: Json) => ({ ...node("col", { ...role(".card"), term }, [node("text", { text: String(term.tag) })]), key: () => key, handlers: { onAction: (act: string) => picked.push(`${name} ${key} ${act}`) } });
+			const body = node("col", role(""), [
+				node("col", role(".intro"), [node("text", { ...role(".title"), spans: [{ s: "strong", t: `${name} has a new default` }] }), node("text", { spans: [{ s: "muted", t: "What happens to a message you send while omp is working." }] })]),
+				node("text", { ...role(".why"), spans: [{ s: "strong", t: "Why try it? " }, { t: "Every message reaches the task right away." }] }),
+				node("row", role(".cards"), [
+					card("keep", { tag: "Your setting", value: "Answer aside", detail: "omp answers on the side." }),
+					card("new", { tag: "New default (was Answer aside)", value: "Steer the task", detail: "Your message goes straight into the task." }),
+				]),
+				node("row", role(".foot"), [node("text", { text: "You can change this any time in /settings." })]),
+			]);
+			return node("overlay", { size: "full", role: "omp.app.screen", page: { role: "omp.app.setup" } }, [node("col", { role: "omp.setup" }, [node("col", { role: "omp.setup.scene" }, [node("row", { role: "omp.setup.head" }), node("col", { role: "omp.setup.body" }, [body])])])]);
+		};
+		const live = (t: string) => hostd.lines.filter(l => l.t === "live" && (l.f as Json).t === t).map(l => l.f as Json);
+		const asked = async (n: number): Promise<Json> => {
+			await until(() => live("ui-request").length === n);
+			return live("ui-request")[n - 1]!.request as Json;
+		};
+		omp.overlays.push(page("Steering target"));
+		const first = await asked(1);
+		expect(first).toEqual({
+			kind: "select",
+			reqId: first.reqId,
+			title: "Steering target has a new default\nWhat happens to a message you send while omp is working.\nWhy try it? Every message reaches the task right away.",
+			options: [
+				{ label: "Keep my setting: Answer aside", description: "omp answers on the side." },
+				{ label: "Try the new default: Steer the task", description: "Your message goes straight into the task." },
+			],
+			initialIndex: 0,
+		});
+		await hostd.request("uiResponse", { reqId: first.reqId, value: "Try the new default: Steer the task" });
+		expect(picked).toEqual(["Steering target new confirm"]);
+		// The next one, which hostd dismisses: the user's setting stays, as with Esc.
+		omp.overlays[0] = page("Theme");
+		const second = await asked(2);
+		await hostd.request("uiResponse", { reqId: second.reqId, value: null });
+		expect(picked.at(-1)).toBe("Theme keep confirm");
+		// One answered in the terminal is over in TeleFlock as well.
+		omp.overlays[0] = page("Fold");
+		const third = await asked(3);
+		omp.overlays.pop();
+		await until(() => live("ui-request-end").some(f => f.reqId === third.reqId));
+		expect([picked.length, live("ui-request").length]).toEqual([2, 3]);
 	});
 });
 

@@ -14,16 +14,19 @@
  * The test site (served here): /set?k=&v= sets a persistent cookie k=v and a session cookie k_s=v
  * (no Max-Age; only the first time per k, so a tab the browser restores cannot set them again),
  * /read?k= shows cookie k, /popup has a link that opens /child in a new tab, /user is the user's
- * own page; each page shows its value in #value.
+ * own page, /to?u= redirects to u; each page shows its value in #value.
  * 1. Engine: `browser.configSet {enginePath}` with setup's --chrome, else `browser.installEngine`
  *    (the pinned Chrome for Testing, checked and unpacked into <data>/browser/engine) unless an
  *    engine is found; then `browser.start`: running, DevTools on loopback, open to the
  *    devserver's origin and refused to another. The user opens their own tab over DevTools.
  * 2. (a) Attach on purpose: `browser.attach` an omp agent (scout); its card says so once the board
- *    caught up; its port answers /json/version and lists its own page first, then the user's (the
- *    user's tabs are shared by default); the agent opens /set (cookies tf_a, tf_a_s) and reads
- *    the page, and its DevTools see its own tabs first (that page and the blank first tab the
- *    proxy gave it, in the browser's order), then the user's /user tab. It browses in the
+ *    caught up; its port lets in only the agent's omp and what it starts (this driver gets nowhere,
+ *    the whole address in hand) and answers those nothing without the attachment's secret, which is
+ *    in omp's `browser.cdpUrl`, and with it /json/version and its own page first, then the
+ *    user's (the user's tabs are shared by default); the agent opens /set (cookies tf_a, tf_a_s)
+ *    and reads the page; TeleFlock's own page and the browser's DevTools port stay out of its
+ *    reach, asked for or by a redirect; its DevTools see its own tabs first (that page and the
+ *    blank first tab the proxy gave it, in the browser's order), then the user's /user tab. It browses in the
  *    user's tab (to /elsewhere and back); `browser.lockTab` locks the tab: its `Page.navigate`
  *    and `Page.reload` there are refused with the lock's message (the site never asks for the
  *    page) while its own tab navigates to /own; unlocked, it navigates the user's tab again.
@@ -325,6 +328,19 @@ const pages = await tab.run(${LIST_PAGES});
 console.log("BRW-RESULT " + JSON.stringify({ value, pages }));`;
 /** omp's own view of its `browser.cdpUrl` setting (value and where it comes from). */
 const OMP_CDP_URL = `(await tool.read({ path: "cfg://browser/cdpUrl" })).text.split("\\n").slice(0, 4).join(" | ")`;
+const PRINT_CDP_URL = `console.log("BRW-CFG " + JSON.stringify({ cdpUrl: ${OMP_CDP_URL} }));`;
+/** The address an agent printed (PRINT_CDP_URL): the port tf-hostd listens on for it, with the attachment's secret. */
+const addressIn = (answer: string) => /"(http:\/\/127\.0\.0\.1:\d+\/[0-9a-f]{32})"/.exec(String(printed(answer, "BRW-CFG")?.cdpUrl))?.[1] ?? "";
+/** The addresses `/json/list` names to `agent`, asked by its omp (tf-hostd lets nobody else in). */
+const listedTo = async (agent: string): Promise<string[]> =>
+	printed(
+		await turn(agent, `BRW-EVAL
+const at = /http:[^"]+/.exec(${OMP_CDP_URL})[0];
+console.log("BRW-LIST " + JSON.stringify({ urls: (await (await fetch(at + "/json/list")).json()).map(t => t.url) }));`),
+		"BRW-LIST",
+	)?.urls ?? [];
+/** Whether something listens on `port` (what tf-hostd does with a connection aside). */
+const listens = (port: number) => Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {} } }).then(s => (s.end(), true), () => false);
 const readTab = (name: string, tag = "BRW-RESULT") => `console.log("${tag} " + JSON.stringify({ value: await browser.tab(${JSON.stringify(name)}).text("#value") }));`;
 
 // ─── 1. engine and start ────────────────────────────────────────────────────────────────────────
@@ -396,6 +412,8 @@ const site = Bun.serve({
 		} else if (url.pathname === "/read") {
 			const m = new RegExp(`(?:^|;\\s*)${k}=([^;]*)`).exec(cookies);
 			body = `<title>read ${escape(k)}</title><p id="value">cookie:${m ? escape(decodeURIComponent(m[1]!)) : "(none)"}</p>`;
+		} else if (url.pathname === "/to") {
+			return Response.redirect(url.searchParams.get("u") ?? "/", 302);
 		} else if (url.pathname === "/popup") {
 			body = `<title>popup ${escape(v)}</title><p id="value">popup:${escape(v)}</p><a id="open" href="/child?v=${encodeURIComponent(v)}" target="_blank">open the child page</a>`;
 		} else {
@@ -418,11 +436,41 @@ check("(a) browser.attach: the agent is attached for the session", att?.scope ==
 // hostd marks the board dirty on attach and publishes it a moment later: the card follows.
 const lent = await until("the card never said whose browser it drives", 10, async () => (await card(scout))?.browser?.attached, 100).catch(e => String(e));
 check("(a) its card says whose browser it drives", lent?.scope === "session" && !!lent?.device, JSON.stringify(lent));
-const version = await (await fetch(`http://127.0.0.1:${att.hostPort}/json/version`)).json();
-check("(a) the agent's port answers /json/version through tf-hostd", String(version.webSocketDebuggerUrl).startsWith(`ws://127.0.0.1:${att.hostPort}/devtools/browser/`), version.webSocketDebuggerUrl);
-const a1 = await turn(scout, `BRW-EVAL\n${openAndRead("lab", `${siteUrl}/set?k=tf_a&v=scout-a`)}`);
+const a1 = await turn(scout, `BRW-EVAL\n${openAndRead("lab", `${siteUrl}/set?k=tf_a&v=scout-a`)}\n${PRINT_CDP_URL}`);
 const r1 = printed(a1);
 check("(a) omp opened the page in the user's browser through the proxy and read it", r1?.value === "set:scout-a" && a1.includes(`on connected http://127.0.0.1:${att.hostPort}`), brief(a1));
+const address = addressIn(a1);
+check("(a) the agent's omp has the secret in its address", address.startsWith(`http://127.0.0.1:${att.hostPort}/`), printed(a1, "BRW-CFG")?.cdpUrl);
+const stranger = await fetch(`${address}/json/version`).then(r => `answered ${r.status}`, e => String(e));
+check("(a) another program of this user gets no answer there, the whole address in hand", !stranger.startsWith("answered"), stranger);
+const knocked = printed(
+	await turn(scout, `BRW-EVAL
+const knock = path => fetch("http://127.0.0.1:${att.hostPort}" + path).then(r => r.status, e => String(e));
+const without = await Promise.all(["/json/version", "/json/list", "/${"0".repeat(32)}/json/version"].map(knock));
+const version = await (await fetch(${JSON.stringify(`${address}/json/version`)})).json();
+console.log("BRW-KNOCK " + JSON.stringify({ without, ws: version.webSocketDebuggerUrl }));`),
+	"BRW-KNOCK",
+);
+check("(a) without the secret the port answers the agent 403", knocked?.without?.length === 3 && knocked.without.every((s: unknown) => s === 403), JSON.stringify(knocked?.without));
+check("(a) with it the port answers /json/version through tf-hostd", String(knocked?.ws).startsWith(`${address.replace("http:", "ws:")}/devtools/browser/`), String(knocked?.ws).replace(/[0-9a-f]{32}/, "<secret>"));
+// TeleFlock's own page and the browser's DevTools: asked for, and by a redirect of the user's own server.
+const forbidden = { page: `${env.ORIGIN}/`, devtools: `http://127.0.0.1:${started.cdpPort}/json/version`, app: "http://tauri.localhost/" };
+const reach = await turn(scout, `BRW-EVAL
+const tab = await browser.open({ name: "reach", url: ${JSON.stringify(`${siteUrl}/own?v=reach`)} });
+const said = await tab.run(async ({ page }) => {
+	const out = {};
+	for (const [k, url] of Object.entries(${JSON.stringify(forbidden)})) {
+		const go = u => page.goto(u).then(() => "opened", e => String(e?.message ?? e).slice(0, 90));
+		out[k] = [await go(url), await go(${JSON.stringify(`${siteUrl}/to?u=`)} + encodeURIComponent(url)), page.url()];
+	}
+	return out;
+});
+await browser.close({ name: "reach" });
+for (const [k, v] of Object.entries(said)) console.log("BRW-REACH-" + k + " " + JSON.stringify({ v }));`);
+for (const k of Object.keys(forbidden)) {
+	const [asked, sent, at] = (printed(reach, `BRW-REACH-${k}`)?.v ?? []) as string[];
+	check(`(a) out of the agent's reach: ${k}`, !!asked?.includes("TeleFlock refused `Page.navigate`") && !!sent?.includes("net::ERR_ABORTED") && !!at?.includes("/own?v=reach"), asked ? JSON.stringify([asked, sent, at]) : brief(reach));
+}
 // Its own tabs (the page it opened, the blank first tab the proxy gave it) in the browser's order, then the user's.
 const pages1: string[] = r1?.pages ?? [];
 const userAt = pages1.findIndex(u => u.includes("/user"));
@@ -431,8 +479,8 @@ check(
 	userAt > 0 && pages1.slice(0, userAt).some(u => u.includes("/set?k=tf_a")) && pages1.slice(0, userAt).every(u => u.includes("/set?k=tf_a") || u === "about:blank"),
 	JSON.stringify(pages1),
 );
-const listed: Json[] = await (await fetch(`http://127.0.0.1:${att.hostPort}/json/list`)).json();
-check("(a) its /json/list: its page first, then the user's", String(listed[0]?.url).includes("/set?k=tf_a") && listed.some(t => String(t.url).includes("/user")), listed.map(t => t.url).join(", "));
+const listed = await listedTo(scout);
+check("(a) its /json/list: its page first, then the user's", !!listed[0]?.includes("/set?k=tf_a") && listed.some(u => u.includes("/user")), listed.join(", "));
 const userPages = await pages(user);
 check("(a) the user's DevTools see both tabs", userPages.some(t => t.targetId === userTab) && userPages.some(t => String(t.url).includes("/set?k=tf_a")), userPages.map(t => t.url).join(", "));
 const owned = await until("the agent's tab never showed as its own", 10, async () => {
@@ -504,8 +552,7 @@ const scoutTab = (await status()).tabs?.find((t: Json) => t.agentId === scout)?.
 await call("browser.detach", { hostId: HOST, agentId: scout }, 30_000);
 const afterDetach = await status();
 check("(c) browser.detach: no attachment, its tab stays, detached", !afterDetach.attachments?.some((a: Json) => a.agentId === scout) && afterDetach.tabs?.find((t: Json) => t.targetId === scoutTab)?.detached === true, JSON.stringify(afterDetach.tabs));
-const gone = await fetch(`http://127.0.0.1:${att.hostPort}/json/version`).then(r => `answered ${r.status}`, e => String(e));
-check("(c) its host port is closed", !gone.startsWith("answered 200"), gone);
+check("(c) its host port is closed", !(await listens(att.hostPort)));
 check("(c) its card forgets it", (await until("the card kept the browser", 10, async () => ((await card(scout))?.browser?.attached ? undefined : true), 100).catch(() => false)) === true);
 
 // ─── 4. (b) use_user_browser ────────────────────────────────────────────────────────────────────
@@ -547,20 +594,19 @@ const ab2 = await answered(asker, b2.before);
 check("(b) Deny: the agent gets the declined text and no browser", ab2.includes("The user declined") && !ab2.includes("[eval]") && !(await status()).attachments?.some((a: Json) => a.agentId === asker), brief(ab2));
 
 // b3: Allow once.
-const b3 = await request(asker, `USE-BROWSER Just this once\nBRW-EVAL\n${openAndRead("once", `${siteUrl}/set?k=tf_b&v=once`)}\nconsole.log("BRW-CFG " + JSON.stringify({ cdpUrl: ${OMP_CDP_URL} }));`);
+const b3 = await request(asker, `USE-BROWSER Just this once\nBRW-EVAL\n${openAndRead("once", `${siteUrl}/set?k=tf_b&v=once`)}\n${PRINT_CDP_URL}`);
 const once = await call("browser.answer", { requestId: b3.req.id, allow: true, scope: "turn" }, 60_000);
 const onceAtt = once.attachments?.find((a: Json) => a.agentId === asker);
 check("(b) Allow once attaches it for the turn", onceAtt?.scope === "turn", JSON.stringify(once.attachments));
 const ab3 = await answered(asker, b3.before);
 check("(b) the agent heard: until this turn ends", ab3.includes("until this turn ends"), brief(ab3));
 check("(b) it drove the browser in that turn", printed(ab3)?.value === "set:once", brief(ab3.slice(ab3.indexOf("[eval]"))));
-check("(b) meanwhile omp's browser.cdpUrl is the bridge's session override", String(printed(ab3, "BRW-CFG")?.cdpUrl).includes(`"http://127.0.0.1:${onceAtt?.hostPort}"`) && String(printed(ab3, "BRW-CFG")?.cdpUrl).includes("source: session override"), printed(ab3, "BRW-CFG")?.cdpUrl);
+check("(b) meanwhile omp's browser.cdpUrl is the bridge's session override", addressIn(ab3).startsWith(`http://127.0.0.1:${onceAtt?.hostPort}/`) && String(printed(ab3, "BRW-CFG")?.cdpUrl).includes("source: session override"), printed(ab3, "BRW-CFG")?.cdpUrl);
 await until("the turn-scoped attachment never ended", 60, async () => ((await status()).attachments?.some((a: Json) => a.agentId === asker) ? undefined : true));
 check("(b) Allow once ended with the turn", true);
 check("(b) its card forgets it", (await until("the card kept the browser", 10, async () => ((await card(asker))?.browser ? undefined : true), 100).catch(() => false)) === true);
-const shut = await fetch(`http://127.0.0.1:${onceAtt?.hostPort}/json/version`).then(r => `answered ${r.status}`, e => String(e));
-check("(b) its host port is closed", !shut.startsWith("answered 200"), shut);
-const ab4 = await turn(asker, `BRW-EVAL\nconsole.log("BRW-CFG " + JSON.stringify({ cdpUrl: ${OMP_CDP_URL} }));\nBRW-EVAL\n${readTab("once")}`);
+check("(b) its host port is closed", onceAtt?.hostPort > 0 && !(await listens(onceAtt.hostPort)));
+const ab4 = await turn(asker, `BRW-EVAL\n${PRINT_CDP_URL}\nBRW-EVAL\n${readTab("once")}`);
 check("(b) next turn omp's browser.cdpUrl is back (no override)", /browser\.cdpUrl: null .*source: default/.test(String(printed(ab4, "BRW-CFG")?.cdpUrl)), printed(ab4, "BRW-CFG")?.cdpUrl);
 check("(b) the agent read why before its next turn", ab4.includes("[context] TeleFlock: the user's TeleFlock Browser was allowed for one turn only"), brief(ab4));
 check("(b) its browser call there fails at once", !printed(ab4) && /\[eval\][\s\S]*(Error|error)/.test(ab4.slice(ab4.lastIndexOf("[eval]"))), brief(ab4.slice(ab4.lastIndexOf("[eval]"))));
@@ -635,9 +681,8 @@ const viewOf = async (who: string) => printed(await turn(who, `BRW-EVAL\nconsole
 await share(false);
 const [so, ao] = [await viewOf(scout), await viewOf(asker)];
 check("(d) sharing off: each sees only its own pages, never the user's or the other's", so?.pages?.length > 0 && ao?.pages?.length > 0 && !so.pages.some((u: string) => u.includes("/user") || u.includes("v=asker")) && !ao.pages.some((u: string) => u.includes("/user") || u.includes("v=scout")), JSON.stringify({ scout: so?.pages, asker: ao?.pages }));
-const scoutPort = (await status()).attachments?.find((a: Json) => a.agentId === scout)?.hostPort;
-const isoList: Json[] = await (await fetch(`http://127.0.0.1:${scoutPort}/json/list`)).json();
-check("(d) sharing off: its /json/list has only its pages", isoList.length > 0 && isoList.every(t => !String(t.url).includes("/user")), isoList.map(t => t.url).join(", "));
+const isoList = await listedTo(scout);
+check("(d) sharing off: its /json/list has only its pages", isoList.length > 0 && isoList.every(u => !u.includes("/user")), isoList.join(", "));
 await share(true);
 const sb = await viewOf(scout);
 check("(d) sharing on again: the user's tab is back", sb?.pages?.some((u: string) => u.includes("/user")), JSON.stringify(sb?.pages));

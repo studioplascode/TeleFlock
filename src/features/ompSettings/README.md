@@ -14,7 +14,7 @@ and choices (architecture §3.10). Entry points: Settings → omp → omp settin
 | `useOmpSettings.ts` | `omp.settings` per host + queued `omp.settingsSet` writes (optimistic; the host's answer is applied once the queue drains; a failure toasts and reloads) |
 | `recommend.ts` | TeleFlock's recommended omp settings (`HostInfo.ompRecommendations`, architecture §3.10 "Recommendations"): open ones, the one for a key, values in omp's words (`Single (1) → Unlimited (-1)`), which button leads (Apply for omp's default; Keep my setting for the user's own value) (tested in `recommend.test.ts`) |
 | `recommendActions.ts` | `omp.recommendApply` / `omp.recommendDecline` with their toasts (omp's validation message on a refusal), and `showSetting`: Details opens this page at the setting |
-| `RecommendNotice.tsx` | Board notice (`noticeRank("recommend")`, once per host while one is open): "TeleFlock recommends 1 omp setting on forge", Apply, Keep omp's default / Keep my setting, Details |
+| `RecommendNotice.tsx` | Board notice (`noticeRank("recommend")`, once per host while one is open): "TeleFlock recommends 1 omp setting on forge", Apply, Keep omp's default / Keep my setting, Details; with several open, Apply all, keep all, and One by one (Host setup) |
 | `RecommendMarker.tsx` | "Recommended by TeleFlock" on the setting's row: open (why, Apply, keep), declined (what was kept, Apply), in place (a check, why on hover) |
 | `RecommendedSettings.tsx` | Host setup: one card per open recommendation (why, the change, Apply, keep, Details) under the checklist rows |
 

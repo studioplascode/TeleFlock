@@ -5,12 +5,11 @@ import type {
   AiCompleteResult,
   AppEvent,
   BranchInfo,
-  BtwStatus,
-  BtwThread,
   ChangedFile,
   CommandInfo,
   ConnPhase,
   ConnStatus,
+  DictationContext,
   FreshOmp,
   FsEntry,
   GitBadge,
@@ -56,6 +55,7 @@ import { AgentSim, type SimHost } from "./agent";
 import { demoAiComplete, demoAiLatency } from "./ai";
 import { DemoAutomations } from "./automations";
 import { DemoBestOf } from "./bestOf";
+import { DemoBtws } from "./btw";
 import { DemoPulls } from "./pulls";
 import { DemoPrFeedback } from "./prFeedback";
 import { DemoRadar } from "./radar";
@@ -78,7 +78,7 @@ import { DemoCleanup } from "./cleanup";
 import { DemoIdleShells } from "./idleShells";
 import { CHATS, chatLabel, chatSeed, chatTargetRefused, DemoChats } from "./chats";
 import { DemoNotify } from "./notify";
-import { DemoClientSettings, savedClientSettings } from "./clientSettings";
+import { DemoClientSettings, readSyncKnob, savedClientSettings } from "./clientSettings";
 import { demoFirstPrompt, demoLaunchCommand } from "./dispatchAuto";
 import {
   AGENTS,
@@ -127,6 +127,7 @@ import { DemoBrowserAgents } from "./browserAgents";
 import { DemoAgentChat } from "./agentChat";
 import { seedAskForms } from "./askForms";
 import { mcpRetryTurn, seedMcpFailures } from "./mcpFailures";
+import { COMPACTIONS } from "./omp198";
 import { seedOmpPrompts } from "./ompPrompts";
 import { AUTO_ANSWER_OFF, AUTO_ANSWER_ON, DemoAutoAnswer } from "./autoAnswer";
 import { DemoSearch } from "./search";
@@ -142,7 +143,10 @@ import { demoUsageReport } from "./usage";
 import { demoWrapped } from "./wrapped";
 import { demoInsight } from "./insight";
 import { demoDigest, demoSubagentDigest } from "./digest";
+import { withFreed, withVitals } from "./vitals";
 import { demoVocabulary } from "./vocabulary";
+import { demoRepoDigest } from "./repoDigest";
+import { exchangeOf, subagentExchange } from "../exchange";
 import { type DemoPr, demoPrView, greenTurn, rebaseTarget, rebaseTurn } from "./fixes";
 import { DEMO_VERSION, STUDIO_VERSION } from "./version";
 
@@ -156,6 +160,15 @@ function readDiskKnob(): DemoDiskKnob {
     return typeof location !== "undefined" && new URLSearchParams(location.search).get("disk") === "low" ? "low" : null;
   } catch {
     return null;
+  }
+}
+
+/** `?demo&next=empty`: forge's agents in Review are done, all but those that go on by themselves, so the board's Next up is empty. */
+function readNextKnob(): boolean {
+  try {
+    return typeof location !== "undefined" && new URLSearchParams(location.search).get("next") === "empty";
+  } catch {
+    return false;
   }
 }
 
@@ -233,15 +246,6 @@ function gitlabView(view: PrInfo, pr: DemoPr, now: number): PrInfo {
   return { ...view, checks: { passed: 8, failed: 0, pending: 0 }, mergeable: true, mergeState: "CLEAN" };
 }
 
-/** One simulated `/btw` conversation (omp's BTW history topic). `stop` cancels the turn answering. */
-interface DemoBtw {
-  id: string;
-  sessionId?: string;
-  at: number;
-  turns: { question: string; answer: string; status: BtwStatus; at: number }[];
-  stop?: () => void;
-}
-
 /**
  * One simulated herdr host: board state, agent simulations, sessions, terminals, fs/git/gh,
  * connection lifecycle, and a director that keeps every lane alive.
@@ -276,6 +280,7 @@ export class DemoHost implements SimHost {
   /** Each live agent's share of the host (`HostHealth.agents`), on a random stream of its own. */
   private readonly loads = new DemoAgentLoads();
   private loadRng!: Rng;
+  private vitalRng!: Rng;
   private usageTotals: UsageTotals;
   private usageDirty = false;
   private setup: SetupStatus;
@@ -289,12 +294,19 @@ export class DemoHost implements SimHost {
   private readonly seenRequests = new Map<string, number>();
   /** Messages sent to each subagent (`agent.subagent` chat), replayed into its transcript. */
   private readonly subSteers = new Map<string, { at: number; text: string }[]>();
-  /** `/btw` conversations per agent, oldest first (seeded with one asked "in the terminal"). */
-  private readonly btws = new Map<string, DemoBtw[]>();
+  /** Side questions (`./btw`); studio-pc plays a tf-hostd before 0.10.3. */
+  private readonly btws = new DemoBtws({
+    supported: () => this.variant === "forge",
+    now: () => this.now(),
+    after: (ms, fn) => this.env.clock.after(ms, fn),
+    rng: () => this.rng,
+    session: (id, ev) => this.session(id, ev),
+    files: (id) => this.repoFiles(id).files,
+  });
   private promptIdx = 0;
   /** When the demo's own run began (end of `build`): the director files away only cards that reached Review since, never the seeded showcase cards. */
   private builtAt = Number.POSITIVE_INFINITY;
-  private nextWs = 20;
+  private nextWs = 21;
   private nextPane = 2;
   private nextTerm = 1;
   private nextPr = 143;
@@ -362,8 +374,8 @@ export class DemoHost implements SimHost {
       if (pr) this.parkedPrs.set(m.path, pr);
       return { path: m.path, repoRoot: primary?.path ?? m.repo?.root ?? m.path };
     },
-    openPane: (agentId, place) => {
-      if (place.chat) return this.chatTab(place.cwd, agentId, chatLabel(place.cwd));
+    openPane: (agentId, place, shell) => {
+      if (place.chat && !shell) return this.chatTab(place.cwd, agentId, chatLabel(place.cwd));
       const kept = place.workspaceId ? this.wss.get(place.workspaceId) : undefined;
       const m = kept ?? this.addWorkspace(place.repo, place.branch, place.worktree, this.wss.size, undefined, false, place.cwd);
       // a worktree reopened in a new workspace takes its pull request back
@@ -372,7 +384,8 @@ export class DemoHost implements SimHost {
         this.prs.set(m.ws.id, pr);
         this.parkedPrs.delete(m.path);
       }
-      const paneId = kept ? this.addPane(m.ws.id, null) : (m.ws.tabs[0]?.panes[0]?.id as string);
+      const paneId = shell ?? (kept ? this.addPane(m.ws.id, null) : (m.ws.tabs[0]?.panes[0]?.id as string));
+      m.shellPanes = m.shellPanes.filter((x) => x !== paneId);
       const tab = m.ws.tabs.find((t) => t.panes.some((p) => p.id === paneId));
       for (const p of tab?.panes ?? []) if (p.id === paneId) Object.assign(p, { agentId, title: "omp" });
       this.dirtyWs.add(m.ws.id);
@@ -664,6 +677,7 @@ export class DemoHost implements SimHost {
           this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "info", info: { ...this.info, setup: this.setup } }] });
         },
         savedClientSettings(this.now()),
+        readSyncKnob() !== "old",
       );
     this.herdr = new DemoHerdr(variant, env.clock, () => [...this.sims.values()].filter((s) => s.omp).length, (herdrHealth) => {
       this.info = { ...this.info, herdrHealth };
@@ -723,13 +737,16 @@ export class DemoHost implements SimHost {
     this.refreshFresh();
     this.loadRng = new Rng(env.seed ^ hash(`${profile.id}:loads`));
     this.health = { ...this.health, agents: this.loads.next(this.agentsList(), this.health.cores, this.loadRng) };
+    this.vitalRng = new Rng(env.seed ^ hash(`${profile.id}:vitals`));
+    // forge plays a current tf-hostd: it measures more than CPU, memory and its home folder's disk (hosts ≥ 0.10.3).
+    if (variant === "forge") this.health = withVitals(this.health, this.vitalRng);
     const idleShells = this.idleShells.status();
     // omp's agent mesh on forge (tf-hostd ≥ 0.9.8): its revision goes out with the host's info.
     const agentMesh = this.agentChat.tickMesh();
     if (agentMesh) this.info = { ...this.info, agentMesh };
     if (idleShells) this.info = { ...this.info, idleShells };
-    // TeleFlock's recommended omp settings: forge runs on omp's default (open), studio-pc kept it a week ago.
-    if (variant === "studio") this.ompRecs.decline("task.maxRecursionDepth", this.now() - 7 * 86_400_000);
+    // TeleFlock's recommended omp settings: forge has three to decide on, studio-pc kept omp's defaults a week ago.
+    if (variant === "studio") for (const r of this.ompRecs.status().items) if (r.status === "open") this.ompRecs.decline(r.key, this.now() - 7 * 86_400_000);
     this.info = { ...this.info, ompRecommendations: this.ompRecs.status() };
   }
 
@@ -761,7 +778,7 @@ export class DemoHost implements SimHost {
       const long = def.id === "pool" ? (this.env.longTranscript ?? 0) : 0;
       if (long > 0) sim.seed(longHistory(long), from - long * 15_000, from);
       sim.seed(steps, from, to);
-      if (def.id === "pool") sim.seedCompaction(from + (to - from) * 0.55, 142_000);
+      if (def.id === "pool") sim.seedCompaction(from + (to - from) * 0.55, COMPACTIONS.server);
       if (def.column === "needs" && sim.agent.needs) {
         sim.agent.needs.since = now - def.since * 1000;
         sim.agent.stateSince = now - def.since * 1000;
@@ -796,6 +813,14 @@ export class DemoHost implements SimHost {
         const headSha = `${linear.head ?? ""}${new Rng(hash("w18:head")).hex(40)}`.slice(0, 40);
         this.prs.set("w18", { number: 23, url: prUrlOf(plugins, 23), title: "Linear tool: sync issue states from the agent's todos", state: "OPEN", draft: false, createdAt: now - 240_000, forge: "gitlab", headSha });
       }
+      // rss's pull request only waits for the merge: pushed, green, and clean against main
+      this.sims.get("rss")?.commit();
+      const rss = this.wss.get("w20")?.ws.repo;
+      if (rss) {
+        rss.ahead = 0;
+        const headSha = `${rss.head ?? ""}${new Rng(hash("w20:head")).hex(40)}`.slice(0, 40);
+        this.prs.set("w20", { number: 34, url: "https://github.com/demo/marketing-site/pull/34", title: "RSS feed for the blog", state: "OPEN", draft: false, createdAt: now - 11_300_000, headSha });
+      }
       this.seedActivity(defs);
       this.usageTotals = { costUsd: 18.42, tokens: 2_310_000, input: 2_080_000, output: 230_000 };
       // before parking, which parks the done chat
@@ -812,6 +837,7 @@ export class DemoHost implements SimHost {
       seedOmpPrompts({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
       seedAskForms({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
       seedMcpFailures({ now: () => this.now(), seedSim: (def, wsId) => this.addAgent(def, wsId, this.addPane(wsId, null)) });
+      if (readNextKnob()) for (const s of this.sims.values()) if (s.agent.column === "review" && s.agent.autoResume?.status !== "waiting") this.archive(s, true);
     } else {
       this.usageTotals = { costUsd: 1.31, tokens: 160_000, input: 140_000, output: 20_000 };
       this.sims.get("render")?.resume(renderTurn());
@@ -865,6 +891,8 @@ export class DemoHost implements SimHost {
     if (!m) throw apiError("not_found", `workspace ${wsId} not found`);
     const pane = paneId ?? (m.ws.tabs[0]?.panes[0]?.id as string);
     const sim = new AgentSim(this, def, pane, pane.split(":")[0] + ":t1", { id: wsId, cwd: m.path, repo: m.repo?.name, branch: m.ws.repo?.branch });
+    // hostd ≥ 0.10.3 with omp ≥ 19.8.2 (./btw).
+    if (this.variant === "forge" && sim.caps.btw) sim.caps = { ...sim.caps, btwInject: true, btwAside: true };
     this.sims.set(def.id, sim);
     sim.chatInfo = () => this.agentChat.info(sim);
     for (const tab of m.ws.tabs) for (const p of tab.panes) if (p.id === pane) p.agentId = def.id;
@@ -887,7 +915,7 @@ export class DemoHost implements SimHost {
       if (d.column === "review") add(d.id, "finished", `${d.id} finished`, d.since, d.line);
       if (d.column === "needs") add(d.id, "asked", `${d.id} asked a question`, d.since);
     }
-    add("pool", "compacted", "pool compacted", 1400, "142k → 38k tokens");
+    add("pool", "compacted", "Server compacted", 1400, "342K → 61K tokens");
     add("pool", "modelChanged", "pool switched to gpt-5.5 · xhigh", 1700);
     add("kanban", "toolError", "kanban: bun test src/board failed", 30, "9 failing");
     add("reconnect", "committed", "reconnect committed", 1600, "resume herdr attach after network change");
@@ -1342,8 +1370,7 @@ export class DemoHost implements SimHost {
 
   /** A prune on the Cleanup page freed `bytes` on the host's disk. */
   private freeDisk(bytes: number): void {
-    const h = this.health;
-    this.health = { ...h, diskFree: Math.min(h.diskTotal, h.diskFree + bytes) };
+    this.health = withFreed(this.health, bytes);
     this.rev += 1;
     this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "health", health: this.health }] });
   }
@@ -1377,6 +1404,7 @@ export class DemoHost implements SimHost {
       uptimeS: h.uptimeS + 2,
       agents,
     };
+    if (h.disks) this.health = withVitals(this.health, this.vitalRng);
     this.rev += 1;
     this.env.emit({ type: "hostPatch", hostId: this.id, rev: this.rev, ops: [{ op: "health", health: this.health }] });
   }
@@ -1408,10 +1436,11 @@ export class DemoHost implements SimHost {
     const needs = sims.filter((s) => s.agent.state === "blocked" && !this.decide.holds(s));
     if (needs.length) this.noNeedsSince = now;
     if (running.length < 2) {
-      // an agent whose pull request is merged is finished: it keeps showing "Delete worktree"; a chat is the user's own conversation;
-      // one whose last message offers replies keeps them for the user: nobody else messages it
+      // an agent whose pull request is merged, or waits to be, is finished: it keeps showing "Delete worktree", or Next up's
+      // "Merge"; a chat is the user's own conversation; one whose last message offers replies keeps them for the user: nobody
+      // else messages it
       const idle = sims
-        .filter((s) => (s.agent.state === "done" || s.agent.state === "idle") && !s.agent.chat && !s.agent.replies && s.caps.prompt && s.agent.turns > 0 && now - s.agent.stateSince > 20_000 && this.prs.get(s.agent.workspaceId)?.state !== "MERGED" && !this.resumes.holds(s))
+        .filter((s) => (s.agent.state === "done" || s.agent.state === "idle") && !s.agent.chat && !s.agent.replies && s.caps.prompt && s.agent.turns > 0 && now - s.agent.stateSince > 20_000 && (this.prs.get(s.agent.workspaceId)?.draft ?? true) && !this.resumes.holds(s))
         .sort((a, b) => Number(a.agent.archived) - Number(b.agent.archived) || a.agent.stateSince - b.agent.stateSince)[0];
       if (idle) idle.startTurn(DIRECTOR_PROMPTS[this.promptIdx++ % DIRECTOR_PROMPTS.length] as string, { author: OTHER_DEVICE });
     }
@@ -1598,6 +1627,11 @@ export class DemoHost implements SimHost {
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
       return demoVocabulary(typeof p.agentId === "string" ? this.ompSim(p.agentId).items : []);
     }
+    if (method === "session.dictationContext") {
+      // studio-pc plays a tf-hostd before 0.10.3: Rambler reads there what the app holds of a session
+      if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
+      return this.dictationContext(p);
+    }
     if (method === "session.subagentDigest") {
       // studio-pc plays a tf-hostd before 0.10.0: hover cards summarise its subagents from the roster alone
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
@@ -1676,6 +1710,8 @@ export class DemoHost implements SimHost {
           if (this.lag > 0 && sim?.agent.omp?.link === "live") this.cachedSessions.set(p.agentId, sim.snapshot(200));
         }
         return {};
+      case "session.watchTree":
+        return {}; // every demo snapshot and meta carries the tree
       case "session.history":
         return this.ompSim(p.agentId).history(this.str(p, "cursor"), typeof p.limit === "number" ? p.limit : 100);
       case "session.subagentTranscript":
@@ -1691,9 +1727,9 @@ export class DemoHost implements SimHost {
         return demoSecrets(this, { sim: (id) => simSecrets(this.ompSim(id)), prompt: (q) => this.prompt(q), metaChanged: (id) => this.metaChanged(id), now: () => this.now() }).call(method, p);
       case "agent.answer": {
         // `back` (multi-question asks) is refused with `invalid_params` where the question has no `step.canBack`,
-        // an ask form's `skip` / `finish` where it has no `step.canSkip` / `canFinish`.
+        // an ask form's `skip` / `finish` where it has no `step.canSkip` / `canFinish`, a `note` where no `step.canNote`.
         const sim = this.ompSim(p.agentId);
-        const answer = p.answer as { choices?: string[]; text?: string; cancel?: boolean; chat?: boolean; back?: boolean; skip?: boolean; finish?: boolean } | undefined;
+        const answer = p.answer as { choices?: string[]; text?: string; cancel?: boolean; chat?: boolean; back?: boolean; skip?: boolean; finish?: boolean; note?: string } | undefined;
         // A secret (§3.38): the value goes to the session's secrets as its size alone; the demo agent never sees it.
         const secretAsk = sim.pendingSecret(this.str(p, "requestId"));
         if (secretAsk && answer && !answer.cancel) {
@@ -1710,6 +1746,7 @@ export class DemoHost implements SimHost {
           back: answer?.back === true,
           skip: answer?.skip === true,
           finish: answer?.finish === true,
+          note: answer?.note,
         });
         if (!ok) throw apiError("not_found", "That question was already answered", { hint: "Refresh the card" });
         return {};
@@ -1787,14 +1824,13 @@ export class DemoHost implements SimHost {
       case "agent.export":
         return { path: `${HOME}/.omp/agent/exports/${this.ompSim(p.agentId).agent.id}-${this.now()}.html` };
       case "agent.btw":
-        return this.btw(p);
+        return this.btws.ask(this.ompSim(p.agentId), p);
       case "agent.btwCancel":
-        return this.btwCancel(p);
-      case "agent.btwHistory": {
-        const sim = this.ompSim(p.agentId);
-        const threads: BtwThread[] = this.btwsOf(sim).map((b) => ({ btwId: b.id, at: b.at, turns: b.turns.map((t) => ({ ...t })) }));
-        return { threads };
-      }
+        return this.btws.cancel(this.ompSim(p.agentId), this.str(p, "btwId"));
+      case "agent.btwHistory":
+        return this.btws.history(this.ompSim(p.agentId));
+      case "agent.btwInject":
+        return this.btws.inject(this.ompSim(p.agentId), p);
       case "agent.slash":
         return this.slash(p);
       case "agent.shell":
@@ -2119,97 +2155,6 @@ export class DemoHost implements SimHost {
     return {};
   }
 
-  /** This session's `/btw` conversations; the first look seeds one asked earlier in omp's TUI. */
-  private btwsOf(sim: AgentSim): DemoBtw[] {
-    const sessionId = sim.agent.omp?.sessionId;
-    let all = this.btws.get(sim.agent.id);
-    if (!all) {
-      const at = this.now() - 6 * 60_000;
-      const file = this.repoFiles(sim.agent.id).files[0] ?? "src";
-      all = [
-        {
-          // omp's ids are stable across reloads, so are these (dismissals are keyed by them).
-          id: `btw-${sim.agent.id}-terminal`,
-          sessionId,
-          at,
-          turns: [{ question: "Which file does this change start from?", answer: `\`${file}\`: everything else in the diff follows from it.`, status: "complete", at }],
-        },
-      ];
-      // The kanban session has a long side-question history (the card can collapse and dismiss them).
-      if (sim.agent.id === "kanban") {
-        const asked = [
-          ["How does dnd-kit pick the drop lane?", "It measures every droppable's rect and chooses the closest centre (`closestCenter`); `Lane.tsx` registers one droppable per lane."],
-          ["Is the persisted order versioned?", "Yes: `persist.ts` writes `{ version: 2, lanes }` and migrates version 1 on load."],
-          ["What does J/K move over?", "Cards in DOM order within the focused lane; `Shift` carries the card one lane instead of moving focus."],
-          ["Why is `columns.test.ts` slow?", "It mounts the whole board for each case; a shared render per file would cut it from 4 s to under 1 s."],
-          ["Can a card be in two lanes?", "No. A card's lane is derived from its agent state, so dropping it only requests a state change."],
-          ["Which animation library is used for the flight?", "None: a WAAPI `animate()` on the card's FLIP delta, 220 ms, skipped under reduced motion."],
-          ["Does keyboard move announce to screen readers?", "Yes, through the `aria-live` region in `BoardView.tsx`: \"Moved <title> to <lane>\"."],
-          ["Where is the lane order stored?", '`localStorage` key `tf.board.lanes.<host>`, one entry per host:\n\n```json\n{ "version": 2, "lanes": { "running": ["forge::kanban", "forge::pool"], "review": ["forge::reconnect"] } }\n```'],
-        ];
-        asked.forEach(([question, answer], i) => {
-          const t = this.now() - (5 + i) * 3_600_000;
-          const turns = [{ question: question as string, answer: answer as string, status: "complete" as BtwStatus, at: t }];
-          if (i % 3 === 0) turns.push({ question: "And in the tests?", answer: "`columns.test.ts` covers it with a fake host: two cases, one per lane.", status: "complete" as BtwStatus, at: t + 60_000 });
-          all!.unshift({ id: `btw-kanban-${i}`, sessionId, at: t, turns });
-        });
-      }
-      this.btws.set(sim.agent.id, all);
-    }
-    return all.filter((b) => b.sessionId === sessionId);
-  }
-
-  /** omp's `/btw`: one side question at a time; `btwId` continues a conversation (omp's `f`). */
-  private btw(p: Record<string, unknown>): unknown {
-    const sim = this.ompSim(p.agentId);
-    const question = this.str(p, "question").trim();
-    if (!question) throw apiError("invalid_params", "empty question");
-    const mine = this.btwsOf(sim);
-    if (mine.some((b) => b.stop)) throw apiError("busy", "a /btw question is still running; wait for it or cancel it");
-    let th: DemoBtw;
-    if (typeof p.btwId === "string") {
-      const found = mine.find((b) => b.id === p.btwId);
-      if (!found) throw apiError("not_found", `no side conversation ${p.btwId}`);
-      th = found;
-    } else {
-      th = { id: `btw-${this.rng.hex(6)}`, sessionId: sim.agent.omp?.sessionId, at: this.now(), turns: [] };
-      this.btws.get(sim.agent.id)!.push(th);
-    }
-    const turn = th.turns.length;
-    const answer =
-      turn === 0
-        ? `Quick side answer (doesn't interrupt the main turn): ${question.endsWith("?") ? "yes — " : ""}the ${sim.agent.repo ?? "repo"} keeps that in \`${this.repoFiles(sim.agent.id).files[2] ?? "src"}\`, and nothing in the current change touches it.`
-        : `Following up on "${th.turns[turn - 1]!.question}": same place — and the tests next to it cover that case too.`;
-    const entry = { question, answer: "", status: "running" as BtwStatus, at: this.now() };
-    th.turns.push(entry);
-    const thread = th;
-    this.session(sim.agent.id, { k: "btw", btwId: thread.id, turn, question, text: "", done: false });
-    const step = () => {
-      const chunk = answer.slice(entry.answer.length, entry.answer.length + 12 + this.rng.int(0, 10));
-      entry.answer += chunk;
-      const done = entry.answer.length >= answer.length;
-      if (done) {
-        entry.status = "complete";
-        thread.stop = undefined;
-      } else thread.stop = this.env.clock.after(90, step);
-      this.session(sim.agent.id, { k: "btw", btwId: thread.id, turn, text: chunk, done });
-    };
-    thread.stop = this.env.clock.after(400, step);
-    return { btwId: thread.id, turn };
-  }
-
-  private btwCancel(p: Record<string, unknown>): unknown {
-    const sim = this.ompSim(p.agentId);
-    const th = this.btwsOf(sim).find((b) => b.id === p.btwId && b.stop);
-    if (!th?.stop) throw apiError("not_found", `no running btw ${String(p.btwId)}`);
-    th.stop();
-    th.stop = undefined;
-    const turn = th.turns.length - 1;
-    th.turns[turn]!.status = "cancelled";
-    this.session(sim.agent.id, { k: "btw", btwId: th.id, turn, text: "\n\n⚠ cancelled", done: true });
-    return {};
-  }
-
   private slash(p: Record<string, unknown>): unknown {
     const sim = this.ompSim(p.agentId);
     const command = this.str(p, "command").trim();
@@ -2366,6 +2311,29 @@ export class DemoHost implements SimHost {
     this.agentChanged(sim.agent.id);
     this.metaChanged(sim.agent.id);
     return {};
+  }
+
+  /** What a dictation is about: a session's newest exchange, a subagent's, or a folder's repository in short. */
+  private dictationContext(p: Record<string, unknown>): DictationContext {
+    if (typeof p.agentId !== "string") {
+      const cwd = this.resolve(this.str(p, "cwd"));
+      const repo = repoForPath(cwd);
+      if (!repo) return {};
+      const here = [...this.wss.values()].find((m) => m.path === cwd);
+      const agents = [...this.sims.values()].map((s) => s.agent).filter((a) => a.column !== "done" && this.wss.get(a.workspaceId)?.repo === repo);
+      return {
+        repo: demoRepoDigest(repo, {
+          at: this.now(),
+          branch: here?.ws.repo?.branch,
+          changed: here ? this.wsFiles(here).map((f) => f.path) : [],
+          agents: agents.map((a) => `${a.name}: ${a.title}`),
+        }),
+      };
+    }
+    const sim = this.ompSim(p.agentId);
+    if (typeof p.subagentId === "string") return { exchange: subagentExchange(this.subagentTranscript(sim, p.subagentId).items) };
+    const plan = sim.snapshot(0).ui?.plan?.content;
+    return { exchange: { ...exchangeOf(sim.items), ...(plan ? { plan } : {}) } };
   }
 
   private subagentTranscript(sim: AgentSim, subagentId: string): HistoryPage {
@@ -2643,7 +2611,7 @@ export class DemoHost implements SimHost {
     if (m && paneId) this.closePaneIn(m, paneId);
     this.decide.forget(id);
     this.agentOmp.delete(id);
-    this.btws.delete(id);
+    this.btws.forget(id);
     this.activity(id, "stopped", `${name} deleted`, cwd);
   }
 
@@ -2685,6 +2653,8 @@ export class DemoHost implements SimHost {
     }
     const id = sim.agent.id;
     const m = this.wss.get(sim.agent.workspaceId);
+    this.parking.exit(sim);
+    this.session(id, { k: "ended", reason: "omp exited" });
     this.removeAgent(id);
     this.activity(id, "stopped", `${sim.agent.name} ${mode === "exit" ? "exited" : "pane closed"}`);
     if (m) {
@@ -3296,20 +3266,23 @@ export class DemoHost implements SimHost {
 
   private pastSessions(cwd: string | undefined, limit: number): PastSession[] {
     const now = this.now();
-    const live: PastSession[] = [...this.sims.values()]
-      .filter((s) => s.agent.omp)
-      .map((s) => ({ file: s.agent.omp?.sessionFile ?? "", id: s.agent.omp?.sessionId ?? s.agent.id, title: s.agent.title, cwd: s.agent.cwd, updatedAt: s.agent.live.lastEventAt ?? now, messages: s.items.length, live: true, agentId: s.agent.id }));
+    const session = (s: AgentSim): PastSession => ({ file: s.agent.omp?.sessionFile ?? "", id: s.agent.omp?.sessionId ?? s.agent.id, title: s.agent.title, cwd: s.agent.cwd, updatedAt: s.agent.live.lastEventAt ?? now, messages: s.items.length, live: false });
+    const live: PastSession[] = [...this.sims.values()].filter((s) => s.agent.omp).map((s) => ({ ...session(s), live: true, agentId: s.agent.id }));
+    const exited = [...this.parking.exited.values()].map(session);
     const titles = ["Spike: collab relay in Rust", "Investigate herdr pane resize flicker", "Draft pricing page copy", "Port settings to Radix", "Profile cold start on Android", "Fix WSL path translation", "Write release notes 0.9", "Evaluate xterm WebGL fallback", "Audit notification permissions", "Clean up dead feature flags", "Benchmark russh vs ssh2", "Explore offline snapshot cache"];
     const rng = new Rng(hash(`${this.id}sessions`));
     const old: PastSession[] = titles.map((title, i) => {
       const repo = REPOS[i % REPOS.length] as RepoDef;
       return { file: `${HOME}/.omp/agent/sessions/${repo.name}-${i}.jsonl`, id: `01JOLD${i}${rng.hex(6).toUpperCase()}`, title, cwd: repo.root, updatedAt: now - (i + 1) * rng.int(3, 20) * 3600_000, messages: rng.int(8, 240), live: false };
     });
-    return [...live, ...old, ...(this.chats?.sessions() ?? [])].filter((s) => !cwd || s.cwd?.startsWith(this.resolve(cwd))).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
+    return [...live, ...exited, ...old, ...(this.chats?.sessions() ?? [])].filter((s) => !cwd || s.cwd?.startsWith(this.resolve(cwd))).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, limit);
   }
 
   private resume(p: Record<string, unknown>): unknown {
     const file = this.str(p, "sessionFile");
+    const target = (p.target ?? {}) as Record<string, unknown>;
+    const back = this.parking.reopen(file, target.kind === "pane" ? this.str(target, "paneId") : undefined);
+    if (back) return back;
     const session = this.pastSessions(undefined, 100).find((s) => s.file === file);
     if (!session) throw apiError("not_found", `session file ${file} not found`);
     if (session.live) throw apiError("busy", "That session is open in a running omp", { hint: `Open agent ${session.agentId ?? ""} instead` });

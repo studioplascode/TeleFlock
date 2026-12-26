@@ -141,29 +141,54 @@ install; `unsupportedReason` says why and Settings shows it.
   clean result resets it. At most about 3 API requests per hour and device (GitHub allows 60
   anonymous ones per IP). What they find installs like `{ install: true }` on Android; on Windows
   and Linux they only download (next bullet).
-- Install timing on Windows and Linux (`apply.rs`, `Origin` × window state × target, unit-tested):
-  a manual check or click (`Origin::Manual`: Check for updates, Update to vX, Restart now,
-  Install) downloads and installs at once. An automatic one (`Origin::Automatic`) downloads in
-  the background, verifies it and parks the package in memory as `phase: "ready"` (the UI toasts
-  "Update ready · Restart now" once per version and Settings shows the same button). While the user
-  is in front it stays there: the main window shown, not minimized and focused, **Quick capture
-  in use** (`capture::usage` → `apply::capture_in_front`: focused; shown with a task in it; or,
-  shown or not, a send waiting for the main window, which a restart would lose), or a page with a
-  video upload in flight (`drafts_busy`, below).
-  Once the user has been away for `AWAY_GRACE` (20 s, so an alt-tab doesn't count) *without a
-  break* and `settings.autoUpdate` is still on, it installs and restarts. Every departure
-  (`WindowEvent::Focused(false)` of `main` or `capture`, close-to-tray, capture hidden or emptied →
-  `Updater::left_front`) starts a timer on `apply::Away`'s counter; every return (any
-  `Focused(true)` → `Updater::foreground`, capture opened or typed in → `Updater::active`) and every
-  later departure bumps it, and a timer only installs if the counter is unchanged, so away at 0 s,
-  back at 5 s and away again at 19 s installs at 39 s, never at 20 s (unit-tested with real short
-  timers in `apply.rs`). The AppImage also installs when the app quits (`RunEvent::Exit`; the quit
-  is the user's own and nothing restarts, so an open capture box doesn't change it). Windows
-  doesn't install at quit (its
-  installer relaunches the app) and drops the downloaded package: the next automatic check
-  fetches it again. The `.deb` (`needsPassword: true`, `pkexec dpkg -i`) never installs
-  unattended at all: it stays `ready` ("Update ready · Install") until the user clicks.
-  `ready` also pauses the automatic checks (`Schedule::due`). Android and macOS are unchanged.
+- Install timing on Windows and Linux (`apply.rs`, unit-tested): a manual check or click
+  (`Origin::Manual`: Check for updates, Update to vX, Restart now, Install) downloads and installs
+  at once. An automatic one (`Origin::Automatic`) downloads in the background, verifies it and
+  parks the package in memory as `phase: "ready"` (the UI toasts "Update ready · Restart now" once
+  per version and Settings shows the same button). There `Updater::look` asks `apply::held_up_by`
+  every minute, and 20 s (`AWAY_GRACE`) after the download and after a window of the app left the
+  front. With `settings.autoUpdate` still on it installs and restarts once nobody is at the computer
+  and nothing uses the app; the log names what holds it up. (Up to 0.10.2: once the window had been
+  out of the front for 20 s, whoever sat there reading in another app.)
+  - **Nobody at the computer**: the system reports 5 min (`IDLE`) without input, or a locked screen
+    nobody touched for 20 s, read as for presence (`Engine::system_presence`, `idle.rs` below).
+    Where it tells neither (Linux desktops without an idle service) there is only the app's own
+    window to go by: out of the front (hidden, minimized or not focused), with the app's windows
+    left alone for 20 s *without a break*. Every focus change of `main` or `capture` and opening,
+    typing in or closing Quick capture start that over (`apply::Away`): away at 0 s, back at 5 s and
+    away again at 19 s installs at 39 s.
+  - **After a sleep**: a look whose timer the computer slept through, by the wall clock, decides
+    nothing. The system still says locked and idle for hours while whoever woke it signs in.
+  - **In use**: Quick capture (`capture::usage` → `apply::capture_in_use`: focused; shown with a
+    task in it; or, shown or not, a send waiting for the main window, which a restart would lose),
+    what a page reports (`drafts_busy`, below), and what `Engine::in_use` names: an agent that used
+    the TeleFlock Browser in the last 5 min, the browser in its own window, a forward between hosts
+    with open streams, a recording until it is stored and transcribed, a dictation, the download of
+    TeleFlock's own browser or of a speech model.
+  - **Wayland** gives every window that opens the focus, so there a main window left open behind
+    others holds it up as well (`comeback::intrudes`): it installs with the window in the tray or in
+    front, at quit, or on a click.
+
+  The AppImage also installs when the app quits (`RunEvent::Exit`; the quit is the user's own and
+  nothing restarts). Windows doesn't install at quit (its installer relaunches the app) and drops
+  the downloaded package: the next automatic check fetches it again. The `.deb`
+  (`needsPassword: true`, `pkexec dpkg -i`) never installs unattended at all: it stays `ready`
+  ("Update ready · Install") until the user clicks. `ready` also pauses the automatic checks
+  (`Schedule::due`). Android and macOS are unchanged.
+- Coming back (`src/comeback.rs`, unit-tested; the window's side in `src/place.rs`, "Main window"
+  below): right before an update ends the process the shell writes `<data dir>/restart.json`: when,
+  whether the main window was hidden, minimized, behind another window or in front, the page it was
+  on (`#/…`), and the links among the process's arguments. The next start takes the note (reads and
+  deletes it) and, up to 5 min after it was written, opens on the same page and as it was left:
+  hidden stays in the tray, minimized in the taskbar, and a window that wasn't in front comes up
+  without the focus. After **Restart now** it comes up in front. A start with a link of its own is
+  the user's, and the note is ignored; Windows' installer and Tauri's restart repeat the old
+  process's arguments, whose links are not followed a second time. It is a file because Windows'
+  installer starts the app as the signed-in user, without the old process's environment. An install
+  that fails deletes it. On Windows the app is down by the time its installer starts; if that
+  doesn't start (an antivirus, a policy), the same version starts again and the note says so
+  (`comeback::failed`, `Updater::came_back`): Settings shows the error, and that update waits for a
+  click.
 - Discovery (`release.rs`, unit-tested): `GET https://api.github.com/repos/studioplascode/TeleFlock/releases?per_page=30`
   anonymously (rustls + webpki roots, 10 s connect / 20 s request timeouts); highest semver
   `vX.Y.Z[-pre]` tag, drafts skipped, that has this platform's assets, if newer than the app.
@@ -183,8 +208,11 @@ install; `unsupportedReason` says why and Settings shows it.
   emits `tf-drafts://flush` with a request id to the pages that called `invoke("drafts_listen")`
   and waits until each called `invoke("drafts_flushed", { id })`, 3 s at most. A page answers once
   every draft is in IndexedDB (`src/core/draftFlush.ts`); a page that starts loading stops
-  counting. `invoke("drafts_busy", { busy })`: the page holds an upload a restart would lose; the
-  automatic install waits like for a user in front (its end restarts the 20 s grace).
+  counting. `invoke("drafts_busy", { busy })`: the page does what a restart would lose or cut off
+  (`setDraftWorkBusy`), so the app counts as in use (above): an upload, a launch, an agent's move to
+  another host, a download in the TeleFlock Browser, a message that still goes out by itself (while
+  its host is away: for half an hour, `docs/architecture.md` §6.42, so a host that stays off holds
+  nothing up for days).
 - macOS (`manual: true`): discovery looks for the release's `TeleFlock_<v>_universal.dmg` (built
   by `macos.yml`, never signed with the updater key); automatic checks never install, the UI
   shows one "vX is available" toast per new version and Settings a **Download** button, both calling
@@ -290,7 +318,8 @@ See `docs/architecture.md` §6.12 for the behaviour.
 ## Deep links (`teleflock://`)
 
 - `teleflock://agent/<hostId>/<agentId>` opens an agent (segments percent-encoded).
-- `…?n=<notificationId>` = notification body tap (routed through `Engine::notification_action`).
+- `…?n=<notificationId>` = notification body tap (routed through `Engine::open_notification`, which opens the
+  link's agent when an earlier process posted the notification).
 - `teleflock://answer-next`, `teleflock://open`.
 
 Windows: registered by the NSIS installer (`register_all()` in debug builds); a second instance
@@ -300,6 +329,37 @@ AppImage registers a `~/.local/share/applications` handler on every launch (`reg
 single-instance forwards like on Windows (D-Bus). macOS: `CFBundleURLTypes` in Info.plist,
 delivered to the running app by the OS. Android: intent filter from the deep-link plugin;
 notification taps use it too.
+
+## Main window (`src/place.rs`, desktop)
+
+The shell builds the main window itself, in `setup`, from its `tauri.conf.json` entry (`create` is
+turned off at runtime; Android keeps Tauri's own way): it stands at its place from the first frame
+on. `<data dir>/window.json` holds its size (logical pixels), its position (Windows: physical
+pixels, which screens of different scales share; elsewhere logical ones), whether it is maximized,
+the size and position being those it goes back to, and the screen it is on.
+
+- **Remembered** once it stands still (500 ms after the last move or resize), when it goes to the
+  tray and when the app ends (`before_exit`: Quit, the restart, the Windows installer). Not while it
+  is hidden, minimized or full screen, nor when it moved without any input for 10 s.
+- **Restored** at the next start, whatever ended the last one: there, if at least 120 × 12 px of its
+  title bar lie on a screen, else in the middle of the primary one; no larger than there is room, and
+  never below the window's configured minimum. If its screen begins elsewhere now (the primary one
+  went, from which the others are counted), in the same spot of it, told by its size.
+- **Its screen gone** (off, asleep, unplugged) or moved: the window stands where the start or the
+  system put it, and the file keeps its place (`Known::see`). It goes back there, without the focus,
+  within seconds of the screen's return (looked for every 2 s: tao tells of no screens that come or
+  go), unless the user moved it meanwhile. A move in the first 5 s after the screens changed is the
+  system's. In the tray nothing moves it: it is put right before it shows (`arrange`).
+- **After an update** it is shown as `comeback.rs` says. Windows shows it without the focus behind
+  the top one of the other apps' windows (`stay_behind`; the foreground window is no app's while the
+  computer is locked, `in_use_until_locked`) and gets a hidden or unfocused one maximized without
+  `ShowWindow` (`maximize`), which would show it in front. X11: GTK's `focus_on_map` off, then
+  restacked below the active window (openbox puts it on top). On Wayland a client neither knows nor
+  chooses its position: size and maximized come back, the compositor places the window.
+- **Mixed scales on Windows**: a window takes the scale of the screen it is created on, and tao looks
+  that screen up from logical coordinates, which a screen of another scale may hold too. `spot` picks
+  coordinates that lead to one of the right scale; where they are not the window's own, it shows
+  once it was moved to its place.
 
 ## OS integration
 
@@ -316,8 +376,9 @@ notification taps use it too.
 
 Both report through the same `ToastEvent`s as Windows (`present.rs`): `Activated` (button, reply,
 or the body: both `None`, which also brings the window forward) and `Dismissed` →
-`Engine::notification_action` / `notification_dismissed`; `retract` removes a notification only
-while its tag still shows it; the whole set is cleared on quit (their buttons need the process).
+`Engine::toast_action` (`open_notification` for the body) / `notification_dismissed`; `retract`
+removes a notification only while its tag still shows it; the whole set is cleared on quit (their
+buttons need the process).
 
 - **Linux (`xdg_notify.rs`).** `org.freedesktop.Notifications` over zbus, already in the build
   through the single-instance plugin: no new crate, no libdbus, no package dependency; the
@@ -431,7 +492,8 @@ The Android app keeps `Dictation.kt` (above) for System, the mic's source until 
 - `src/lib.rs` builder, plugins, run loop · `core.rs` commands + event fan-out · `platform.rs`
   `tf_client::Platform` impl + `open_default` · `present.rs` notification presentation +
   `ToastEvent` · `docs.rs` presented documents (`tfdoc:` protocol, `doc_*` commands) ·
-  `deeplink.rs` · `tray.rs` + `badge.rs` (desktop) · `toast.rs` + `toastxml.rs` (Windows) ·
+  `deeplink.rs` · `place.rs` + `comeback.rs` the main window's place, and how it comes back after an
+  update (desktop) · `tray.rs` + `badge.rs` (desktop) · `toast.rs` + `toastxml.rs` (Windows) ·
   `xdg_notify.rs` (Linux) · `mac_notify.rs` + `mac_model.rs` (macOS) · `idle.rs` (system
   presence) · `power.rs` (power source) · `update/` self-update · `csp.rs` (test only: the
   page's CSP per platform).

@@ -575,13 +575,19 @@ wire_struct! {
         pub port: Option<u16>,
         /// Default `session`.
         pub scope: Option<BrowserScope>,
+        /// What the calling app wants to see in every request (letters and digits): the port is
+        /// open to every process of the host's user, so the address the agent gets carries it.
+        /// Apps ≥ 0.10.3 send it; absent, the address is the port's alone.
+        pub secret: Option<String>,
     }
 }
 
 wire_struct! {
     pub struct BrowserAttached {
         pub port: u16,
-        /// What the agent's omp uses (`http://127.0.0.1:<port>`).
+        /// What the agent's omp uses (`http://127.0.0.1:<port>/<secret>`; for omp before 19.3 also
+        /// as a password, `http://tf:<secret>@127.0.0.1:<port>/<secret>`). A tf-hostd before
+        /// 0.10.3 leaves the secret out.
         pub cdp_url: String,
     }
 }
@@ -653,7 +659,7 @@ mod tests {
         assert!(!i.start, "a plain download");
         assert!(serde_json::from_str::<BrowserInstallParams>(r#"{"start":true}"#).unwrap().start);
         let p: BrowserAttachParams = serde_json::from_str(r#"{"agentId":"a"}"#).unwrap();
-        assert_eq!(p, BrowserAttachParams { agent_id: "a".into(), port: None, scope: None });
+        assert_eq!(p, BrowserAttachParams { agent_id: "a".into(), port: None, scope: None, secret: None }, "an app before 0.10.3 sends no secret");
         let c: BrowserConfigSetParams = serde_json::from_str(r#"{"enginePath":null}"#).unwrap();
         assert_eq!((c.engine_path, c.headed, c.cap, c.share_tabs), (None, None, None, None));
         let c: BrowserConfigSetParams = serde_json::from_str(r#"{"shareTabs":false}"#).unwrap();

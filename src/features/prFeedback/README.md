@@ -59,8 +59,10 @@ others leave on the pull requests agents opened reach the agent that made them. 
    listed bots' comments are trusted too (a GitLab bot only when GitLab itself calls it one); everyone else's needs a
    tap and reaches the agent marked untrusted. Every comment loses its hidden text first (invisible characters, HTML
    comments, Markdown comments such as `[//]: # (…)`). Notifications of untrusted comments offer Open only, and Send
-   all sends exactly the chips shown. A flood of outsiders' comments puts aside only their own oldest ("12 older
-   outsider comments set aside"). On pull requests the account's comments stay left out, as before.
+   all sends exactly the chips the strip holds: past four chips (a phone: two; turned sideways: none) the others fold into
+   "N more", and Send all then asks before it sends one that needs a check unseen. A flood of outsiders' comments puts
+   aside only their own oldest ("12 older outsider comments set aside"). On pull requests the account's comments stay left
+   out, as before.
 8. **What auto-send will take** shows in the strip with when it goes ("goes by itself in ≈3 min"; "auto-send is
    retrying" once a delivery failed) and Pause in place of Send; it isn't counted as waiting for you anywhere (Send
    all, the card's 💬, the Inbox). Switching PR feedback, the

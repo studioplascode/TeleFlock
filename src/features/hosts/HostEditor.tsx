@@ -738,7 +738,7 @@ export function HostEditor() {
 
   if (mobile) {
     return (
-      <BottomSheet open={open} onOpenChange={onOpenChange} title={title} description={description} autoFocus={false}>
+      <BottomSheet open={open} onOpenChange={onOpenChange} title={title} description={description}>
         {body}
       </BottomSheet>
     );

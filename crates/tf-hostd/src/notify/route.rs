@@ -12,14 +12,19 @@
 //!
 //! Whoever alerted first, an unseen notification that waits for the user escalates after the
 //! policy's delay: to the escalation devices that have not alerted yet, and to the push channels
-//! that deliver unseen notifications (an iPhone with ntfy while the desktop app sits idle).
+//! that deliver unseen notifications (an iPhone with ntfy while the desktop app sits idle). It is
+//! through once a phone has it ([`escalated`]): with none connected it waits for the next one.
 
 use tf_proto::{DeviceKind, EscalateTo, Notification, NotifyPolicy, Presence, PresenceState};
+
+use crate::clients::ClientHandle;
 
 /// One app connected to the notification's herdr session.
 #[derive(Debug, Clone, Copy)]
 pub struct Candidate<'a> {
     pub id: &'a str,
+    /// The device's name.
+    pub device: &'a str,
     /// Negotiated `presence`: alerts only when told to.
     pub capable: bool,
     /// Its last report (`None`: not reported yet).
@@ -30,9 +35,9 @@ pub struct Candidate<'a> {
 
 impl<'a> Candidate<'a> {
     /// An app and what it said about its user and its alerts, for notification `n`.
-    pub fn new(id: &'a str, capable: bool, presence: Option<&'a Presence>, n: &Notification) -> Candidate<'a> {
+    pub fn new(client: &'a ClientHandle, presence: Option<&'a Presence>, n: &Notification) -> Candidate<'a> {
         let wants = presence.and_then(|p| p.alerts.as_deref()).is_none_or(|kinds| n.wanted(kinds));
-        Candidate { id, capable, presence, wants }
+        Candidate { id: client.id(), device: &client.info().device, capable: client.features().presence, presence, wants }
     }
 
     fn active(&self) -> bool {
@@ -41,6 +46,13 @@ impl<'a> Candidate<'a> {
 
     fn phone(&self) -> bool {
         self.presence.is_some_and(|p| p.device == DeviceKind::Phone)
+    }
+
+    /// Whether it alerted already: on this connection (`alerted`: the apps' ids), or, a computer, on
+    /// an earlier one (`rang_on`: the devices' names). What was sent to a phone's last connection
+    /// may never have arrived; an app that did get it alerts once.
+    pub fn had(&self, alerted: &[String], rang_on: &[String]) -> bool {
+        alerted.iter().any(|a| a == self.id) || (!self.phone() && rang_on.iter().any(|d| d == self.device))
     }
 }
 
@@ -76,6 +88,13 @@ pub fn escalation_targets(policy: &NotifyPolicy, cands: &[Candidate], alerted: &
     wanting.iter().filter(|c| (!phones || c.phone()) && !alerted.iter().any(|a| a == c.id)).map(|c| c.id.to_string()).collect()
 }
 
+/// Whether an escalation that alerts `now` is through: a phone has it (or had alerted before), or
+/// with `escalateTo: all` another device. Until then it waits for the next device that connects.
+pub fn escalated(policy: &NotifyPolicy, cands: &[Candidate], alerted: &[String], now: &[String]) -> bool {
+    let on_a_phone = cands.iter().any(|c| c.phone() && alerted.iter().chain(now).any(|a| a == c.id));
+    on_a_phone || (policy.escalate_to == EscalateTo::All && !now.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,7 +108,7 @@ mod tests {
     }
 
     fn c<'a>(id: &'a str, presence: Option<&'a Presence>) -> Candidate<'a> {
-        Candidate { id, capable: true, presence, wants: true }
+        Candidate { id, device: id, capable: true, presence, wants: true }
     }
 
     /// The same device, whose settings switch this notification off.
@@ -130,7 +149,7 @@ mod tests {
     #[test]
     fn older_apps_and_routing_off() {
         let desk = p(PresenceState::Active, DeviceKind::Desktop);
-        let old = Candidate { id: "old", capable: false, presence: None, wants: true };
+        let old = Candidate { id: "old", device: "old", capable: false, presence: None, wants: true };
         let cands = [c("desk", Some(&desk)), old];
         assert_eq!(route(&policy(true, 60, EscalateTo::All), true, &cands).alert, ["desk"], "older apps alert on their own");
         assert_eq!(escalation_targets(&policy(true, 60, EscalateTo::All), &cands, &["desk".into()]), Vec::<String>::new());
@@ -149,6 +168,23 @@ mod tests {
         assert_eq!(route(&pol, true, &cands), Decision { alert: vec!["phone".into()], escalate_later: true });
         assert!(escalation_targets(&pol, &cands, &["phone".into()]).is_empty(), "the phone had it: no desktop pile-on");
         assert_eq!(escalation_targets(&policy(true, 120, EscalateTo::All), &cands, &["phone".into()]), ["desk"]);
+    }
+
+    /// An escalation is through once a phone has it: a computer that takes it for want of one leaves
+    /// it open. A computer alerts once, however often it connects.
+    #[test]
+    fn an_escalation_waits_for_a_phone() {
+        let (desk, phone) = (p(PresenceState::Idle, DeviceKind::Desktop), p(PresenceState::Idle, DeviceKind::Phone));
+        let (to_phones, to_all) = (policy(true, 300, EscalateTo::Phones), policy(true, 300, EscalateTo::All));
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let cands = [c("desk", Some(&desk)), c("laptop", Some(&desk))];
+        assert!(!escalated(&to_phones, &cands, &ids(&["desk"]), &ids(&["laptop"])));
+        assert!(escalated(&to_all, &cands, &ids(&["desk"]), &ids(&["laptop"])) && !escalated(&to_all, &cands, &ids(&["desk"]), &[]));
+        let cands = [c("desk", Some(&desk)), c("phone", Some(&phone))];
+        assert!(escalated(&to_phones, &cands, &[], &ids(&["phone"])) && escalated(&to_phones, &cands, &ids(&["phone"]), &[]), "now, or when it came");
+        let rang_on = ids(&["desk", "phone"]);
+        assert_eq!(cands.map(|c| c.had(&[], &rang_on)), [true, false], "connected again");
+        assert_eq!(cands.map(|c| c.had(&ids(&["phone"]), &rang_on)), [true, true]);
     }
 
     /// A phone alerts for what needs the user, not for a finished turn (`off`).

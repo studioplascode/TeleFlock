@@ -8,11 +8,11 @@
 //!
 //! One cache for the daemon, so every device and message naming the same reference shares one
 //! read: an open item for [`OPEN_TTL`], a closed or merged one [`ENDED_TTL`], a number that names
-//! nothing [`MISSING_TTL`], a picker list [`LIST_TTL`]. Reads of one repository go one at a time
-//! (whoever waits takes the cache's answer after). A forge that limits the rate holds every read
-//! of its host back for a while (`Backoff`), during which, as after any failed read, the last
-//! answers serve as `stale`. Failures are typed: `no_remote`, `cli_missing`, `not_signed_in`,
-//! `rate_limited`.
+//! nothing [`MISSING_TTL`]. Reads of one repository go one at a time (whoever waits takes the
+//! cache's answer after). A picker list older than [`LIST_TTL`] answers at once while a newer one is
+//! read ([`Readings`]). A forge that limits the rate holds every read of its host back for a while
+//! (`Backoff`), during which, as after any failed read, the last answers serve as `stale`. Failures
+//! are typed: `no_remote`, `cli_missing`, `not_signed_in`, `rate_limited`.
 
 mod github;
 mod gitlab;
@@ -27,14 +27,15 @@ use std::time::{Duration, Instant};
 use regex::Regex;
 use serde_json::Value;
 use tf_proto::{
-    ApiError, Forge, ForgeIssue, ForgeIssueParams, ForgeItem, ForgeItemKind, ForgeItemState,
-    ForgeItemsParams, ForgeItemsResult, ForgeRefsParams, ForgeRefsResult, ForgeRepoRef, HostMethod,
-    ITEMS_PER_CALL, Millis, REFS_PER_CALL,
+    ApiError, Forge, ForgeIssue, ForgeIssueParams, ForgeItem, ForgeItemState, ForgeItemsParams,
+    ForgeItemsResult, ForgeRefsParams, ForgeRefsResult, ForgeRepoRef, HostMethod, ITEMS_PER_CALL,
+    Millis, REFS_PER_CALL,
 };
 
 use crate::forge::cli::{GlabDown, glab_down};
 use crate::forge::{self, Repo};
 use crate::ops::pulls::github::{Backoff, is_rate_limited};
+use crate::ops::readings::{Readings, wait_of};
 use crate::ops::to_value;
 use crate::util::now_ms;
 
@@ -46,10 +47,12 @@ const OPEN_TTL: Duration = Duration::from_secs(60);
 const ENDED_TTL: Duration = Duration::from_secs(600);
 /// A number that named nothing.
 const MISSING_TTL: Duration = Duration::from_secs(120);
-/// A `#` picker list.
+/// A `#` picker list is read again after this long.
 const LIST_TTL: Duration = Duration::from_secs(30);
 /// `refresh` reads again only what is at least this old.
 const REFRESH_MIN: Duration = Duration::from_secs(10);
+/// [`known_open`] names an item read at most this long ago.
+const KNOWN_FOR: Duration = Duration::from_secs(24 * 3600);
 /// Items kept before the oldest go.
 const MAX_ITEMS: usize = 4_000;
 const MAX_LISTS: usize = 200;
@@ -66,7 +69,7 @@ const EXCERPT_MAX: usize = 300;
 pub async fn handle(req: HostMethod) -> Result<Value, ApiError> {
     match req {
         HostMethod::ForgeRefs(p) => to_value(refs(&p).await?),
-        HostMethod::ForgeItems(p) => to_value(items(&p).await?),
+        HostMethod::ForgeItems(p) => to_value(items(p).await?),
         HostMethod::ForgeIssueGet(p) => to_value(issue(&p).await?),
         other => Err(ApiError::new(
             "unknown_method",
@@ -208,12 +211,7 @@ impl Slot {
             } else {
                 self.ttl()
             };
-        fresh
-            && (!detail
-                || self
-                    .item
-                    .as_ref()
-                    .is_none_or(|i| i.detailed || i.kind == ForgeItemKind::Issue))
+        fresh && (!detail || self.item.as_ref().is_none_or(|i| i.detailed))
     }
 }
 
@@ -221,7 +219,6 @@ impl Slot {
 struct Cache {
     /// `<repo key>\0<#12>`.
     items: Mutex<HashMap<String, Slot>>,
-    lists: Mutex<HashMap<String, (Instant, Vec<ForgeItem>)>>,
     /// One read at a time per repository.
     gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Rate-limit pauses, by forge host.
@@ -273,6 +270,18 @@ impl Cache {
         self.keep(key, &item.id.clone(), Some(item.clone()));
     }
 
+    /// The open items of repository `key` kept at most [`KNOWN_FOR`] ago, the newest change first.
+    fn open(&self, key: &str) -> Vec<ForgeItem> {
+        let of = format!("{key}\0");
+        let mut open: Vec<ForgeItem> = lock(&self.items)
+            .iter()
+            .filter(|(k, s)| k.starts_with(&of) && s.at.elapsed() < KNOWN_FOR)
+            .filter_map(|(_, s)| s.item.as_ref().filter(|i| i.state == ForgeItemState::Open).cloned())
+            .collect();
+        open.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.number.cmp(&a.number)));
+        open
+    }
+
     fn blocked(&self, host: &str) -> Option<Millis> {
         lock(&self.backoff)
             .get(host)
@@ -295,6 +304,12 @@ impl Cache {
             b.ok();
         }
     }
+}
+
+/// The open issues and pull or merge requests of `repo` this daemon has read lately, for a chip, a
+/// picker or a task, the newest change first. Asks the forge nothing.
+pub(super) fn known_open(repo: &Repo) -> Vec<ForgeItem> {
+    CACHE.open(&repo_key(repo))
 }
 
 // ───────────────────────────── forge.refs ─────────────────────────────
@@ -459,81 +474,83 @@ fn number_in(query: Option<&str>) -> Option<u32> {
     parse_ref(&format!("#{digits}")).map(|(_, n)| n)
 }
 
-async fn items(p: &ForgeItemsParams) -> Result<ForgeItemsResult, ApiError> {
+static LISTS: LazyLock<Readings<String, Vec<ForgeItem>>> =
+    LazyLock::new(|| Readings::new(LIST_TTL, MAX_LISTS));
+
+async fn items(p: ForgeItemsParams) -> Result<ForgeItemsResult, ApiError> {
     let repo = repo_of(&p.cwd).await?;
     let limit = p.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, ITEMS_PER_CALL);
-    let key = repo_key(&repo);
-    let list_key = format!(
-        "{key}\0{:?}\0{}\0{}\0{}\0{limit}",
+    let key = format!(
+        "{}\0{:?}\0{}\0{}\0{}\0{limit}",
+        repo_key(&repo),
         p.kind,
         p.mine == Some(true),
         p.label.as_deref().unwrap_or("").trim(),
         p.query.as_deref().unwrap_or("").trim()
     );
-    let cached = lock(&CACHE.lists)
-        .get(&list_key)
-        .filter(|(at, _)| at.elapsed() < LIST_TTL)
-        .map(|(_, l)| l.clone());
-    let mut listed = match cached {
-        Some(l) => l,
-        None => {
-            let read = match CACHE.blocked(&repo.host) {
-                Some(until) => Err(rate_limited(repo.forge, until)),
-                None => match repo.forge {
-                    Forge::Github => github::list(Path::new(&p.cwd), &repo, p, limit).await,
-                    Forge::Gitlab => gitlab::list(Path::new(&p.cwd), &repo, p, limit).await,
-                }
-                .map_err(|e| match CACHE.failed(&repo.host, &e) {
-                    Some(until) => rate_limited(repo.forge, until),
-                    None => typed(e, &repo),
-                }),
-            };
-            let listed = match read {
-                Ok(l) => l,
-                // The last list stands in while the forge is unavailable.
-                Err(e) => {
-                    let last = lock(&CACHE.lists).get(&list_key).map(|(_, l)| l.clone());
-                    return last
-                        .map(|items| ForgeItemsResult {
-                            repo: repo_ref(&repo),
-                            items,
-                        })
-                        .ok_or(e);
-                }
-            };
-            CACHE.answered(&repo.host);
-            for i in &listed {
-                CACHE.learn(&key, i);
-            }
-            let mut lists = lock(&CACHE.lists);
-            if lists.len() >= MAX_LISTS {
-                lists.retain(|_, (at, _)| at.elapsed() < LIST_TTL);
-            }
-            lists.insert(list_key, (Instant::now(), listed.clone()));
-            listed
-        }
+    let wait = wait_of(p.wait_ms);
+    let read = read_items(p, repo.clone(), limit);
+    let (items, refreshing) = match LISTS.get(key.clone(), wait, read).await {
+        Ok(got) => got,
+        // The last list stands in while the forge is unavailable.
+        Err(e) => (LISTS.last(&key).ok_or(e)?, false),
     };
-    // A number typed: what it names comes first, whatever its state.
-    if let Some(n) = number_in(p.query.as_deref()) {
+    Ok(ForgeItemsResult {
+        repo: repo_ref(&repo),
+        items,
+        refreshing,
+    })
+}
+
+/// A list from the forge; for a number typed, side by side with it, what that names: it comes
+/// first, whatever its state.
+async fn read_items(
+    p: ForgeItemsParams,
+    repo: Repo,
+    limit: u32,
+) -> Result<Vec<ForgeItem>, ApiError> {
+    let listed = async {
+        if let Some(until) = CACHE.blocked(&repo.host) {
+            return Err(rate_limited(repo.forge, until));
+        }
+        let listed = match repo.forge {
+            Forge::Github => github::list(Path::new(&p.cwd), &repo, &p, limit).await,
+            Forge::Gitlab => gitlab::list(Path::new(&p.cwd), &repo, &p, limit).await,
+        }
+        .map_err(|e| match CACHE.failed(&repo.host, &e) {
+            Some(until) => rate_limited(repo.forge, until),
+            None => typed(e, &repo),
+        })?;
+        CACHE.answered(&repo.host);
+        Ok(listed)
+    };
+    let named = async {
+        let Some(n) = number_in(p.query.as_deref()) else {
+            return Vec::new();
+        };
         let mut ids = vec![format!("#{n}")];
         if repo.forge == Forge::Gitlab {
             ids.push(format!("!{n}"));
         }
-        if let Ok((found, _)) = resolve(&p.cwd, &repo, &ids, false, false).await {
-            let named: Vec<ForgeItem> = found
-                .into_iter()
-                .filter_map(|(_, i)| i)
-                .filter(|i| p.kind.is_none_or(|k| k == i.kind))
-                .collect();
-            listed.retain(|i| !named.iter().any(|x| x.id == i.id));
-            listed.splice(0..0, named);
-            listed.truncate(limit as usize);
-        }
+        let Ok((found, _)) = resolve(&p.cwd, &repo, &ids, false, false).await else {
+            return Vec::new();
+        };
+        found
+            .into_iter()
+            .filter_map(|(_, i)| i)
+            .filter(|i| p.kind.is_none_or(|k| k == i.kind))
+            .collect()
+    };
+    let (listed, named) = tokio::join!(listed, named);
+    let mut listed = listed?;
+    let key = repo_key(&repo);
+    for i in &listed {
+        CACHE.learn(&key, i);
     }
-    Ok(ForgeItemsResult {
-        repo: repo_ref(&repo),
-        items: listed,
-    })
+    listed.retain(|i| !named.iter().any(|x| x.id == i.id));
+    listed.splice(0..0, named);
+    listed.truncate(limit as usize);
+    Ok(listed)
 }
 
 // ───────────────────────────── forge.issue ─────────────────────────────
@@ -607,7 +624,7 @@ static LINE_MARK: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Markdown as plain text, roughly (GitLab sends no plain body): images go, links keep their text,
 /// tags, heading, quote and task marks, backticks and emphasis marks go.
-pub(super) fn plain(md: &str) -> String {
+pub(crate) fn plain(md: &str) -> String {
     let s = MD_IMAGE_WHOLE.replace_all(md, " ");
     let s = MD_LINK.replace_all(&s, "$1");
     let s = HTML_TAG.replace_all(&s, " ");

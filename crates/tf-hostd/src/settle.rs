@@ -23,7 +23,8 @@
 //! resync meanwhile is started over: it may be stuck where no ask reaches it (with its bridge gone,
 //! the session loses it there). Repairs are paced: the second one at the earliest twice [`BACKOFF`]
 //! after the first, twice as long for each further one in a row, up to [`BACKOFF_MAX`]; a copy that
-//! stayed settled that long starts over. One warning per repair.
+//! stayed settled that long starts over, and so does one somebody opens ([`Asked::looked_at`]). One
+//! warning per repair.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -68,6 +69,9 @@ pub(crate) struct Asked {
     /// A fresh resync the bridge feed driver has yet to start, and why ([`crate::feed`] takes it).
     pub(crate) ask: Option<String>,
     resynced: Option<Instant>,
+    /// Somebody opened the session since the watchdog last looked: a copy that is still wrong is
+    /// repaired now, however often that failed before nobody looked.
+    pub(crate) looked_at: bool,
 }
 
 impl Asked {
@@ -152,6 +156,12 @@ impl Watch {
         self.held(f) == (false, false, false)
     }
 
+    /// Whatever is due next is due now: the pacing starts over.
+    pub(crate) fn hurry(&mut self) {
+        self.repairs = 0;
+        self.last = None;
+    }
+
     /// `id` is missing from omp's own copy too (its fresh snapshot lacks it): it stays out of the
     /// session omp shows, so it no longer counts as missing.
     fn ignore(&mut self, id: Option<String>) {
@@ -221,6 +231,9 @@ pub(crate) async fn watch(weak: Weak<Inner>, session: Arc<OmpSession>) {
         };
         let Some(seen) = observe(&inner, &session, newest.as_ref()) else { continue };
         let now = Instant::now();
+        if std::mem::take(&mut session.lock().settle.looked_at) && pending.is_none() {
+            judge.hurry();
+        }
         if let Some(p) = pending.as_mut() {
             if judge.settled(&seen.facts) {
                 pending = None;
@@ -266,8 +279,7 @@ async fn follow_file(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: &Path,
             match resumed {
                 Some(t) => t,
                 None => {
-                    let streaming = omp_says_busy(inner, &session.session_id);
-                    return match rebuild_from_file(inner, session, path, streaming).await {
+                    return match rebuild_from_file(inner, session, path).await {
                         Ok(t) => Some(t),
                         Err(e) => {
                             debug!(session = %session.session_id, "file follow: {e}");
@@ -323,12 +335,29 @@ fn omp_says_busy(inner: &Inner, session_id: &str) -> bool {
     bridge_idle != Some(true) && registry_idle != Some(true) && (bridge_idle == Some(false) || registry_idle == Some(false))
 }
 
+/// Who says omp's turn is over, and who says it works, the most direct word first. The file's
+/// (`turn_end`) counts only when omp says nothing else: a compaction after the turn's last message
+/// runs (and writes nothing) for a while. Nobody says either while omp waits for its background work
+/// (`waits`): it calls itself idle then and keeps the run open, as the copy shows it.
+fn said(waits: bool, bridge_idle: Option<bool>, registry_idle: Option<bool>, turn_end: bool) -> (Option<&'static str>, Option<&'static str>) {
+    match (bridge_idle, registry_idle) {
+        _ if waits => (None, None),
+        (Some(true), _) => (Some(BRIDGE), None),
+        (_, Some(true)) => (Some(REGISTRY), None),
+        (Some(false), _) => (None, Some(BRIDGE)),
+        (None, Some(false)) => (None, Some(REGISTRY)),
+        (None, None) => (turn_end.then_some(FILE), None),
+    }
+}
+
 /// Reads what the watchdog judges by: the copy (under the session lock) and omp's other words.
 /// `None` while the copy has nothing to judge (not loaded yet, ended, or about to be replaced by
 /// everything its source has).
 fn observe(inner: &Inner, session: &OmpSession, newest: Option<&Newest>) -> Option<Seen> {
     // Read before the session lock (each takes a lock of its own).
-    let bridge_idle = inner.bridge.by_session(&session.session_id).map(|b| b.state.idle);
+    let bridge = inner.bridge.by_session(&session.session_id);
+    let waits = bridge.as_ref().and_then(|b| b.jobs.as_ref()).is_some_and(|j| j.waiting);
+    let bridge_idle = bridge.map(|b| b.state.idle);
     let registry_idle = inner.room_of(&session.session_id).and_then(|r| r.busy).map(|busy| !busy);
     let st = session.lock();
     if st.replica.header().is_none() || st.replica.ended() || session.is_closed() || session.is_loading() {
@@ -339,20 +368,7 @@ fn observe(inner: &Inner, session: &OmpSession, newest: Option<&Newest>) -> Opti
         Transport::Collab(r) => (Plane::Collab, Some(r.guest.clone())),
         Transport::Detached => (Plane::None, None),
     };
-    // The most direct word first. The file's alone counts only when omp says nothing else: a
-    // compaction after the turn's last message runs (and writes nothing) for a while.
-    let idle_by = match (bridge_idle, registry_idle) {
-        (Some(true), _) => Some(BRIDGE),
-        (_, Some(true)) => Some(REGISTRY),
-        (None, None) if newest.is_some_and(|n| n.turn_end) => Some(FILE),
-        _ => None,
-    };
-    let busy_by = match (idle_by, bridge_idle, registry_idle) {
-        (Some(_), _, _) => None,
-        (None, Some(false), _) => Some(BRIDGE),
-        (None, _, Some(false)) => Some(REGISTRY),
-        _ => None,
-    };
+    let (idle_by, busy_by) = said(waits, bridge_idle, registry_idle, newest.is_some_and(|n| n.turn_end));
     let facts = Facts {
         at_work: st.replica.at_work(),
         missing: newest.filter(|n| !st.replica.knows_entry(&n.id)).map(|n| n.id.clone()),
@@ -377,7 +393,7 @@ async fn ask_source(inner: &Arc<Inner>, session: &Arc<OmpSession>, seen: &Seen, 
     let mut pending = Pending { at: now, plane: seen.plane, rebuilt: false };
     if !asked {
         pending.rebuilt = true;
-        rebuild(inner, session, path, seen.facts.busy_by.is_some()).await;
+        rebuild(inner, session, path).await;
     }
     pending
 }
@@ -396,35 +412,52 @@ async fn escalate(inner: &Arc<Inner>, session: &Arc<OmpSession>, seen: &Seen, p:
         let started = feed::restart_driver(inner, session);
         debug!(session = %session.session_id, started, "the bridge feed delivered no resync since the repair asked; starting it over");
     }
-    rebuild(inner, session, path, seen.facts.busy_by.is_some()).await;
+    rebuild(inner, session, path).await;
 }
 
-async fn rebuild(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: Option<&Path>, streaming: bool) {
+async fn rebuild(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: Option<&Path>) {
     let Some(path) = path else {
         debug!(session = %session.session_id, "no session file to reload the copy from");
         return;
     };
-    match rebuild_from_file(inner, session, path, streaming).await {
-        Ok(_) => debug!(session = %session.session_id, file = %path.display(), streaming, "copy reloaded from the session file"),
+    match rebuild_from_file(inner, session, path).await {
+        Ok(_) => debug!(session = %session.session_id, file = %path.display(), "copy reloaded from the session file"),
         Err(e) => debug!(session = %session.session_id, "could not reload the copy from the session file: {e}"),
     }
 }
 
-/// Rebuilds `session`'s copy from omp's session file at `path` ([`feed::rebuild`], beside the one that
-/// serves it: [`omp::load_aside`]) and hands its subscribers the result, unless a live source sent
-/// everything it has meanwhile: that is newer. `streaming`: omp says a turn runs.
-pub(crate) async fn rebuild_from_file(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: &Path, streaming: bool) -> Result<JournalTail, String> {
-    let began = Instant::now();
-    omp::load_notes(inner, session).await;
+/// `read` of the session file at `path`, on the blocking pool.
+async fn off_runtime<T: Send + 'static>(path: &Path, read: impl FnOnce(&Path) -> std::io::Result<T> + Send + 'static) -> Result<T, String> {
     let file = path.to_path_buf();
+    let read = tokio::task::spawn_blocking(move || read(&file)).await.map_err(|e| format!("session file read failed: {e}"))?;
+    read.map_err(|e| format!("cannot read the session file: {e}"))
+}
+
+/// Rebuilds `session`'s copy from omp's session file at `path`, when it is its turn
+/// ([`crate::load_turns`]; [`feed::rebuild`], beside the one that serves it: [`omp::load_aside`]), and
+/// hands its subscribers the result, unless a live source sent everything it has meanwhile: that is
+/// newer.
+pub(crate) async fn rebuild_from_file(inner: &Arc<Inner>, session: &Arc<OmpSession>, path: &Path) -> Result<JournalTail, String> {
+    let began = Instant::now();
+    let superseded = |st: &omp::SessionState| {
+        if session.is_closed() {
+            return Err("the session ended".to_owned());
+        }
+        if st.settle.resynced_since(began) {
+            return Err("its live source sent it whole meanwhile".to_owned());
+        }
+        Ok(())
+    };
     // `stat` first: never open anything but a regular file (a FIFO would block the read for good).
-    let read = tokio::task::spawn_blocking(move || journal::stat(&file).and_then(|_| journal::read_full(&file, None)))
-        .await
-        .map_err(|e| format!("session file read failed: {e}"))?
-        .map_err(|e| format!("cannot read the session file: {e}"))?;
+    let (size, _) = off_runtime(path, journal::stat).await?;
+    let turn = session.load_turn(inner, size).await;
+    superseded(&session.lock())?;
+    omp::load_notes(inner, session).await;
+    let read = off_runtime(path, |file| journal::read_full(file, None)).await?;
     if !read.exists() {
         return Err("the session file is gone".into());
     }
+    let streaming = omp_says_busy(inner, &session.session_id);
     let cwd = inner.bridge.by_session(&session.session_id).map(|b| b.cwd);
     let session_id = session.session_id.clone();
     let now = now_ms();
@@ -438,15 +471,11 @@ pub(crate) async fn rebuild_from_file(inner: &Arc<Inner>, session: &Arc<OmpSessi
         (update, tail)
     })
     .await?;
+    drop(turn);
     let (update, absorbed) = {
         let mut st = session.lock();
-        if session.is_closed() {
-            return Err("the session ended".into());
-        }
-        if st.settle.resynced_since(began) {
-            return Err("its live source sent it whole meanwhile".into());
-        }
-        let mut update = loaded.take_over(&mut st);
+        superseded(&st)?;
+        let mut update = loaded.take_over(session, &mut st);
         let absorbed = session.absorb(&mut st, &mut update);
         (update, absorbed)
     };
@@ -596,6 +625,23 @@ mod tests {
     }
 
     #[test]
+    fn the_most_direct_word_counts_and_none_while_omp_waits_for_its_jobs() {
+        assert_eq!(said(false, Some(true), Some(false), false), (Some(BRIDGE), None));
+        assert_eq!(said(false, Some(false), Some(true), false), (Some(REGISTRY), None));
+        assert_eq!(said(false, Some(false), Some(false), true), (None, Some(BRIDGE)));
+        assert_eq!(said(false, None, Some(false), true), (None, Some(REGISTRY)));
+        assert_eq!(said(false, None, None, true), (Some(FILE), None));
+        assert_eq!(said(false, None, None, false), (None, None));
+        // The turn ended (its last message says so) and omp keeps the run open for a job's result.
+        let mut w = Watch::default();
+        let (idle_by, busy_by) = said(true, Some(true), Some(true), true);
+        let waiting = Facts { at_work: true, idle_by, busy_by, missing: None };
+        assert!(repairs(&mut w, &waiting, Instant::now(), STALE_AFTER * 3).is_empty());
+        // What omp wrote and the copy lacks is missed as ever.
+        assert_eq!(repairs(&mut w, &Facts { missing: Some("e9".into()), ..waiting }, Instant::now(), BEHIND_AFTER).len(), 1);
+    }
+
+    #[test]
     fn repairs_in_a_row_back_off_and_a_settled_copy_starts_over() {
         let mut w = Watch::default();
         let now = Instant::now();
@@ -608,6 +654,19 @@ mod tests {
         let later = now + Duration::from_secs(3600);
         assert!(w.judge(&Facts::default(), later).is_none());
         assert_eq!(w.repairs, 0);
+    }
+
+    /// Somebody opens a session whose copy is wrong while the next repair is minutes away.
+    #[test]
+    fn a_copy_somebody_opens_is_repaired_at_once() {
+        let mut w = Watch::default();
+        let now = Instant::now();
+        assert_eq!(repairs(&mut w, &behind("e9"), now, BEHIND_AFTER + BACKOFF * 7).len(), 3);
+        let later = now + BEHIND_AFTER + BACKOFF * 8;
+        assert!(w.judge(&behind("e9"), later).is_none(), "paced");
+        w.hurry();
+        assert!(w.judge(&behind("e9"), later).is_some());
+        assert!(w.judge(&behind("e9"), later + BACKOFF).is_none(), "paced again");
     }
 
     #[test]

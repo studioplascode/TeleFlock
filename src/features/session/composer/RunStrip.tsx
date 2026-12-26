@@ -9,6 +9,8 @@ import { quickWhat, useRuns } from "./quick";
  */
 export function RunStrip({ agentKey }: { agentKey: string }) {
   const runs = useRuns(agentKey);
+  /** The chips as they stand: only a change of it moves one (else motion measures the page on every render, each key typed). */
+  const row = runs.map((r) => r.id).join();
   return (
     <AnimatePresence initial={false}>
       {runs.length > 0 && (
@@ -26,6 +28,7 @@ export function RunStrip({ agentKey }: { agentKey: string }) {
               return (
                 <motion.span
                   layout
+                  layoutDependency={row}
                   key={r.id}
                   initial={{ opacity: 0, scale: 0.8, y: 6 }}
                   animate={{ opacity: 1, scale: 1, y: 0, transition: spring.bouncy }}

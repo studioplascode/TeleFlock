@@ -1,10 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { parseRamble, parseRambleFixes, ramblePrompt } from "@/core/ai";
+import type { DictationContext, HostState, SessionSnapshot, Started } from "@/core/gen";
+import { parseRamble, parseRambleFixes, ramblePrompt } from "@/core/ramblePrompt";
 import { ramblerTeaches, termsOf } from "@/features/dictation/dictionaryLearn";
 import { findReplacements, rambleReplacements } from "@/features/dictation/replacements";
-import { rambleTerms } from "@/features/dictation/vocabulary";
+import { rambleTerms } from "@/features/dictation/rambleContext";
 import { demoAiComplete } from "./ai";
+import { ManualClock } from "./clock";
 import { DEMO_SPEECH } from "./dictation";
+import { DemoEngine } from "./engine";
 import { demoVocabulary } from "./vocabulary";
 
 /** The transcript as the demo recognizer hands it over: one capitalised final per utterance. */
@@ -55,5 +58,51 @@ describe("demo flock-aware dictation", () => {
     expect(text).toContain("draft slots.ts");
     expect(text).toContain("dispatch composer");
     expect(text).not.toContain("@");
+  });
+});
+
+describe("what a demo dictation is about", () => {
+  const rig = () => {
+    const clock = new ManualClock();
+    const engine = new DemoEngine({ mode: "backend", clock });
+    engine.subscribe(() => {});
+    clock.advance(3_000);
+    const call = async <T,>(method: string, params: unknown = {}): Promise<T> => {
+      const p = engine.callHost("forge", method, params);
+      clock.advance(400);
+      return (await p) as T;
+    };
+    return { call, clock };
+  };
+
+  test("a session's newest exchange, a subagent's, and a repository in short with the agents in it", async () => {
+    const r = rig();
+    const { agents, workspaces } = await r.call<HostState>("state.get");
+    const { exchange } = await r.call<DictationContext>("session.dictationContext", { agentId: "pool" });
+    expect(exchange?.messages.at(0)?.by).toBe("user");
+    const sub = (await r.call<SessionSnapshot>("session.open", { agentId: "pool" })).meta.subagents[0];
+    const its = await r.call<DictationContext>("session.dictationContext", { agentId: "pool", subagentId: sub?.id });
+    expect(its.exchange?.task).toBe(sub?.description ?? sub?.name);
+
+    const root = workspaces.find((w) => w.repo?.name === "teleflock")?.repo?.root;
+    const { repo } = await r.call<DictationContext>("session.dictationContext", { cwd: root });
+    expect(repo).toMatchObject({ name: "teleflock", branch: "main" });
+    expect(repo?.issues[0]).toMatch(/^#\d+ /);
+    const inIt = agents.filter((a) => a.repo === "teleflock" && a.column !== "done");
+    expect(repo?.agents.length).toBe(Math.min(8, inIt.length));
+    expect(await r.call<DictationContext>("session.dictationContext", { cwd: "/home/demo/notes" })).toEqual({});
+  });
+
+  test("a plan that waits is told whole, and the demo model still writes what was said when it is told all of it", async () => {
+    const r = rig();
+    const { agentId } = await r.call<Started>("agent.start", { target: { kind: "cwd", cwd: "/home/demo/code/teleflock", label: "plan-it" }, spec: { kind: "omp", name: "plan-it", plan: true, prompt: "Cache the last snapshot" } });
+    r.clock.advance(10_000);
+    const { exchange } = await r.call<DictationContext>("session.dictationContext", { agentId });
+    expect(exchange?.messages[0]).toEqual({ by: "user", text: "Cache the last snapshot" });
+    expect(exchange?.plan?.split("\n").length).toBeGreaterThan(3);
+    const conversation = { messages: exchange?.messages ?? [], tools: [] };
+    const question = { text: "Review plan", plan: exchange?.plan, answers: true };
+    const raw = "um skip the second step for now";
+    expect(parseRamble(demoAiComplete("ramble", ramblePrompt({ transcript: raw, conversation, question })).text, raw, { conversation, question })).toBe("Skip the second step for now.");
   });
 });

@@ -1,7 +1,8 @@
 import * as RadixDialog from "@radix-ui/react-dialog";
 import { X } from "lucide-react";
 import type { ReactNode } from "react";
-import { IconButton, Tooltip } from "@/design";
+import { useAgent } from "@/core";
+import { IconButton, Tooltip, useDialogFocus } from "@/design";
 
 export interface FullscreenFrameProps {
   open: boolean;
@@ -19,25 +20,32 @@ export interface FullscreenFrameProps {
   children: ReactNode;
 }
 
+/** The title of what belongs to one agent (its document, its agent chat): the agent's name after it. */
+export function FullTitle({ agentKey, children }: { agentKey: string; children: ReactNode }) {
+  const name = useAgent(agentKey)?.name;
+  return (
+    <>
+      {children}
+      {name && <span className="font-semibold text-mute"> · {name}</span>}
+    </>
+  );
+}
+
 /**
  * Something shown over the whole app (a document or the browser "full screen"; on phones the sheet
  * every artifact opens in): a modal overlay with focus kept inside, the safe areas left free, and
  * Esc or the Android back button closing it (unless `closeOnEscape` is false).
  */
 export function FullscreenFrame({ open, onClose, label, icon, title, actions, closeOnEscape = true, children }: FullscreenFrameProps) {
+  const focus = useDialogFocus(open);
   return (
     <RadixDialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
       <RadixDialog.Portal>
         <RadixDialog.Content
+          {...focus}
           aria-describedby={undefined}
           onEscapeKeyDown={(e) => {
             if (!closeOnEscape) e.preventDefault();
-          }}
-          onOpenAutoFocus={(e) => {
-            // The frame itself, not its first control: Close (or the first action) would open its tooltip on top of
-            // the body (on a phone it stays until the next tap) and show a focus ring nobody asked for.
-            e.preventDefault();
-            if (e.currentTarget instanceof HTMLElement) e.currentTarget.focus({ preventScroll: true });
           }}
           className="fixed inset-0 z-modal flex flex-col bg-bg pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)] outline-none"
           // the whole screen: toasts stay in front, in their usual place (Toaster)

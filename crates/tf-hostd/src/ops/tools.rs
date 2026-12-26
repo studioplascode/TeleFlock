@@ -69,13 +69,7 @@ pub async fn handle(ctx: &Ctx, req: HostMethod) -> Result<Value, ApiError> {
             if p.auto.is_none() && p.restart_idle.is_none() {
                 return Err(ApiError::new("invalid_params", "nothing to change: give auto or restartIdle"));
             }
-            if let Some(on) = p.restart_idle {
-                ctx.tools.set_restart_idle(on);
-            }
-            match p.auto {
-                Some(auto) => to_value(ctx.tools.set_auto(auto)),
-                None => to_value(ctx.tools.status()),
-            }
+            to_value(ctx.tools.configure(p.auto, p.restart_idle)?)
         }
         other => Err(ApiError::new("unknown_method", format!("{} is not a tools method", other.name()))),
     }
@@ -227,26 +221,30 @@ impl Tools {
         self.0.status.subscribe()
     }
 
-    /// `host.toolsConfig`: persists `auto` and reschedules (on: first run in 2 minutes unless a
-    /// check ran within 6 h; off: nothing runs by itself).
-    pub fn set_auto(&self, auto: bool) -> ToolUpdates {
-        self.0.status.send_modify(|s| {
-            s.auto = auto;
-            s.next_check_at = first_check(s, now_ms());
-        });
-        self.persist();
-        self.0.reschedule.notify_one();
-        info!(auto, "tool auto-updates switched");
-        self.status()
-    }
-
-    /// `host.toolsConfig {restartIdle}`: persists whether an idle agent TeleFlock launched restarts
-    /// onto a newer omp or TeleFlock bridge before it takes its next message (`crate::restart::fresh`).
-    pub fn set_restart_idle(&self, on: bool) -> ToolUpdates {
-        self.0.status.send_modify(|s| s.restart_idle = Some(on));
-        self.persist();
-        info!(on, "restarts of idle agents onto a newer omp switched");
-        self.status()
+    /// `host.toolsConfig`: what is given, once it is saved. `auto` reschedules (on: first run in 2
+    /// minutes unless a check ran within 6 h; off: nothing runs by itself); `restart_idle`: whether
+    /// an idle agent TeleFlock launched restarts onto a newer omp or TeleFlock bridge before it
+    /// takes its next message (`crate::restart::fresh`).
+    pub fn configure(&self, auto: Option<bool>, restart_idle: Option<bool>) -> Result<ToolUpdates, ApiError> {
+        let set = |s: &mut ToolUpdates| {
+            if let Some(auto) = auto {
+                s.auto = auto;
+                s.next_check_at = first_check(s, now_ms());
+            }
+            s.restart_idle = restart_idle.or(s.restart_idle);
+        };
+        {
+            let _one = self.0.saving.lock().unwrap_or_else(|p| p.into_inner());
+            let mut next = self.status();
+            set(&mut next);
+            self.write(next)?;
+            self.0.status.send_modify(set);
+        }
+        if auto.is_some() {
+            self.0.reschedule.notify_one();
+        }
+        info!(?auto, ?restart_idle, "tool settings changed");
+        Ok(self.status())
     }
 
     /// Whether idle agents restart onto a newer omp when they are messaged (default on).
@@ -385,19 +383,21 @@ impl Tools {
         }
     }
 
+    /// Writes down what a check or an update found.
     fn persist(&self) {
         let _one = self.0.saving.lock().unwrap_or_else(|p| p.into_inner());
-        let mut s = self.status();
+        if let Err(e) = self.write(self.status()) {
+            warn!("tools status: {}", e.message);
+        }
+    }
+
+    fn write(&self, mut s: ToolUpdates) -> Result<(), ApiError> {
         s.omp.updating = false;
         s.herdr.updating = false;
-        match serde_json::to_vec_pretty(&s) {
-            Ok(bytes) => {
-                if let Err(e) = crate::paths::write_atomic(&self.0.file, &bytes) {
-                    warn!(file = %self.0.file.display(), "save tools status: {e}");
-                }
-            }
-            Err(e) => warn!("encode tools status: {e}"),
-        }
+        serde_json::to_vec_pretty(&s)
+            .map_err(std::io::Error::other)
+            .and_then(|b| crate::paths::write_atomic(&self.0.file, &b))
+            .map_err(|e| ApiError::new("io_error", format!("write {}: {e}", self.0.file.display())))
     }
 }
 
@@ -1412,11 +1412,20 @@ printf '{"version":"%s","protocol":22,"endpoint_generation":%s}' "$(cat "$d/herd
         assert_eq!(lab.calls().iter().filter(|c| *c == "omp update --check").count(), 1, "{:?}", lab.calls());
 
         assert!(tools.status().next_check_at.is_some());
-        let s = tools.set_auto(false);
+        let s = tools.configure(Some(false), None).unwrap();
         assert!(!s.auto && s.next_check_at.is_none());
         let reloaded = lab.tools().status();
         assert!(!reloaded.auto && reloaded.next_check_at.is_none());
-        assert!(tools.set_auto(true).next_check_at.is_some());
+        assert!(tools.configure(Some(true), None).unwrap().next_check_at.is_some());
+    }
+
+    /// A disk that takes no writes (here: the folder is missing).
+    #[test]
+    fn a_setting_that_cant_be_saved_stays_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = Tools::with_bins(dir.path().join("gone").join("tools.json"), true, dir.path().join("tools.lock"), Box::new(Bins::default));
+        assert_eq!(tools.configure(Some(false), Some(false)).unwrap_err().code, "io_error");
+        assert!(tools.status().auto && tools.restarts_idle());
     }
 
     #[cfg(unix)]
@@ -1426,7 +1435,7 @@ printf '{"version":"%s","protocol":22,"endpoint_generation":%s}' "$(cat "$d/herd
         // No tools.json: a lab-home daemon starts with auto off; a saved choice wins.
         let manual = lab.tools_with(false).status();
         assert!(!manual.auto && manual.next_check_at.is_none());
-        lab.tools().set_auto(true);
+        lab.tools().configure(Some(true), None).unwrap();
         assert!(lab.tools_with(false).status().auto);
 
         // Another daemon holds the user-wide install lock: checks run, installs wait for it.
@@ -1497,7 +1506,7 @@ printf '{"version":"%s","protocol":22,"endpoint_generation":%s}' "$(cat "$d/herd
 
         // Auto off: a due time is ignored.
         lab.set("omp.latest", "18.13.0");
-        tools.set_auto(false);
+        tools.configure(Some(false), None).unwrap();
         tools.0.status.send_modify(|s| s.next_check_at = Some(now_ms()));
         tools.0.reschedule.notify_one();
         tokio::time::sleep(Duration::from_millis(500)).await;

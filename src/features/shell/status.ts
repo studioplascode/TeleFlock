@@ -1,5 +1,6 @@
 import type { ActivityTier, Status } from "@/design";
-import type { Agent, Column, ConnPhase, ConnStatus } from "@/core/gen";
+import type { AgentView } from "@/core";
+import type { Column, ConnPhase, ConnStatus } from "@/core/gen";
 
 /** Board column → design status (orb/pill colour). */
 export const COLUMN_STATUS: Record<Column, Status> = {
@@ -119,10 +120,9 @@ export function connSummary(status: ConnStatus | undefined): string {
   return reason ? `${PHASE_LABEL.error} · ${reason}` : phaseLabel(status);
 }
 
-/** Breath speed for an agent orb from its liveness (cheap, state-derived; no pulse subscription). */
-export function agentTier(agent: Agent): ActivityTier {
-  if (agent.column !== "running") return "calm";
-  const tps = agent.live.tps ?? 0;
+/** Breath speed for an agent orb from its liveness and its beat's `tps` (cheap, state-derived; no pulse subscription). */
+export function agentTier(agent: AgentView | undefined, tps = 0): ActivityTier {
+  if (agent?.column !== "running") return "calm";
   if (tps > 45) return "frantic";
   if (tps > 15 || agent.live.streaming) return "busy";
   if (agent.live.tool || agent.live.thinking) return "steady";

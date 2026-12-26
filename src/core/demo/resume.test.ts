@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { requestPhase } from "@/features/session/resume/requestWords";
-import { f5Offer } from "@/features/session/resume/words";
+import { f5Offer, stallsAt } from "@/features/session/resume/words";
 import type { AutoResumeConfig, RetryResult, SessionSnapshot } from "../gen";
 import { agentKey } from "../keys";
 import { reduceEvents } from "../store/reduce";
@@ -73,31 +73,34 @@ describe("demo resume", () => {
   test("requests in flight: one thinks unseen, one went silent until F5, one is refused and tried again", async () => {
     const r = rig();
     const agent = (id: string) => r.state.agents[key(id)];
+    const heardAt = (id: string) => r.state.beats[key(id)]?.lastEventAt;
+    const offer = (id: string) => f5Offer(agent(id), heardAt(id), r.clock.now());
     const request = (id: string) => agent(id)?.omp?.request;
     const phases = new Set<string>();
     const frames = request("interleave")?.frames ?? 0;
     const silent = { ...request("coldstart") };
-    expect(f5Offer(agent("coldstart"), r.clock.now())).toBe("restart");
+    expect(offer("coldstart")).toBe("restart");
     for (let s = 0; s < 60; s++) {
       r.clock.advance(1000);
       const now = r.clock.now();
       const refused = request("postmortem");
       if (refused) phases.add(requestPhase(refused, now).kind);
-      expect(f5Offer(agent("postmortem"), now)).toBeNull();
-      expect(f5Offer(agent("interleave"), now)).toBeNull();
-      expect(now - (agent("interleave")?.live.lastEventAt ?? 0)).toBeLessThan(5000);
+      expect(offer("postmortem")).toBeNull();
+      expect(offer("interleave")).toBeNull();
+      expect(now - (heardAt("interleave") ?? 0)).toBeLessThan(5000);
     }
     expect([...phases].sort()).toEqual(["answered", "receiving", "retrying", "sent"]);
     expect(request("interleave")?.frames).toBeGreaterThan(frames + 30);
     expect(request("coldstart")).toMatchObject({ frames: silent.frames, lastFrameAt: silent.lastFrameAt });
-    expect(request("coldstart")?.pings).toBeGreaterThan(silent.pings ?? 0);
+    // Its pings stopped too: the session warns.
+    expect(stallsAt(agent("coldstart"), heardAt("coldstart"))).toBeLessThan(r.clock.now());
 
     expect(await r.call<RetryResult>("agent.retry", { agentId: "coldstart" })).toEqual({ started: true, via: "request" });
     expect(request("coldstart")?.restarting).toBe(true);
     expect(await r.call<RetryResult>("agent.retry", { agentId: "coldstart" })).toEqual({ started: false, via: "request" });
     r.clock.advance(2000);
     expect(request("coldstart")?.startedAt).toBeGreaterThan(silent.startedAt ?? 0);
-    expect(f5Offer(agent("coldstart"), r.clock.now())).toBeNull();
+    expect(offer("coldstart")).toBeNull();
     r.clock.advance(20_000);
     expect(agent("coldstart")).toMatchObject({ column: "review" });
     expect(agent("coldstart")?.omp?.request).toBeUndefined();

@@ -2,7 +2,8 @@ import { useMemo } from "react";
 import { markNotificationsRead, useCore, useNotifications } from "@/core";
 import type { PrFeedbackAside, PrFeedbackItem, PrFeedbackPull } from "@/core/gen";
 import { hostCall } from "@/features/session/api";
-import { PR_FEEDBACK_REQUEST } from "./model";
+import { confirmAction } from "@/features/workspace/shared/overlays";
+import { PR_FEEDBACK_REQUEST, untrustedConfirm } from "./model";
 
 const NO_ITEMS: PrFeedbackItem[] = [];
 const NO_PULLS: PrFeedbackPull[] = [];
@@ -28,6 +29,12 @@ function settleNotices(hostId: string, agentId: string): void {
     .items.filter((n) => n.hostId === hostId && n.agentId === agentId && !n.read && n.requestId?.startsWith(PR_FEEDBACK_REQUEST))
     .map((n) => n.id);
   markNotificationsRead(hostId, ids);
+}
+
+/** Asks before comments that need the user's check go to the agent (`untrustedConfirm`); true when they may. */
+export async function maySend(items: readonly PrFeedbackItem[], agentName: string): Promise<boolean> {
+  const ask = untrustedConfirm(items, agentName);
+  return !ask || confirmAction({ ...ask, confirmLabel: "Send" });
 }
 
 /**

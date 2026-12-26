@@ -2,7 +2,7 @@ import { AlertTriangle, PencilLine } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { create } from "zustand";
 import { useDraft } from "@/core";
-import { Button, Input, Spinner } from "@/design";
+import { Button, Input, Spinner, useIsMobile } from "@/design";
 import { AiMark, SuggestButton } from "./ai";
 import { ResponsiveDialog } from "./ResponsiveDialog";
 
@@ -137,6 +137,7 @@ function PromptOverlay({ req }: { req: PromptRequest }) {
   const typed = useRef(draft !== req.initial);
   const [prefilling, setPrefilling] = useState(!!req.prefill && !typed.current);
   const { prefill } = req;
+  const mobile = useIsMobile();
   useEffect(() => {
     if (!prefill || typed.current) return;
     let live = true;
@@ -200,7 +201,7 @@ function PromptOverlay({ req }: { req: PromptRequest }) {
         </div>
         <Input
           id="ops-prompt"
-          autoFocus
+          autoFocus={!mobile}
           value={value}
           invalid={touched && !!error}
           trailing={aiValue !== null ? <AiMark /> : prefilling && !typed.current ? <Spinner size={14} label="Naming…" /> : undefined}

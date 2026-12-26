@@ -455,7 +455,11 @@ impl MainScan {
         }
         let Some(persist) = PERSIST.get() else { return };
         let cursor = Cursor { offset: at, id: self.id, at: now_ms() };
-        persist.update(|d| d.model_access_scans.insert(session_id.to_owned(), cursor));
+        // Lost in a crash, it costs reading a few lines again.
+        persist.update_lazily(|d| {
+            d.model_access_scans.insert(session_id.to_owned(), cursor);
+            true
+        });
         (self.saved, self.saved_at) = (at, Instant::now());
     }
 }

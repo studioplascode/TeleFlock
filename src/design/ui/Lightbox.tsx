@@ -2,6 +2,7 @@ import * as RadixDialog from "@radix-ui/react-dialog";
 import { ChevronLeft, ChevronRight, Maximize, X, ZoomIn, ZoomOut } from "lucide-react";
 import { type ButtonHTMLAttributes, type MouseEvent, type PointerEvent, type Ref, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { cn } from "../lib/cn";
+import { useDialogFocus } from "../lib/focus";
 import { useIsMobile } from "../lib/hooks";
 import { clampPan, clampScale, fitView, isZoomed, pinchView, type Point, type Size, toggleZoom, type View, wheelFactor, zoomBy, zoomLimits, type ZoomLimits, zoomTo } from "../lib/zoom";
 import { IconButton } from "./Button";
@@ -54,32 +55,18 @@ export function Lightbox({ images, index, onIndexChange }: LightboxProps) {
     const next = i + delta;
     if (next >= 0 && next < images.length) onIndexChange(next);
   };
-  const opener = useRef<HTMLElement | null>(null);
+  const open = index != null && images.length > 0;
+  const focus = useDialogFocus(open);
   return (
     <RadixDialog.Root
-      open={index != null && images.length > 0}
+      open={open}
       onOpenChange={(open) => {
         if (!open) onIndexChange(null);
       }}
     >
       <RadixDialog.Portal>
         <RadixDialog.Overlay className="tf-fade fixed inset-0 z-modal bg-[rgb(5_5_9/0.9)] backdrop-blur-xl" />
-        <RadixDialog.Content
-          aria-describedby={undefined}
-          className="tf-fade fixed inset-0 z-modal overflow-hidden outline-none"
-          onOpenAutoFocus={(e) => {
-            // Keys work from the start without a focus ring on the first toolbar button.
-            e.preventDefault();
-            opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-            if (e.currentTarget instanceof HTMLElement) e.currentTarget.focus();
-          }}
-          onCloseAutoFocus={(e) => {
-            // Controlled (no Radix Trigger): Radix would drop focus on <body>; hand it back to the thumbnail.
-            e.preventDefault();
-            opener.current?.focus({ preventScroll: true });
-            opener.current = null;
-          }}
-        >
+        <RadixDialog.Content {...focus} data-viewer="" aria-describedby={undefined} className="tf-fade fixed inset-0 z-modal overflow-hidden outline-none">
           <RadixDialog.Title className="sr-only">{image?.alt || "Image"}</RadixDialog.Title>
           {image && <Frame key={i} image={image} index={i} count={images.length} go={go} close={() => onIndexChange(null)} />}
         </RadixDialog.Content>

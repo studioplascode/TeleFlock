@@ -119,8 +119,6 @@ fn session_sizes() {
     assert_eq!(codes(&facts::session_issues("x", Some("f"), &Ok(huge))), [("tooLarge", MoveIssueLevel::Blocker)]);
     let gone = facts::session_stats(&td.path().join("nope.jsonl"));
     assert_eq!(codes(&facts::session_issues("x", Some("f"), &gone)), [("noSession", MoveIssueLevel::Blocker)]);
-    assert_eq!(facts::bytes(1536), "1.5 KB");
-    assert_eq!(facts::bytes(300 << 20), "300 MB");
 }
 
 #[test]

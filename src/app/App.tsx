@@ -1,5 +1,6 @@
+import { KeyRound } from "lucide-react";
 import { Suspense, useEffect } from "react";
-import { AmbientGlow, DesignProvider, LogoMark, Shimmer, Spinner, TitleBar, useIsMobile, useMotionPreference } from "@/design";
+import { AmbientGlow, DesignProvider, EmptyState, LogoMark, Shimmer, Spinner, TitleBar, useIsMobile, useMotionPreference } from "@/design";
 import { useHosts, useRoute, useSettings, useUi } from "@/core";
 import { QuickCaptureBridge } from "@/features/capture/QuickCaptureBridge";
 import { NewAgentDialog } from "@/features/workspace/NewAgentDialog";
@@ -78,6 +79,17 @@ function useMotionSettingSync(): void {
 }
 
 function Splash() {
+  const needsToken = useUi((s) => s.needsToken);
+  if (needsToken) {
+    return (
+      <EmptyState
+        className="h-full"
+        icon={<KeyRound />}
+        title="This address lacks its token"
+        description="Open the address tf-devserver printed when it started, the one with ?token= in it. Unless it was given a token of its own, each start has a new one."
+      />
+    );
+  }
   return (
     <div className="grid h-full place-items-center">
       <div className="flex flex-col items-center gap-4">

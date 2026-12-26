@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Prints the token of a lab's tf-devserver, made at its first use: random, in a file only this user
+# reads, which tf-devserver takes as --token-file. (Every account of this machine reaches a loopback
+# port and reads command lines; whoever has the token has the lab's shells.)
+#
+# Usage: scripts/lab/token <file>
+set -euo pipefail
+
+[ $# -eq 1 ] || { sed -n '2,6p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 64; }
+umask 077
+[ -s "$1" ] || od -An -N32 -v -tx1 /dev/urandom | tr -d ' \n' >"$1"
+cat "$1"

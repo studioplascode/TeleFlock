@@ -382,7 +382,10 @@ async fn arrived(ctx: &Ctx, p: &PromptParams, handed: &Handed) -> Result<bool, A
             (_, None) => (true, LOST_AFTER),
             (_, Some(s)) => match s.link().0 {
                 LinkState::Live if !s.is_loading() => (true, LANDED_WITHIN),
-                LinkState::Live | LinkState::Connecting => (true, LOST_AFTER),
+                LinkState::Live | LinkState::Connecting => {
+                    s.awaited();
+                    (true, LOST_AFTER)
+                }
                 _ => (false, UNSEEN_FOR),
             },
         };

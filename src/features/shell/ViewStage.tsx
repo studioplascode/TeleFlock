@@ -4,6 +4,7 @@ import { Component, type ErrorInfo, type ReactNode, Suspense, useEffect, useStat
 import { Button, LogoMark, spring, tween } from "@/design";
 import { navigate, parentRoute, type Route, useRoute } from "@/core";
 import { isFullBleed, prefetchViews, RouteView, routeKey } from "@/app/routes";
+import { PageScroll } from "./PageScroll";
 import { PullToRefresh } from "./PullToRefresh";
 
 /** Bottom-nav tabs, in order (direction of the slide between them). */
@@ -128,10 +129,11 @@ export function ViewStage({ mobile }: { mobile: boolean }) {
           {full ? (
             <div className="min-h-0 flex-1">{view}</div>
           ) : mobile ? (
-            <PullToRefresh className="min-h-0 flex-1">{view}</PullToRefresh>
+            <PullToRefresh page={key} className="min-h-0 flex-1">
+              {view}
+            </PullToRefresh>
           ) : (
-            // stable gutter: a page that scrolls sits exactly where one that doesn't would (no sideways jump between them)
-            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">{view}</div>
+            <PageScroll page={key}>{view}</PageScroll>
           )}
         </motion.div>
       </AnimatePresence>

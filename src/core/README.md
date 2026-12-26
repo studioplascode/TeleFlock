@@ -16,7 +16,7 @@ browser also starts it.
 | Backend | Chosen when |
 |---|---|
 | `tauri` | inside the Tauri webview (`window.__TAURI_INTERNALS__`) — `core_call` / `core_term_input` / `core_events(Channel)` |
-| `ws` | `?core=ws://127.0.0.1:7420/ws`, `VITE_TF_CORE`, or a production build served over http(s) (same-origin `/ws`, i.e. tf-devserver). Production builds ignore a cross-origin `?core=`. The devserver token comes from `<meta name="tf-token">` (injected by tf-devserver for loopback or token-bearing page loads) or the page's `?token=` (keep it in the URL for remote access) and is sent as `/ws?token=…`; a token already in the `?core=` URL is kept when the page has none. `vite dev` against a devserver needs `tf-devserver --allow-origin http://localhost:<port>`. Unreachable same-origin devserver → demo |
+| `ws` | `?core=ws://127.0.0.1:7420/ws`, `VITE_TF_CORE`, or a production build served over http(s) (same-origin `/ws`, i.e. tf-devserver). Production builds ignore a cross-origin `?core=`. The devserver token is the page's `?token=` (open the address tf-devserver printed at its start), which moves to the tab's `sessionStorage` for the socket it is for (`transport/devToken.ts`), and is sent as `/ws?token=…`; a token already in the `?core=` URL is kept when the page has none. Refused or missing: the page says so. `vite dev` against a devserver needs `tf-devserver --allow-origin http://localhost:<port>`. Unreachable same-origin devserver → demo |
 | `demo` | `?demo` (or `?demo=empty` for zero profiles / onboarding), or the fallback (e.g. `vite dev`). `?demo&long=2000` seeds `forge::pool` with N extra history rows cycling every item kind and ToolView type (long-transcript perf testing; pages via `session.history`). `?demo&lag=900`: `session.open` / `session.history` answer after N ms, and a session opened before shows the rows it held at its close first, as a device's session cache does (`demo/host.ts`) |
 
 Host profiles with `kind: "demo"` always route to the in-process demo engine, even with a real
@@ -64,11 +64,12 @@ transcript rows keep identity, so selectors re-render only what changed.
 |---|---|
 | `useHosts(sel?)` / `.getState()` | `{ profiles, status, filter, setFilter(id), loaded }` (filter persisted; `"all"`) |
 | `useHostIds()` | host ids in profile order |
-| `useHostState(hostId)` | `HostState \| undefined` (cached snapshot when offline) |
+| `useHostState(hostId)` | `HeldHostState \| undefined`: the host's state, its agents without their beats (cached snapshot when offline) |
 | `useHostStale(hostId)` | `true` when showing a cached snapshot (status ≠ online) |
-| `useHostStates()` | `Record<hostId, HostState>` (stable between changes) |
+| `useHostStates()` | `Record<hostId, HeldHostState>` (stable between changes) |
 | `useWorkspaces(hostId)` | `Workspace[]` |
-| `useAgent(key)` | `AgentView \| undefined` (`Agent & { hostId, key }`) |
+| `useAgent(key)` | `AgentView \| undefined` (the `Agent` with `hostId` and `key`, without its beat) |
+| `useLastEventAt(key)` / `useTps(key)` / `useTpsSplit(key)` | the agent's beat (`AgentBeat`: `lastEventAt`, to the second; output rate, per spender), which moves several times a second while it works: for a component of its own |
 | `useAgentKeys(filter?)` / `useColumnKeys(column, filter?)` | ordered keys. Filter `{ column?, hostId? ("all" ok), workspaceId?, repo?, kind?, q? }`. Order: needs → oldest request first; running → longest running first; review/done → newest first; no column → host, workspace, name |
 | `useInbox()` | Needs-you keys across hosts, oldest first |
 | `useSession(key)` | `{ status, meta?, itemIds, ui?, hasMore, error?, endedReason? }` — `ui` is `UiRequest \| null` once loaded |
@@ -84,7 +85,7 @@ transcript rows keep identity, so selectors re-render only what changed.
 | `useBackend()` | current backend |
 | `useCore(selector, equal?)` | raw `CoreState` access for aggregates (pass `shallow` for derived arrays/objects) |
 
-Non-reactive: `getAgentViews()`, `getWorkspacesSnapshot()`, `selectAgentKeys(state, filter)`.
+Non-reactive: `getAgentViews()`, `getBeat(key)`, `getWorkspacesSnapshot()`, `selectAgentKeys(state, filter)`.
 
 Sessions are ref-counted:
 
@@ -108,12 +109,17 @@ belongs to (host, agent key, repo, request id, edited item id or `"new"`).
 const [text, setText, clear] = useDraft(draftKey("review.commit", hostId, cwd));      // useState("") drop-in
 const [title, setTitle] = useDraft(draftKey("dialog.rename", agentKey), meta.title);  // prefilled field
 const [form, setForm, clearForm] = useDraftState(draftKey("hosts.edit", id ?? "new"), profile); // JSON object
+const { form, changed, patch, clear } = useFormDraft(draftKey("automation.editor", hostId, id ?? "new"), saved); // a form over saved values: only the changed fields are kept, the others follow what is saved
 drafts.get(key, initial?) / drafts.set(key, value, initial?) / drafts.clear(key) / drafts.clearWhere(pred)
 const [images, setImages, clearImages] = useDraftImages(key);                         // composer attachments; setImages(cur => …) edits
 ```
 
 - A value equal to the field's default (`initial`, `""` by default) deletes the entry; clear form
-  drafts only after a successful submit (cancel/close keeps them). Filters are never auto-cleared.
+  drafts only after a successful submit (cancel/close keeps them; a form that opens on one says so and
+  offers to start over, `features/workspace/shared/KeptNote.tsx`).
+- No drafts: the filter over a list (plain state: it goes with what it was for, and never hides anything
+  after a restart), and what may be a secret (in memory at most; `features/mcp/editorDraft.ts` keeps the
+  rest of a form that holds one).
 - Text: zustand `persist` to localStorage `tf.drafts` with an IndexedDB copy (`mirrored.ts`
   `mirroredItem`: each write stores both under the next revision, the newer wins at start, so a
   kill that cost localStorage its last writes (Chromium commits it 1–5 s or minutes late) loses
@@ -270,7 +276,7 @@ Deterministic seed, time-based progression (`DemoClock`; `ManualClock` in tests)
 
 - **forge** (online): repos teleflock, api-gateway, marketing-site, infra. Agents (ids = names):
   `kanban`, `pool`, `ci` running · `push` (select ask) and `limits` (bash approval) need you ·
-  `reconnect`, `hero` in review · `docs`, `flaky` (omp, `notShared` → `agent.connect`), `deps`
+  `reconnect`, `hero`, `rss` (its pull request #34 is green: first in the board's Next up) in review · `docs`, `flaky` (omp, `notShared` → `agent.connect`), `deps`
   (caps read-only) done · `copy` (kind `claude`, herdr-only, flips working/done) · `scratch` (fresh: idle, `turns: 0`, title "", `~/scratch` not a repo; the director leaves it alone) · chats `lisbon` (review) and `postcodes` (done, parked) in the `Chats` workspace (below).
 - Streaming ≈ 40 tok/s with thinking, tools with live output/elapsed, diffs, todos, subagents
   (pool's task), cost/usage ticking, health jitter every 2 s, pulses at 10 Hz, patches at 5 Hz.
@@ -288,6 +294,9 @@ Deterministic seed, time-based progression (`DemoClock`; `ManualClock` in tests)
   nothing else for minutes (`demo/resume.ts` `WAITING`): `interleave` thinks unseen, its events coming in; `coldstart`
   got its last event 44 s before the demo opened, only pings since (the stall strip; Restart request goes on with the
   turn); `postmortem` is refused (529), waits, is tried again, answered and cut off, until the tenth try goes through.
+- What else forge measures (`demo/vitals.ts`, on a random stream of its own): a second disk `/data` (91 % of 2 TB, fine),
+  swap, disk wait, traffic with an install or image coming down now and then, the CPU's temperature. studio-pc sends none
+  of it (an older tf-hostd). `bun test src/core/demo/vitals.test.ts`.
 - Each live agent's share of the host (`HostHealth.agents`, `demo/agentLoads.ts`, on a random stream of its own): idle
   agents near zero (a few hundred MB), a working agent's own process a tenth of a core, a bash tool running tests or a
   build (`bun test`, `go test`, …) 5–8 cores and about 2 GB more, gliding there between health ticks (up fast, down
@@ -297,6 +306,9 @@ Deterministic seed, time-based progression (`DemoClock`; `ManualClock` in tests)
   arrives 40 s after the Needs-you lane empties (rotating planReview → editor → approval →
   select → confirm), unanswered questions get answered from “Pixel 9” after 4 min, review > 3
   archives the oldest.
+- `?demo&next=empty`: forge's agents in Review start in Done, but for those that resume by themselves, so the board's Next
+  up is empty until the first one finishes. A one-time automation ("Release notes draft") is always due in 70 to 75
+  minutes, within the card's next two hours.
 - `?demo&hosts=one`: forge alone (studio-pc isn't added), so the phone Flock's host chip shows one host's name and
   latency; `?demo&hosts=connecting`: forge alone, held in `connecting` from the start with its snapshot shown stale
   (`lastOnlineAt` a minute back; `hosts.connect` leaves it there). `demo/engine.ts` `DemoHostsKnob`.
@@ -342,8 +354,10 @@ with four: `kanban` (Running), `push` (Needs you, the sunset card), `reconnect` 
 ## Saved app settings in the demo (`demo/clientSettings.ts`)
 
 forge keeps app settings (`HostInfo.clientSettings`, `host.clientSettings*`; merged, dated, refused and forgotten as on a host) and has
-some already: a "Work laptop"'s for computers, a "Pixel 9"'s for phones, so turning on Settings → Sync asks which to use. They outlast a
-reload (localStorage `tf.demo.clientSettings`; remove it to begin again). An Android user agent is a phone. studio-pc plays a tf-hostd
+some already: a "Work laptop"'s for computers, a "Pixel 9"'s for phones, so turning on that part in Settings → Sync asks which to use, and
+what the two share (three words, a template), which a page nobody has decided about joins by itself, with its toast. They outlast a
+reload (localStorage `tf.demo.clientSettings`, and `tf.demo.settingsSync` for this page's side; remove both to begin again). An Android
+user agent is a phone. `?demo&sync=old`: forge plays a tf-hostd 0.10.2, which can't keep what all devices share. studio-pc plays one
 before 0.10.2: none, `unknown_method`. The engine's tests run on this same host (`bun test src/features/settings/sync`).
 
 ## Chat tasks in the demo (`demo/chats.ts`)

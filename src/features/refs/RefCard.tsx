@@ -1,5 +1,5 @@
 import { Bot, CircleCheck, CircleDot, CircleSlash, ExternalLink, GitBranch, GitMerge, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft, MessageSquare } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { openLink, useCore } from "@/core";
 import { forgeWords } from "@/core/forge";
 import type { ChecksSummary, ForgeItem, ForgeRepoRef, ForgeReview } from "@/core/gen";
@@ -96,14 +96,22 @@ export function RefCard({ scope, id }: { scope: RefScope; id: string }) {
   const item = useForgeRef(scope, id);
   const repo = useScopeRepo(scope);
   const now = useNow(30_000);
-  useEffect(() => readDetail(scope, id), [scope, id]);
+  const [reading, setReading] = useState(true);
+  useEffect(() => {
+    let alive = true;
+    void readDetail(scope, id).then(() => alive && setReading(false));
+    return () => {
+      alive = false;
+    };
+  }, [scope, id]);
   if (!item) {
     return <p className="p-3 text-xs text-mute">{item === null ? `${id} names nothing in ${repo?.name ?? "this repository"} any more.` : `Reading ${id}…`}</p>;
   }
-  return <ItemCard item={item} repo={repo} now={now} />;
+  return <ItemCard item={item} repo={repo} reading={reading && !item.detailed} now={now} />;
 }
 
-function ItemCard({ item, repo, now }: { item: ForgeItem; repo: ForgeRepoRef | undefined; now: number }) {
+/** `reading`: `item` is a plain answer (a picker's row), the rest of what the card shows is on its way. */
+function ItemCard({ item, repo, reading, now }: { item: ForgeItem; repo: ForgeRepoRef | undefined; reading: boolean; now: number }) {
   const look = stateLook(item);
   const words = forgeWords(repo?.forge);
   const owner = useBranchOwner(item, repo);
@@ -144,7 +152,11 @@ function ItemCard({ item, repo, now }: { item: ForgeItem; repo: ForgeRepoRef | u
         </div>
       )}
       {item.assignees.length > 0 && <p className="truncate text-2xs text-mute">Assigned to {item.assignees.map((a) => `@${a}`).join(", ")}</p>}
-      {item.excerpt && <p className="line-clamp-3 text-[12px] leading-relaxed text-ink-2">{item.excerpt}</p>}
+      {item.excerpt ? (
+        <p className="line-clamp-3 text-[12px] leading-relaxed text-ink-2">{item.excerpt}</p>
+      ) : (
+        reading && !pull && <p className="text-[12px] leading-relaxed text-mute-2">Reading the description…</p>
+      )}
       {pull && (
         <div className="flex flex-col gap-1 rounded-md bg-ink/[0.04] px-2 py-1.5 text-2xs shadow-hairline">
           {item.headRef && (
@@ -161,7 +173,7 @@ function ItemCard({ item, repo, now }: { item: ForgeItem; repo: ForgeRepoRef | u
               {review && <span className={cn("font-semibold", review.className)}>{review.word}</span>}
             </span>
           )}
-          {!item.detailed && <span className="text-mute-2">Reading checks and review…</span>}
+          {reading && <span className="text-mute-2">Reading checks and review…</span>}
           {owner && (
             <button
               type="button"

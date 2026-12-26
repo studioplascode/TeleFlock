@@ -2,7 +2,7 @@ const whole = new Intl.NumberFormat("en-US", { notation: "compact", maximumFract
 const tenth = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
 
 /** A token count the way omp prints a window: "272K", "9.6K", "1M"; never "376.24K". */
-function formatTokens(n: number): string {
+export function formatTokens(n: number): string {
   return (n < 10_000 ? tenth : whole).format(n);
 }
 

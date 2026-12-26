@@ -106,6 +106,13 @@ describe("what taking a message back does (planUndo)", () => {
 		const two = working();
 		two.steer("also run the tests");
 		expect(plan(two, two.steer("wrong agent")).goesOn).toBe(true);
+		// A message sent on from a side answer: omp doesn't note on it that it steered.
+		const fromBtw = { type: "custom_message", customType: "btw-inject", attribution: "user", display: true, content: "Also fix the logout." };
+		for (const mid of [true, false]) {
+			const t = working();
+			if (!mid) t.reply("Built.");
+			expect(plan(t, Date.parse(t.add(fromBtw).timestamp!)).goesOn).toBe(mid);
+		}
 	});
 
 	test("only the newest message the user sent, while it is part of the conversation", () => {

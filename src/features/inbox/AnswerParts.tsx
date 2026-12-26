@@ -47,10 +47,10 @@ const DARK = {
 };
 
 const SUNSET = {
-  primary: "shadow-[inset_0_0_0_1px_rgb(255_255_255/0.45)]",
-  recommended: "shadow-[inset_0_0_0_2px_rgb(255_255_255/0.88)]",
-  rec: "text-white",
-  badge: "bg-white/15 text-white",
+  primary: "shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_45%,transparent)]",
+  recommended: "shadow-[inset_0_0_0_2px_color-mix(in_srgb,var(--color-on-sun)_88%,transparent)]",
+  rec: "text-on-sun",
+  badge: "bg-white/10 text-on-sun",
   badgeOn: "bg-sun text-on-sun",
 };
 
@@ -68,9 +68,9 @@ const SKIN: Record<OptionSkin, SkinStyle> = {
     ...SUNSET,
     tile: "rounded-md px-3 py-1.5 gap-2",
     label: "text-xs font-bold",
-    desc: "text-[10.5px] font-medium text-white/75",
-    idle: "bg-[rgb(40_0_20/0.24)] text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.18)] hover:bg-[rgb(40_0_20/0.36)]",
-    danger: "bg-[rgb(40_0_20/0.42)] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.3)] hover:bg-[rgb(60_0_20/0.6)]",
+    desc: "text-[10.5px] font-medium text-on-sun/80",
+    idle: "bg-sun-well/24 text-on-sun shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_18%,transparent)] hover:bg-sun-well/36",
+    danger: "bg-sun-well/42 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_30%,transparent)] hover:bg-sun-well/60",
     on: "bg-white text-[#d21a5a] hover:bg-white",
   },
   sun: {
@@ -78,8 +78,8 @@ const SKIN: Record<OptionSkin, SkinStyle> = {
     tile: "rounded-lg px-3 py-2.5 gap-2.5",
     label: "text-[13.5px] font-extrabold",
     desc: "text-[11.5px] leading-[1.35] opacity-[0.88]",
-    idle: "bg-[rgb(45_0_22/0.22)] text-white shadow-[inset_0_0_0_1px_rgb(255_255_255/0.2)] hover:bg-[rgb(45_0_22/0.34)]",
-    danger: "bg-[rgb(45_0_22/0.4)] shadow-[inset_0_0_0_1px_rgb(255_255_255/0.28)] hover:bg-[rgb(45_0_22/0.52)]",
+    idle: "bg-sun-well/22 text-on-sun shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_20%,transparent)] hover:bg-sun-well/34",
+    danger: "bg-sun-well/40 shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-on-sun)_28%,transparent)] hover:bg-sun-well/52",
     on: "bg-white text-[#2a0b16] shadow-[0_12px_26px_-8px_rgb(80_0_30/0.55)] hover:bg-white",
   },
 };
@@ -192,11 +192,11 @@ export function OptionTile({ skin, option, number, multi = false, on = false, pe
   );
 }
 
-/** A quiet text button of an answer surface's last row (Skip, Skip question, Dismiss form); `pending`: its answer is on its way. */
-const quietButton = (sunset: boolean, pending = false) =>
+/** A quiet text button of an answer surface's last row (Skip, Skip question, Add a note, Dismiss form); `pending`: its answer is on its way. */
+export const quietButton = (sunset: boolean, pending = false) =>
   cn(
     "pressable focus-ring relative touch-hit-tight inline-flex items-center gap-1.5 rounded-full px-2.5 py-1.5 text-xs font-bold disabled:opacity-50",
-    sunset ? "text-white/85 hover:bg-black/20 hover:text-white" : "text-mute hover:bg-ink/5 hover:text-ink",
+    sunset ? "text-on-sun hover:bg-sun-well/25" : "text-mute hover:bg-ink/5 hover:text-ink",
     pending && "disabled:opacity-100",
   );
 
@@ -210,7 +210,7 @@ export function SkipButton({ onClick, disabled, pending = false, sunset = false,
   return (
     <button type="button" disabled={disabled} onClick={onClick} className={cn(quietButton(sunset, pending), className)}>
       <QuietIcon pending={pending} icon={X} />
-      Skip <span className="font-semibold opacity-70">(answer nothing)</span>
+      Skip <span className="font-medium">(answer nothing)</span>
     </button>
   );
 }
@@ -257,15 +257,16 @@ export function DismissFormDialog({ open, onOpenChange, answered, canSend, onSen
 }
 
 /**
- * An ask form's own buttons (bridge ≥ 2.9.0 `step`): Skip question (a card has its own), Send answers
- * so far (N), a declinable form's Decline, and Dismiss form, which asks first when it would throw
- * answers away ({@link DismissFormDialog}; with an older bridge too). Nothing for a lone question that
- * is no declinable form: its Skip is {@link SkipButton}. `onAnswer` gets the button (`by`); `pending`
- * is the one whose answer is on its way.
+ * An ask form's own buttons (bridge ≥ 2.9.0 `step`): Skip question (`ownSkip`: the session's deck has one
+ * under its card), Send answers so far (N), a declinable form's Decline, and Dismiss form, which asks
+ * first when it would throw answers away ({@link DismissFormDialog}; with an older bridge too). Nothing
+ * for a lone question that is no declinable form: its Skip is {@link SkipButton}. `onAnswer` gets the
+ * button (`by`); `pending` is the one whose answer is on its way.
  */
 export function FormActions({
   step,
   sunset = false,
+  ownSkip = false,
   disabled = false,
   pending,
   onAnswer,
@@ -273,6 +274,7 @@ export function FormActions({
 }: {
   step: AskStep | undefined;
   sunset?: boolean;
+  ownSkip?: boolean;
   disabled?: boolean;
   pending?: string;
   onAnswer(by: string, label: string, answer: Partial<Answer>): void;
@@ -286,14 +288,14 @@ export function FormActions({
   const quiet = (by: string) => quietButton(sunset, pending === by);
   return (
     <div className={cn("flex flex-wrap items-center gap-1", className)}>
-      {c.skip && !c.card && (
-        <button type="button" disabled={disabled} onClick={() => onAnswer("skipQuestion", "Skipped", { skip: true })} className={quiet("skipQuestion")} title="Leave this question unanswered and go on">
+      {c.skip && !ownSkip && (
+        <button type="button" disabled={disabled} onClick={() => onAnswer("skipQuestion", "Skipped", { skip: true })} className={quiet("skipQuestion")} title={`Leave this ${c.card ? "card" : "question"} unanswered and go on`}>
           <QuietIcon pending={pending === "skipQuestion"} icon={SkipForward} />
-          Skip question
+          {c.card ? "Skip card" : "Skip question"}
         </button>
       )}
       {c.finish && (
-        <button type="button" disabled={disabled} onClick={send} className={cn(quiet("finish"), sunset ? "text-white" : "text-ink")} title="End the form now with the answers given">
+        <button type="button" disabled={disabled} onClick={send} className={cn(quiet("finish"), !sunset && "text-ink")} title="End the form now with the answers given">
           <QuietIcon pending={pending === "finish"} icon={Send} />
           Send answers so far ({c.answered})
         </button>

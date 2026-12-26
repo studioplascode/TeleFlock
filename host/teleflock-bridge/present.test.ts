@@ -365,6 +365,30 @@ describe("presentArtifact", () => {
 		expect(presentArtifact({ title: "Many", content: `<!doctype html>${six}` }, env).text).toContain(", and 2 more)");
 	});
 
+	test("a page that only asks is refused: its questions belong to the ask tool", () => {
+		const { env } = workspace();
+		const asking = { ...env, ask: true };
+		const question = (n: number, more = "") => `<fieldset><legend>${n}. Third web replica?</legend><p>One pod per node, less risk of a page waiting for CPU.</p>${more}
+<label><input type="radio" name="q${n}" value="yes" checked> Yes</label><label><input type="radio" name="q${n}" value="no"> No</label></fieldset>`;
+		const page = (body: string, head = "<style>body { font: 15px/1.5 system-ui; max-width: 860px }</style>") =>
+			`<!doctype html><html><head>${head}</head><body><h1>What needs your call</h1><table><tr><td>New Postgres connection</td><td>17 ms</td></tr></table><form name="calls">${body}<textarea name="note"></textarea><button>Send</button></form></body></html>`;
+		const bare = page(question(1) + question(2));
+		expect(() => presentArtifact({ title: "Calls", content: bare }, asking)).toThrow(/only asks. Questions go to the `ask` tool:/);
+		expect(() => presentArtifact({ title: "Calls", content: bare }, { ...env, agent: { kind: "sub", id: "Scout" } })).toThrow(/the agent that started you has: hand them to it/);
+		// Without the ask tool the page is the only way to ask.
+		expect(presentArtifact({ title: "Calls", content: bare }, env).text).toContain('The page has a form ("calls")');
+		// Something to see, much to read, or a long list to pick from: a page worth opening.
+		const worth = {
+			picture: page(question(1, '<svg viewBox="0 0 1 1"><rect width="1" height="1"/></svg>')),
+			drawn: page(question(1), `<style>${".mock .row { display: grid; gap: 4px }\n".repeat(80)}</style>`),
+			script: page(question(1), "<script>drawChart(document.body)</script>"),
+			explained: page(question(1, `<p>${"why it matters ".repeat(200)}</p>`)),
+			list: page(Array.from({ length: 24 }, (_, i) => `<label><input type="checkbox" name="fix" value="F${i}"> Finding ${i}</label>`).join("")),
+			report: "<!doctype html><p>No form at all.</p>",
+		};
+		for (const [title, content] of Object.entries(worth)) expect(presentArtifact({ title, content }, asking).text).toContain(`Presented "${title}"`);
+	});
+
 	test("who presented it is recorded with it: the main agent, a subagent by its id, or nothing when omp doesn't say", () => {
 		const { env } = workspace();
 		const main = presentArtifact({ title: "By main", content: "# m" }, { ...env, agent: { kind: "main", id: "Main" } }).details;
@@ -448,10 +472,10 @@ describe("registration", () => {
 		const tool = tools[0]!;
 		expect([tool.name, tool.label, tool.loadMode]).toEqual(["present", "Present", "essential"]);
 		expect(String(tool.description)).toContain("sandboxed without network access");
-		// forms: how to write one, what comes back, and that ask is the way to wait
+		// forms: what they are for, how to write one, what comes back
 		expect(String(tool.description)).toContain("<form>");
 		expect(String(tool.description)).toContain('"Form answer:"');
-		expect(String(tool.description)).toContain("use the ask tool instead");
+		expect(String(tool.description)).toContain("questions and decisions go to the `ask` tool");
 		// what comes back is data: IDs as values, never untrusted text; unchanged values are the page's text
 		expect(String(tool.description)).toContain("Use short IDs you chose as values");
 		expect(String(tool.description)).toContain("never text from a forge, a web page, a tool's output");

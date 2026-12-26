@@ -349,7 +349,7 @@ mod platform {
     }
 
     /// Every core's time so far, busy or idle, from `/proc/stat`'s `cpu` line (user nice system
-    /// idle iowait irq softirq steal; guest time is already in user and nice), as `ops::host`
+    /// idle iowait irq softirq steal; guest time is already in user and nice), as `ops::health`
     /// sums it for the host's CPU%.
     pub(super) fn total_ticks(stat: &str) -> Option<u64> {
         let line = stat.lines().next()?.strip_prefix("cpu ")?;

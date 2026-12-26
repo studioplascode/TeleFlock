@@ -11,21 +11,20 @@
 //!   unsubscribes once no other tab has it open, and a tab's terminals and the dictation
 //!   sessions it started end with it.
 //!
-//! Access control lives in [`access`]: allow-listed `Host` on every route, and a per-launch token
-//! plus same-origin `Origin` on `/ws`. The served `index.html` carries the token as
-//! `<meta name="tf-token">` for loopback requests (or when the page URL has the right `?token=`).
-//! No other site may frame the UI ([`no_framing`]).
+//! Access control lives in [`access`]: allow-listed `Host` on every route, and a token plus
+//! same-origin `Origin` on `/ws`. No answer holds the token: the page has it from its address, the
+//! one the start-up line prints. No other site may frame the UI or see that address
+//! ([`page_policy`]).
 
 pub mod access;
 
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade, rejection::WebSocketUpgradeRejection};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -242,8 +241,8 @@ impl Default for Keepalive {
     }
 }
 
-/// Builds the HTTP app: `/ws` plus optional static files with an `index.html` SPA fallback (the
-/// index gets the token meta injected). Every route enforces `access`'s Host allow-list.
+/// Builds the HTTP app: `/ws` plus optional static files with an `index.html` SPA fallback. Every
+/// route enforces `access`'s Host allow-list.
 pub fn router(engine: Engine, static_dir: Option<PathBuf>, access: Access, keepalive: Keepalive) -> Router {
     let access = Arc::new(access);
     let state = AppState {
@@ -260,21 +259,24 @@ pub fn router(engine: Engine, static_dir: Option<PathBuf>, access: Access, keepa
             .route("/index.html", get(index_html))
             .fallback_service(ServeDir::new(dir).append_index_html_on_directories(false).fallback(index));
     }
-    app.with_state(state).layer(middleware::from_fn_with_state(access, check_host)).layer(middleware::map_response(no_framing))
+    app.with_state(state).layer(middleware::from_fn_with_state(access, check_host)).layer(middleware::map_response(page_policy))
 }
 
 /// Every answer forbids framing the UI in another site's page (`frame-ancestors 'none'`, and
 /// `X-Frame-Options` for older browsers): a page that framed it would get what the app's own
-/// frames hear, such as a presented page's form messages (architecture §3.32 "Forms").
-async fn no_framing(mut res: Response) -> Response {
+/// frames hear, such as a presented page's form messages (architecture §3.32 "Forms"). And no
+/// request the page makes names its address (`Referrer-Policy`), which carries the token when it
+/// opens.
+async fn page_policy(mut res: Response) -> Response {
     let h = res.headers_mut();
     h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("frame-ancestors 'none'"));
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     res
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
-    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await
+    axum::serve(listener, app).await
 }
 
 /// Host allow-list for every route (DNS rebinding).
@@ -285,26 +287,16 @@ async fn check_host(State(access): State<Arc<Access>>, req: Request, next: Next)
     }
 }
 
-/// `index.html` (also for `/` and SPA routes), uncached. The token meta is injected when the
-/// request is a loopback client addressing a loopback name, or the page URL has the right
-/// `?token=`, so neither remote peers nor reverse-proxied clients can read the token from it.
-async fn index_html(State(st): State<AppState>, req: Request) -> Response {
+/// `index.html` (also for `/` and SPA routes), uncached.
+async fn index_html(State(st): State<AppState>) -> Response {
     let Some(dir) = &st.static_dir else { return StatusCode::NOT_FOUND.into_response() };
-    let html = match tokio::fs::read_to_string(dir.join("index.html")).await {
-        Ok(html) => html,
+    match tokio::fs::read_to_string(dir.join("index.html")).await {
+        Ok(html) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], html).into_response(),
         Err(e) => {
             log::warn!("{}: {e}", dir.join("index.html").display());
-            return (StatusCode::NOT_FOUND, "index.html not found (build the UI with `bun run build`)").into_response();
+            (StatusCode::NOT_FOUND, "index.html not found (build the UI with `bun run build`)").into_response()
         }
-    };
-    let loopback_peer = req.extensions().get::<ConnectInfo<SocketAddr>>().is_some_and(|c| c.0.ip().to_canonical().is_loopback());
-    let loopback_host = access::request_authority(req.headers(), req.uri()).is_some_and(Access::is_loopback_host);
-    let body = if (loopback_peer && loopback_host) || st.access.query_token_ok(req.uri().query()) {
-        access::inject_token_meta(&html, st.access.token())
-    } else {
-        html
-    };
-    ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], body).into_response()
+    }
 }
 
 /// `/ws`: authorized (Host, Origin, token) before the upgrade is accepted.
@@ -483,10 +475,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn no_site_may_frame_the_ui() {
-        let res = no_framing(StatusCode::OK.into_response()).await;
+    async fn no_site_may_frame_the_ui_or_see_its_address() {
+        let res = page_policy(StatusCode::OK.into_response()).await;
         assert_eq!(res.headers().get(header::CONTENT_SECURITY_POLICY).map(HeaderValue::as_bytes), Some(&b"frame-ancestors 'none'"[..]));
         assert_eq!(res.headers().get(header::X_FRAME_OPTIONS).map(HeaderValue::as_bytes), Some(&b"DENY"[..]));
+        assert_eq!(res.headers().get(header::REFERRER_POLICY).map(HeaderValue::as_bytes), Some(&b"no-referrer"[..]));
     }
 
     #[tokio::test]

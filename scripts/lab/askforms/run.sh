@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Ask forms lab (bridge 2.9.0): real omp with the working tree's bridge against the fake hostd
+# Ask forms lab (bridge 2.9.0, 2.13.0): real omp with the working tree's bridge against the fake hostd
 # (host/teleflock-bridge/probe.ts) and a mock Anthropic provider (mock.ts), omp's TUI in a lab-own tmux
 # server. The probe answers omp's ask forms as hostd would, and the mock logs the tool result each
 # form gave the model:
 #   form4   four questions, one skipped               → the other three and the hidden input
 #   finish  two answered, then "send answers so far"  → those two and the hidden input
 #   deck    a <booldeck> of three cards: Fix, Ignore, skip → n_plus_one true, stale_badge false
+#   notes   the deck, a note on each: Fix; skipped, then brought back and Ignored; the last not decided
+#           → the same answers, and the three notes as omp tells its own (omp ≥ 19.7)
 #   steer   two answered, then a message sent instead → omp's "Ask interrupted by message" with both
 # Evidence in the lab dir: probe.log (the dialogs, one line each), frames.jsonl (every frame), and
 # logs/mock.log (`result <kind>: …`); copied with a summary to target/shots/AskForms/lab/.
@@ -65,11 +67,20 @@ wait_dialog 10; say 'answer Ignore'
 wait_dialog 11; say 'skip'
 wait_result deck; wait_turns 3
 
+# notes: Fix with one, skip with one, back to that card (its note is there) and Ignore, then the answers so far with one on the last.
+say 'prompt {"text":"ASKF-NOTES please"}'
+wait_dialog 12; say 'note only on /orders'; say 'answer Fix'
+wait_dialog 13; say 'note ask ana first'; say 'skip'
+wait_dialog 14; say 'back'
+wait_dialog 15; say 'answer Ignore'
+wait_dialog 16; say 'note quarantined since May'; say 'finish'
+wait_result notes; wait_turns 4
+
 # steer: name and language, then a message instead of the rest.
 say 'prompt {"text":"ASKF-STEER please"}'
-wait_dialog 12; say 'answer beta'
-wait_dialog 13; say 'answer Rust'
-wait_dialog 14; say 'prompt {"text":"Never mind the rest, I will decide later.","delivery":"steer"}'
+wait_dialog 17; say 'answer beta'
+wait_dialog 18; say 'answer Rust'
+wait_dialog 19; say 'prompt {"text":"Never mind the rest, I will decide later.","delivery":"steer"}'
 wait_result steer || true
 sleep 2
 
@@ -86,6 +97,7 @@ check() { # <kind> <expected tool result text> (an interrupted ask is an error r
   check form4 'User answers: { "ticket": "T-9", "name": "teleflock", "areas": [ "docs" ], "note": "ship it" }'
   check finish 'User answers: { "ticket": "T-9", "name": "alpha", "lang": "rs" }'
   check deck 'User answers: { "n_plus_one": true, "stale_badge": false }'
+  check notes 'User answers: { "n_plus_one": true, "stale_badge": false } Option notes: - N+1 queries in /orders: Fix [n_plus_one=true] — only on /orders - Badge count lags after logout: Ignore [stale_badge=false] — ask ana first - The login test is flaky: Skip [flaky] — quarantined since May'
   check steer 'Ask interrupted by message. Answers the user gave before it: { "name": "beta", "lang": "rs" }'
 } | tee "$out/summary.txt"
 echo "lab $lab done; evidence: $out; omp logs: $root/home/.omp/logs"

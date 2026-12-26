@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { foldedPaneLabel, soleRow } from "./sidebarTree";
+import { sameName, soleRow } from "./sidebarTree";
 
 describe("soleRow", () => {
   test("exactly one row folds, whichever kind it is", () => {
@@ -15,16 +15,17 @@ describe("soleRow", () => {
   });
 });
 
-describe("foldedPaneLabel", () => {
-  test("a name the worktree already carries is not repeated", () => {
-    expect(foldedPaneLabel("feat/fix-login", "fix-login")).toBeUndefined();
-    expect(foldedPaneLabel("ci-main-prs-green", "CI-main-prs-green")).toBeUndefined();
+describe("sameName", () => {
+  test("the worktree is called like the pane, with or without its prefix", () => {
+    expect(sameName("feat/fix-login", "fix-login")).toBe(true);
+    expect(sameName("ci-main-prs-green", "CI-main-prs-green")).toBe(true);
+    expect(sameName("fanout/keyboard-shortcuts/careful", "keyboard-shortcuts-careful")).toBe(true);
   });
 
-  test("any other name stays, as the pane's own label", () => {
-    expect(foldedPaneLabel("main", "omp")).toBe("omp");
-    expect(foldedPaneLabel("feat/login", "login-agent")).toBe("login-agent");
-    expect(foldedPaneLabel("~", "bash")).toBe("bash");
-    expect(foldedPaneLabel("main", "  ")).toBeUndefined();
+  test("a name that only shares some words says something of its own", () => {
+    expect(sameName("main", "omp")).toBe(false);
+    expect(sameName("feat/login", "login-agent")).toBe(false);
+    expect(sameName("feat/android-push", "push")).toBe(false);
+    expect(sameName("~", "bash")).toBe(false);
   });
 });

@@ -23,12 +23,15 @@
 //! **Loaded** once, by the first scan or request after the daemon starts. A file of another
 //! version, or one that can't be read or parsed, is ignored: it is a cache, the scans learn it
 //! again (fields a version adds are optional, so an older file still loads). **Saved** in one
-//! atomic step (owner-only, `paths::write_atomic`) when a scan ended, at most every
+//! atomic step (owner-only, `paths::write_atomic`) when a scan ended that learned something
+//! ([`print`]; when things were last confirmed and the report alone are not worth megabytes) or
+//! once [`READ_WORTH`] of session files were read since the last save, at most every
 //! [`SAVE_EVERY`]: the first time at once, later by a timer. Sizes, pull requests, statuses and
-//! listings nothing confirmed or looked up for [`KEEP_FOR_MS`] are left out (their worktree is
-//! likely gone).
+//! listings nothing confirmed or looked up for [`KEEP_FOR_MS`] are left out; a removed worktree's
+//! went before, with the scan that missed it (`scan.rs` `drop_removed`).
 
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -42,12 +45,16 @@ use super::sessions;
 use super::signals::{RepoMemo, StatusMemo};
 use super::size::Fingerprint;
 use super::tree::Blob;
+use crate::priority::low;
 use crate::util::now_ms;
 
 /// The file's format; a file of another one is ignored.
 const VERSION: u32 = 1;
 /// Saves are at least this far apart (the session index takes megabytes).
 const SAVE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// This much of omp's session files, read since the last save, is worth one by itself: a restart
+/// reads less than that again, in about a second.
+const READ_WORTH: u64 = 64 << 20;
 /// Two weeks.
 const KEEP_FOR_MS: Millis = 14 * 24 * 3_600_000;
 
@@ -106,7 +113,37 @@ pub(crate) struct Facts {
     pub pruned: HashMap<String, PrunedMemo>,
 }
 
+/// What a herdr session's scans know that is worth a save, as one number (0: nothing): everything
+/// but when it was last confirmed. A whole walk of a tree and a folder's measurement do count when
+/// they found the same: they hold for hours.
+pub(crate) fn print(
+    sizes: &HashMap<String, SizeMemo>,
+    prs: &HashMap<String, PrMemo>,
+    statuses: &HashMap<String, StatusMemo>,
+    repos: &HashMap<String, RepoMemo>,
+    rebuild: &HashMap<String, RebuildMemo>,
+    pruned: &HashMap<String, PrunedMemo>,
+) -> u64 {
+    fn one(map: u8, key: &str, memo: &impl Serialize) -> u64 {
+        let mut h = DefaultHasher::new();
+        (map, key, serde_json::to_vec(memo).unwrap_or_default()).hash(&mut h);
+        h.finish()
+    }
+    // A tree's fingerprint stands for the tree. Summed: the maps have no order.
+    let sizes = sizes.iter().map(|(k, m)| one(0, k, &SizeMemo { at: 0, tree: None, ..*m }));
+    let prs = prs.iter().map(|(k, m)| one(1, k, &m.found));
+    let statuses = statuses.iter().map(|(k, m)| one(2, k, &StatusMemo { at: 0, ..m.clone() }));
+    let repos = repos.iter().map(|(k, m)| one(3, k, &RepoMemo { at: 0, ..m.clone() }));
+    let rebuild = rebuild.iter().map(|(k, m)| one(4, k, &RebuildMemo { ignored_at: 0, ..m.clone() }));
+    let pruned = pruned.iter().map(|(k, m)| one(5, k, &PrunedMemo { seen_at: 0, ..m.clone() }));
+    sizes.chain(prs).chain(statuses).chain(repos).chain(rebuild).chain(pruned).fold(0, u64::wrapping_add)
+}
+
 impl Facts {
+    fn print(&self) -> u64 {
+        print(&self.sizes, &self.prs, &self.statuses, &self.repos, &self.rebuild, &self.pruned)
+    }
+
     /// Without what nothing confirmed or looked up since `now - KEEP_FOR_MS`.
     fn pruned(mut self, now: Millis) -> Facts {
         self.sizes.retain(|_, m| now - m.at < KEEP_FOR_MS);
@@ -172,6 +209,10 @@ struct Keeper {
     file: PathBuf,
     /// herdr sessions' facts from the file that no scanner took yet: saved again as they were.
     unclaimed: BTreeMap<String, Facts>,
+    /// herdr session → the [`print`] of its facts in the file.
+    prints: BTreeMap<String, u64>,
+    /// Bytes of session files read since the last save.
+    read: u64,
     saved_at: Option<Instant>,
     /// A save is on its way.
     due: bool,
@@ -191,7 +232,7 @@ pub(crate) async fn open(home: &Path) {
     OPENED
         .get_or_init(|| async move {
             let read = file.clone();
-            let scans = tokio::task::spawn_blocking(move || {
+            let (scans, prints) = tokio::task::spawn_blocking(move || {
                 let t = Instant::now();
                 let disk = load(&read).unwrap_or_default();
                 let files = disk.sessions.as_ref().map_or(0, sessions::Saved::files);
@@ -199,11 +240,12 @@ pub(crate) async fn open(home: &Path) {
                     sessions::restore(s);
                 }
                 tracing::info!(session_files = files, scans = disk.scans.len(), ms = t.elapsed().as_millis() as u64, "cleanup cache loaded");
-                disk.scans
+                let prints = prints_of(&disk.scans);
+                (disk.scans, prints)
             })
             .await
             .unwrap_or_default();
-            *keeper() = Some(Keeper { file, unclaimed: scans, saved_at: None, due: false });
+            *keeper() = Some(Keeper { file, unclaimed: scans, prints, read: 0, saved_at: None, due: false });
         })
         .await;
 }
@@ -213,13 +255,21 @@ pub(crate) fn claim(session: &str) -> Option<Facts> {
     keeper().as_mut()?.unclaimed.remove(session)
 }
 
-/// A scan ended: saves what the scans know now, or, when the last save was less than
-/// [`SAVE_EVERY`] ago, once that long has passed.
-pub(crate) fn scanned() {
+fn prints_of(scans: &BTreeMap<String, Facts>) -> BTreeMap<String, u64> {
+    scans.iter().map(|(s, f)| (s.clone(), f.print())).collect()
+}
+
+/// A scan of herdr session `session` ended, having read `read` bytes of omp's session files. What
+/// the scans know is saved when that is worth it (see the module's doc): now, or, when the last save
+/// was less than [`SAVE_EVERY`] ago, once that long has passed.
+pub(crate) fn scanned(session: &str, read: u64) {
+    let print = super::scan::print(session);
     let wait = {
         let mut g = keeper();
         let Some(k) = g.as_mut() else { return };
-        if k.due {
+        k.read += read;
+        let saved = k.prints.get(session).copied().unwrap_or_default();
+        if k.due || (print == saved && k.read < READ_WORTH) {
             return;
         }
         k.due = true;
@@ -227,31 +277,50 @@ pub(crate) fn scanned() {
     };
     tokio::spawn(async move {
         tokio::time::sleep(wait).await;
-        let _ = tokio::task::spawn_blocking(save).await;
+        save().await;
     });
 }
 
-/// Writes the cache file: the host's session index and every herdr session's sizes and pull
-/// requests (blocking).
-fn save() {
-    let (file, mut scans) = {
-        let mut g = keeper();
-        let Some(k) = g.as_mut() else { return };
-        k.due = false;
-        k.saved_at = Some(Instant::now());
-        (k.file.clone(), k.unclaimed.clone())
-    };
-    scans.extend(super::scan::facts());
-    let now = now_ms();
-    let disk = Disk {
-        v: VERSION,
-        sessions: sessions::saved(),
-        scans: scans.into_iter().map(|(s, f)| (s, f.pruned(now))).collect(),
-    };
-    let t = Instant::now();
-    match write(&file, &disk) {
-        Ok(bytes) => tracing::debug!(file = %file.display(), bytes, ms = t.elapsed().as_millis() as u64, "cleanup cache saved"),
-        Err(e) => tracing::warn!(file = %file.display(), "saving the cleanup cache: {e}"),
+/// Writes the cache file: the host's session index and every herdr session's facts. Gathered at the
+/// daemon's own priority (a page's request may wait for the same locks), then encoded and written
+/// below the agents' work, which can take a while: one save at a time, so an older one never lands
+/// after a newer one.
+async fn save() {
+    static SAVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = SAVING.lock().await;
+    let gathered = tokio::task::spawn_blocking(|| {
+        let (file, mut scans, read) = {
+            let mut g = keeper();
+            let k = g.as_mut()?;
+            k.due = false;
+            k.saved_at = Some(Instant::now());
+            (k.file.clone(), k.unclaimed.clone(), std::mem::take(&mut k.read))
+        };
+        scans.extend(super::scan::facts());
+        let prints = prints_of(&scans);
+        let now = now_ms();
+        let disk = Disk {
+            v: VERSION,
+            sessions: sessions::saved(),
+            scans: scans.into_iter().map(|(s, f)| (s, f.pruned(now))).collect(),
+        };
+        Some((file, disk, prints, read))
+    });
+    let Ok(Some((file, disk, prints, read))) = gathered.await else { return };
+    let written = low::blocking(move || {
+        let t = Instant::now();
+        write(&file, &disk)
+            .inspect(|bytes| tracing::debug!(file = %file.display(), bytes, ms = t.elapsed().as_millis() as u64, "cleanup cache saved"))
+            .inspect_err(|e| tracing::warn!(file = %file.display(), "saving the cleanup cache: {e}"))
+            .is_ok()
+    });
+    let written = written.await == Some(true);
+    if let Some(k) = keeper().as_mut() {
+        if written {
+            k.prints = prints;
+        } else {
+            k.read += read;
+        }
     }
 }
 
@@ -352,11 +421,46 @@ mod tests {
         assert_eq!(restored.worked_in(&roots), worked);
     }
 
+    /// What counts as learned: another size, result or listing, and what holds for hours (a whole
+    /// walk, a measurement). Not that a scan found everything as it was.
+    #[test]
+    fn a_confirmation_is_nothing_new() {
+        let now = 1_800_000_000_000;
+        let fp = |hash: u64| Fingerprint { dirs: 3, hash };
+        let facts = |at: Millis| Facts {
+            sizes: [("/wt/a".to_string(), SizeMemo { bytes: 9, files: 1, partial: false, fingerprint: fp(1), measured_at: now, at, tree: Some(Blob(vec![1])) })].into(),
+            prs: [("/wt/a\0b\0h".to_string(), PrMemo { checked_at: at, found: Ok(Some(pr("OPEN"))) })].into(),
+            statuses: [("/wt/a".to_string(), StatusMemo { signals: Default::default(), at, dirty: Some(0), unpushed: None, files_at: None, orphan: false, moved_at: None })].into(),
+            repos: [("/r".to_string(), RepoMemo { stamp: Default::default(), records: Vec::new(), at, common: None })].into(),
+            report: Some(CleanupReport { scanned_at: Some(at), scanning: false, repos: Vec::new(), gh_error: None, owners: None, sessions_pending: None, background: None, stats: None, delete_all: false, prune: false }),
+            rebuild: [("/wt/a".to_string(), RebuildMemo { tree: fp(1), ignored_at: at, folders: vec![FolderMemo { path: "target".into(), measured_at: now, ..Default::default() }] })].into(),
+            pruned: [("/wt/a".to_string(), PrunedMemo { at: now, bytes: 5, folders: Vec::new(), seen_at: at })].into(),
+        };
+        let known = facts(now).print();
+        assert_eq!(facts(now + 1_800_000).print(), known, "the next scan confirmed all of it");
+        assert_eq!(Facts::default().print(), 0, "a session with no worktree has nothing to save");
+        let changes: [(&str, fn(&mut Facts)); 8] = [
+            ("another size", |f| f.sizes.get_mut("/wt/a").unwrap().fingerprint.hash = 2),
+            ("walked again", |f| f.sizes.get_mut("/wt/a").unwrap().measured_at += 1),
+            ("merged", |f| f.prs.get_mut("/wt/a\0b\0h").unwrap().found = Ok(Some(pr("MERGED")))),
+            ("changed files", |f| f.statuses.get_mut("/wt/a").unwrap().dirty = Some(1)),
+            ("a new worktree", |f| f.repos.get_mut("/r").unwrap().records.push(Default::default())),
+            ("measured again", |f| f.rebuild.get_mut("/wt/a").unwrap().folders[0].measured_at += 1),
+            ("pruned", |f| f.pruned.get_mut("/wt/a").unwrap().at += 1),
+            ("removed", |f| f.sizes.clear()),
+        ];
+        for (what, change) in changes {
+            let mut f = facts(now);
+            change(&mut f);
+            assert_ne!(f.print(), known, "{what}");
+        }
+    }
+
     /// The daemon's way through it: the first scan opens the file (the session index becomes the
-    /// host's), each scanner takes its herdr session's facts once, and a scan's end saves at once
-    /// the first time (later ones wait for SAVE_EVERY): a scanner's facts as they are now, and
-    /// those of a session that did not scan as the file had them. The only test that opens it
-    /// (once per process).
+    /// host's), each scanner takes its herdr session's facts once. A scan that learned nothing
+    /// writes nothing; the first that did saves at once (later ones wait for SAVE_EVERY): a
+    /// scanner's facts as they are now, and those of a session that did not scan as the file had
+    /// them. The only test that opens it (once per process).
     #[tokio::test]
     async fn a_daemon_opens_takes_and_saves_its_cache_file() {
         let td = tempfile::tempdir().unwrap();
@@ -378,24 +482,26 @@ mod tests {
         assert_eq!(sessions::saved().map(|s| s.files()), Some(1), "the session index is the host's");
         assert_eq!(claim("default"), Some(facts("/wt/a", 1)));
         assert_eq!(claim("default"), None, "taken once");
+        let keeps = |f: fn(&Keeper) -> bool| keeper().as_ref().is_some_and(f);
 
+        super::super::scan::hold("default", facts("/wt/a", 1));
+        scanned("default", 1_000);
+        assert!(keeps(|k| !k.due && k.saved_at.is_none()), "nothing learned: nothing to write");
         super::super::scan::hold("default", facts("/wt/a", 5));
-        scanned();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let back = loop {
-            let back = load(&path).unwrap();
-            if back.scans.get("default").is_some_and(|f| f.sizes["/wt/a"].bytes == 5) || Instant::now() > deadline {
-                break back;
-            }
+        scanned("default", 0);
+        let (known, deadline) = (facts("/wt/a", 5).print(), Instant::now() + Duration::from_secs(60));
+        while keeper().as_ref().unwrap().prints["default"] != known {
+            assert!(Instant::now() < deadline, "not saved");
             tokio::time::sleep(Duration::from_millis(20)).await;
-        };
+        }
+        let back = load(&path).unwrap();
         assert_eq!(back.scans["default"], facts("/wt/a", 5), "the scanner's facts, saved at once");
         assert_eq!(back.scans["other"], facts("/wt/o", 2), "a session that did not scan keeps the file's");
         assert_eq!(back.sessions.map(|s| s.files()), Some(1));
-        scanned();
-        let k = keeper();
-        let k = k.as_ref().unwrap();
-        assert!(k.due && k.saved_at.is_some_and(|t| t.elapsed() < SAVE_EVERY), "the next save waits for SAVE_EVERY");
+        scanned("default", READ_WORTH / 2);
+        assert!(keeps(|k| !k.due), "all of it is in the file, and a restart reads that much again in no time");
+        scanned("default", READ_WORTH / 2);
+        assert!(keeps(|k| k.due && k.saved_at.is_some_and(|t| t.elapsed() < SAVE_EVERY)), "the next save waits for SAVE_EVERY");
     }
 
     #[test]

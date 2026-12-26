@@ -1,11 +1,13 @@
 import { ArrowLeft, Blocks, ExternalLink, FlaskConical, Sparkles, SquarePen, Store } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
-import { core, linkProps, toApiError } from "@/core";
+import { core, draftKey, linkProps, toApiError } from "@/core";
 import type { McpList, McpScope, McpServer, McpServerDraft } from "@/core/gen";
 import { Button, cn, SegmentedControl, Select, Switch, useIsMobile } from "@/design";
+import { KeptNote } from "@/features/workspace/shared/KeptNote";
 import { tildify } from "@/features/workspace/shared/paths";
 import { ResponsiveDialog } from "@/features/workspace/shared/ResponsiveDialog";
 import { TemplateGrid } from "./Chooser";
+import { editorDrafts, type Typed } from "./editorDraft";
 import { EditorForm, TemplateInputs } from "./EditorForm";
 import {
   applyFill,
@@ -154,26 +156,32 @@ function templateInputErrors(t: McpTemplate | undefined, values: Readonly<Record
  * chooser (Popular templates, Custom) that marks servers the host already has; the form flags a
  * URL / package that one already reaches. Saving closes the sheet on the saved server's row,
  * which shows how it connects (and offers Sign in when it wants one). Imported servers open
- * read-only. Mount per opening.
+ * read-only. Closing keeps what was typed for the next opening (`editorDraft.ts`). Mount per opening.
  */
 export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: initialTab, template: startTemplate, onBrowse, open, onOpenChange, mutate, enabled, setEnabled, onReveal }: ServerEditorProps) {
   const mobile = useIsMobile();
   const adding = !server;
   const imported = server?.origin === "imported";
   const startScope: McpScope = server ? (server.origin === "project" ? "project" : "user") : cwd ? "project" : "user";
-  const [tab, setTab] = useState<EditorTab>(initialTab ?? "popular");
-  /** The form a template starts as: its definition with its inputs' first values written in. */
-  const templateForm = (t: McpTemplate, scope: McpScope, values: Readonly<Record<string, string>>): McpForm => {
+  /** What the editor holds as a template opens: its definition with its inputs' first values written in. */
+  const ofTemplate = (t: McpTemplate, scope: McpScope): Typed => {
     const taken = (list?.servers ?? []).filter((s) => s.origin === scope).map((s) => s.name);
-    return applyFill(formFromDraft(t.server, uniqueName(t.name, taken), scope), t, values, home);
+    const values = initialValues(t);
+    const f = applyFill(formFromDraft(t.server, uniqueName(t.name, taken), scope), t, values, home);
+    return { template: t, form: f, inputs: values, generated: f.argsText };
   };
-  const [template, setTemplate] = useState<McpTemplate | undefined>(startTemplate);
-  const [form, setForm] = useState<McpForm>(() =>
-    server && !imported ? formFromDraft(server.server, server.name, startScope) : startTemplate ? templateForm(startTemplate, startScope, initialValues(startTemplate)) : emptyForm(startScope),
-  );
-  const [inputs, setInputs] = useState<Record<string, string>>(() => (startTemplate ? initialValues(startTemplate) : {}));
-  /** The arguments as the template's inputs last wrote them: edited by hand since, inputs leave them alone. */
-  const [generated, setGenerated] = useState(() => form.argsText);
+  const key = draftKey("mcp.editor", hostId, startScope === "project" ? (cwd ?? "") : "", server ? serverKey(server) : (startTemplate?.id ?? "new"));
+  const [listed] = useState(() => (server && !imported ? formFromDraft(server.server, server.name, startScope) : emptyForm(startScope)));
+  const [kept] = useState(() => (imported ? undefined : editorDrafts.get(key, listed, home)));
+  const blank: Typed = { form: listed, inputs: {}, generated: listed.argsText };
+  const [state, setState] = useState<Typed>(() => kept ?? (startTemplate ? ofTemplate(startTemplate, startScope) : blank));
+  const { template, form, inputs, generated } = state;
+  /** Something is typed that isn't saved: kept for the next opening. */
+  const [typed, setTyped] = useState(!!kept);
+  useEffect(() => {
+    if (typed) editorDrafts.set(key, state, listed);
+  }, [typed, key, state, listed]);
+  const [tab, setTab] = useState<EditorTab>(kept && !kept.template ? "custom" : (initialTab ?? "popular"));
   const [touched, setTouched] = useState(false);
   const [hostError, setHostError] = useState<{ field: FieldKey | null; message: string; hint?: string } | null>(null);
   const [test, setTest] = useState<RowTest | null>(null);
@@ -206,38 +214,39 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
   }, [settled]);
 
   const edit = (update: (f: McpForm) => McpForm) => {
-    setForm((f) => {
-      const next = update(f);
-      if (!adding || next.scope === f.scope) return next;
+    setState((s) => {
+      const next = update(s.form);
+      if (!adding || next.scope === s.form.scope) return { ...s, form: next };
       // A new server moved to the other scope gets a name that is free there too.
-      const taken = servers.filter((s) => s.origin === next.scope).map((s) => s.name);
-      return { ...next, name: uniqueName(next.name.trim() || "server", taken) };
+      const taken = servers.filter((x) => x.origin === next.scope).map((x) => x.name);
+      return { ...s, form: { ...next, name: uniqueName(next.name.trim() || "server", taken) } };
     });
+    setTyped(true);
     setHostError(null);
   };
 
-  const pickTemplate = (t: McpTemplate) => {
-    const values = initialValues(t);
-    const f = templateForm(t, form.scope, values);
-    setForm(f);
-    setGenerated(f.argsText);
-    setInputs(values);
-    setTemplate(t);
+  /** Starts over on `next`: what was typed goes. */
+  const begin = (next: Typed) => {
+    editorDrafts.clear(key);
+    setTyped(false);
+    setState(next);
     setTouched(false);
     setHostError(null);
     setTest(null);
   };
+  const pickTemplate = (t: McpTemplate) => begin(ofTemplate(t, form.scope));
   const back = () => {
     // Opened on a template (from Browse): going back is closing.
-    if (startTemplate) {
-      onOpenChange(false);
-      return;
-    }
-    setTemplate(undefined);
-    setTest(null);
-    setHostError(null);
-    setTouched(false);
-    if (tab === "custom") setForm(emptyForm(form.scope));
+    if (startTemplate) onOpenChange(false);
+    else begin({ form: emptyForm(form.scope), inputs: {}, generated: "" });
+  };
+  const discard = () => {
+    begin(template ? ofTemplate(template, form.scope) : blank);
+    return () => {
+      editorDrafts.set(key, state, listed);
+      setState(state);
+      setTyped(true);
+    };
   };
 
   /** The draft to send, or null (with the problems shown) while the form isn't one. */
@@ -285,6 +294,8 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
     ).then(
       () => {
         setSaving(false);
+        setTyped(false);
+        editorDrafts.clear(key);
         // Its row tells how it went: checking, then its status, with Sign in when it wants one.
         reveal(serverKey({ origin: scope, name }));
       },
@@ -356,15 +367,19 @@ export function ServerEditor({ hostId, hostName, home, cwd, list, server, tab: i
             const values = { ...inputs, [input.id]: value };
             const keepArgs = form.argsText !== generated;
             const next = applyFill(form, template, values, home, keepArgs);
-            setInputs(values);
-            setForm(next);
+            setState({ ...state, form: next, inputs: values, generated: keepArgs ? generated : next.argsText });
+            setTyped(true);
             setHostError(null);
-            if (!keepArgs) setGenerated(next.argsText);
           }}
         />
       ) : undefined;
     const formEl = (
       <div className="flex flex-col gap-5">
+        {kept && typed && (
+          <KeptNote fresh={adding} onDiscard={discard}>
+            {state.restarted && "Typed before the app restarted, and not saved yet. Env and header values, secrets, and a command line or URL that may hold one aren't kept over a restart: fill in what is missing."}
+          </KeptNote>
+        )}
         {template?.registry ? (
           <RegistryHeader template={template} form={form} values={inputs} hostName={hostName} onWay={pickTemplate} onChange={back} />
         ) : (

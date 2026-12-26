@@ -169,6 +169,11 @@ pub(crate) fn list(inner: &Inner) -> ForwardList {
     ForwardList { rules: st.rules.clone(), status, streams }
 }
 
+/// Streams run through this app right now.
+pub(crate) fn streaming(inner: &Inner) -> bool {
+    !inner.forwards.st.lock().unwrap().relays.is_empty()
+}
+
 fn status_of(inner: &Inner, st: &St, profiles: &[HostProfile], rule: &ForwardRule) -> ForwardStatus {
     let status = |state, message: Option<String>| ForwardStatus { id: rule.id.clone(), state, message, port_errors: Vec::new() };
     if !rule.enabled {

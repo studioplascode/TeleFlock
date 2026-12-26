@@ -54,6 +54,12 @@ eventsPerSec?: number,
  */
 restarting: boolean, 
 /**
+ * omp can't see this provider's stream: its client reports neither an answer nor events
+ * (Amazon Bedrock, Cursor, …), so that none came says nothing. `first_frame_at` and
+ * `last_frame_at` are then what the session itself showed of the reply (hosts ≥ 0.10.3).
+ */
+untraced?: boolean, 
+/**
  * How long a request runs before omp shows its line, the session's
  * `display.requestStatusDelaySeconds`; absent where it can't be read (omp's default: 60 s).
  */

@@ -499,7 +499,7 @@ async fn locate(d: &Arc<Daemon>, session: &str) -> Option<(Arc<Ctx>, Agent)> {
 }
 
 /// Opens the context of every herdr session this host knows that has none yet and whose server runs
-/// (it never starts a server for this). Also `crate::agent_tools`' locate.
+/// (it never starts a server for this). Also `crate::agent_tools`' and `crate::limit_resume`'s.
 pub(crate) async fn open_known(d: &Arc<Daemon>) {
     let up: HashSet<String> = d.all_ctxs().await.into_iter().map(|c| c.herdr_session.clone()).collect();
     let known: Vec<String> = d.persist.read(|p| p.sessions.keys().cloned().collect());

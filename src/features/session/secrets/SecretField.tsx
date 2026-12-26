@@ -2,6 +2,9 @@ import { Eye, EyeOff } from "lucide-react";
 import { useState } from "react";
 import { cn, IconButton, Input, Textarea } from "@/design";
 
+/** On the sunset card: its text colour, as in the ask card's fields. */
+const SUN = { box: "bg-sun-well/25 text-on-sun", text: "placeholder:text-on-sun/75", icon: "text-on-sun" };
+
 /**
  * A masked field for a secret's value: dots until Reveal, one line or several (a key file). The value
  * lives in the caller's state only (no draft, no autofill, no spell check); a multi-line value is
@@ -29,8 +32,9 @@ export function SecretField({
   tone?: "sun";
 }) {
   const [shown, setShown] = useState(false);
+  const sun = tone && SUN;
   const reveal = (
-    <IconButton label={shown ? "Hide the value" : "Reveal the value"} size="sm" onClick={() => setShown((s) => !s)} className={tone === "sun" ? "text-on-sun" : undefined}>
+    <IconButton label={shown ? "Hide the value" : "Reveal the value"} size="sm" onClick={() => setShown((s) => !s)} className={sun?.icon}>
       {shown ? <EyeOff /> : <Eye />}
     </IconButton>
   );
@@ -53,8 +57,8 @@ export function SecretField({
           autoFocus={autoFocus}
           maxHeight={200}
           aria-label="Secret value"
-          className={cn("pr-9 font-mono text-[13px]", !shown && "[-webkit-text-security:disc] [text-security:disc]")}
-          boxClassName={tone === "sun" ? "bg-black/20 text-on-sun" : undefined}
+          className={cn("pr-9 font-mono text-[13px]", sun?.text, !shown && "[-webkit-text-security:disc] [text-security:disc]")}
+          boxClassName={sun?.box}
         />
         {/* Where the one-line field has it: its touch target (48 px on touch screens) stays inside the field, or the dialog scrolls sideways. */}
         <span className="absolute top-1.5 right-3">{reveal}</span>
@@ -77,8 +81,8 @@ export function SecretField({
       placeholder={placeholder}
       autoFocus={autoFocus}
       aria-label="Secret value"
-      className="font-mono"
-      boxClassName={tone === "sun" ? "bg-black/20 text-on-sun" : undefined}
+      className={cn("font-mono", sun?.text)}
+      boxClassName={sun?.box}
       trailing={reveal}
     />
   );
