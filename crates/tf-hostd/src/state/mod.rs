@@ -9,6 +9,7 @@
 
 pub mod agent_notes;
 pub mod build;
+mod found;
 pub mod loads;
 pub mod parked;
 pub mod persist;
@@ -69,6 +70,8 @@ struct Track {
     name: String,
     state: HerdrState,
     state_since: Millis,
+    /// At rest when tf-hostd started, and its transcript isn't read yet: what the log says of it.
+    found: Option<found::LoggedTurns>,
     column: Option<Column>,
     needs_key: Option<String>,
     needs_since: Millis,
@@ -845,6 +848,13 @@ impl StateHandle {
         let persisted = store.persist.read(|d| d.sessions.get(&store.session).map(persist::SessionData::without_activity).unwrap_or_default());
         let mut guard = self.lock();
         let m = &mut *guard;
+        let first = !m.built_once;
+        // Agents tf-hostd finds at its start were in their state before it (`found`).
+        let logged = if first {
+            store.persist.read(|d| d.sessions.get(&store.session).map(|s| found::logged_turns(&s.activity)).unwrap_or_default())
+        } else {
+            HashMap::new()
+        };
 
         // Map agents → omp sessions (sessionId from herdr, cross-checked with the pid).
         let mut omp_of = HashMap::new();
@@ -908,14 +918,23 @@ impl StateHandle {
 
             let fresh = !m.tracks.contains_key(&id);
             let name = a.name.clone().or_else(|| a.agent.clone()).unwrap_or_else(|| id.clone());
+            let turns = logged.get(&id).copied().unwrap_or_default();
+            let at_rest = !matches!(state, HerdrState::Working | HerdrState::Blocked);
+            let since = match state {
+                HerdrState::Working => turns.began,
+                HerdrState::Blocked => None,
+                _ => turns.ended,
+            }
+            .unwrap_or(now);
             let track = m.tracks.entry(id.clone()).or_insert_with(|| Track {
                 name: name.clone(),
                 state,
-                state_since: now,
+                state_since: since,
+                found: (first && at_rest).then_some(turns),
                 column: None,
                 needs_key: None,
                 needs_since: now,
-                working_since: (state == HerdrState::Working).then_some(now),
+                working_since: (state == HerdrState::Working).then_some(since),
                 last_turn_ended_at: None,
                 omp_session: sid.clone(),
                 model: None,
@@ -963,6 +982,12 @@ impl StateHandle {
                 }
                 track.state = state;
                 track.state_since = now;
+                track.found = None;
+            }
+            if let Some(row) = view.as_ref().and_then(|v| v.last_turn_row_at)
+                && let Some(turns) = track.found.take()
+            {
+                track.state_since = turns.rests_since(row).min(now);
             }
             if linked
                 && !matches!(state, HerdrState::Working | HerdrState::Blocked)
@@ -1016,7 +1041,7 @@ impl StateHandle {
                 let at = w.retry_at.saturating_add(tf_collab::replica::retry::STALE_AFTER_MS);
                 retry_stale = Some(retry_stale.map_or(at, |t| t.min(at)));
             }
-            if fresh && m.built_once {
+            if fresh && !first {
                 started.push((id.clone(), track.name.clone()));
             }
             let first_seen = persisted.first_seen.get(&id).copied();
@@ -1202,7 +1227,6 @@ impl StateHandle {
         }
 
         // Transitions → notifications + activity (never on the first build).
-        let first = !m.built_once;
         m.built_once = true;
         let mut notes = Vec::new();
         let mut acts: Vec<(String, String, ActivityKind, String, Option<String>)> = Vec::new();
@@ -1224,7 +1248,7 @@ impl StateHandle {
             if new_turns.contains(&agent.id) && matches!(agent.column, Column::Review | Column::Done) {
                 // A stopped turn isn't "finished": someone pressed stop, so no notification.
                 if stopped_turns.contains(&agent.id) {
-                    acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Stopped, "Turn stopped".into(), agent.live.line.clone()));
+                    acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Stopped, found::TURN_STOPPED.into(), agent.live.line.clone()));
                 } else {
                     notes.push(build::finished_notification(&agent, now));
                     acts.push((agent.id.clone(), agent.name.clone(), ActivityKind::Finished, agent.title.clone(), agent.live.line.clone()));
