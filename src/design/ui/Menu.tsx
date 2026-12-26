@@ -1,6 +1,6 @@
 import * as RadixContext from "@radix-ui/react-context-menu";
 import * as RadixDropdown from "@radix-ui/react-dropdown-menu";
-import { Check } from "lucide-react";
+import { Check, ChevronRight } from "lucide-react";
 import { createContext, type ReactNode, useContext, useRef, useState } from "react";
 import { cn } from "../lib/cn";
 import { popperFocus } from "../lib/focus";
@@ -144,6 +144,27 @@ export function ContextMenuItem({ icon, shortcut, danger, className, children, .
         {children}
       </ItemBody>
     </RadixContext.Item>
+  );
+}
+
+export const ContextMenuSub = RadixContext.Sub;
+
+/** An item that opens a menu of its own beside it. */
+export function ContextMenuSubTrigger({ icon, className, children, ...rest }: RadixContext.ContextMenuSubTriggerProps & Pick<ItemExtras, "icon">) {
+  return (
+    <RadixContext.SubTrigger className={cn(itemCls, "data-[state=open]:bg-ink/7 data-[state=open]:text-ink", className)} {...rest}>
+      <ItemBody icon={icon}>{children}</ItemBody>
+      <ChevronRight className="ml-2" />
+    </RadixContext.SubTrigger>
+  );
+}
+
+export function ContextMenuSubContent({ className, collisionPadding = 12, ...rest }: RadixContext.ContextMenuSubContentProps) {
+  return (
+    <RadixContext.Portal>
+      {/* Its first item stands beside the one that opened it. */}
+      <RadixContext.SubContent sideOffset={4} alignOffset={-6} collisionPadding={collisionPadding} className={cn(contentCls, "max-h-(--radix-context-menu-content-available-height)", className)} {...rest} />
+    </RadixContext.Portal>
   );
 }
 

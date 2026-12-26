@@ -6,6 +6,7 @@ import {
   Bot,
   ChevronRight,
   Columns2,
+  FileDiff,
   FolderGit2,
   FolderOpen,
   GitBranch,
@@ -76,13 +77,14 @@ import { routeKey } from "@/app/routes";
 import type { HerdrState, PaneInfo, Workspace } from "@/core/gen";
 import { useDecisions } from "@/features/autoAnswer/hooks";
 import { inboxBadge } from "@/features/autoAnswer/review";
-import { archiveWithUndo, openAnswerHud, runBulk, setArchived } from "@/features/board/agentActions";
+import { archiveWithUndo, canReview, openAnswerHud, runBulk, setArchived } from "@/features/board/agentActions";
 import { useBoard } from "@/features/board/boardStore";
 import { type BulkId, bulkActions } from "@/features/board/selection";
 import { typing } from "@/features/board/useBoardKeys";
 import { useRenameAgain } from "@/features/board/renameAgain";
 import { useBrowserLendItem } from "@/features/browser/agentMenu";
 import { openNote, takesNote, useTakesNote } from "@/features/notes/editor";
+import { reviewAgent, useReviewLabel } from "@/features/pulls/reviewAgent";
 import { usePullsNav } from "@/features/pulls/SetRow";
 import { PeekLayer } from "@/features/peek/PeekLayer";
 import { usePeekRow } from "@/features/peek/store";
@@ -90,7 +92,7 @@ import { retryTurn } from "@/features/session/resume/actions";
 import { f5Offer } from "@/features/session/resume/words";
 import { lastMessageOffer, undoLastMessage } from "@/features/session/takeback/actions";
 import { openNewAgent } from "@/features/workspace/NewAgentDialog";
-import { closePane, WorkspaceActionsMenu } from "@/features/workspace/workspaceActions";
+import { closePane, RepoActionsMenu, type WorkspaceActionId, WorkspaceActionsMenu } from "@/features/workspace/workspaceActions";
 import { paneDetail, paneName } from "@/features/terminal/panes";
 import { sameName, soleRow } from "./sidebarTree";
 import { agentTier, COLUMN_STATUS } from "./status";
@@ -185,7 +187,7 @@ function NavIcon({ id, active }: { id: (typeof NAV_ICONS)[number]; active: boole
 
 /**
  * A workspace's only row folded into its line: the pane's row carries the workspace's name (and its dirty count),
- * and its right-click menu is the workspace's with the pane's own actions first.
+ * and its right-click menu is the pane's own, with the workspace's in a submenu.
  */
 interface Fold {
   hostId: string;
@@ -202,11 +204,11 @@ function rowIndent(depth: number, fold?: Fold): number {
   return fold ? (fold.nested ? 22 : 8) : 8 + depth * 14;
 }
 
-/** The pane's own context menu; folded, the workspace menu with the pane's items on top (long-press on touch alike). */
-function PaneMenu({ fold, paneId, items, bulk = false, children }: { fold?: Fold; paneId: string; items: ReactNode; bulk?: boolean; children: ReactNode }) {
+/** The pane's own context menu; folded, with the workspace's in a submenu, less what `items` `has` already (long-press on touch alike). */
+function PaneMenu({ fold, items, has, bulk = false, children }: { fold?: Fold; items: ReactNode; has?: readonly WorkspaceActionId[]; bulk?: boolean; children: ReactNode }) {
   if (fold)
     return (
-      <WorkspaceActionsMenu hostId={fold.hostId} workspace={fold.ws} mode="context" leading={items} leadingPanes={[paneId]} leadingOnly={bulk}>
+      <WorkspaceActionsMenu hostId={fold.hostId} workspace={fold.ws} mode="context" leading={items} leadingHas={has} leadingOnly={bulk}>
         {children}
       </WorkspaceActionsMenu>
     );
@@ -234,6 +236,7 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
   const rename = useRenameAgain(a.key);
   const canNote = useTakesNote(a.key);
   const browser = useBrowserLendItem(a);
+  const reviewLabel = useReviewLabel(a);
   const lastEventAt = useLastEventAt(a.key);
   // omp's F5 without opening the session: its stopped turn, or a request that sends nothing
   const f5 = f5Offer(a, lastEventAt, Date.now());
@@ -283,6 +286,11 @@ function AgentMenuItems({ a, open }: { a: AgentView; open: () => void }) {
         </ContextMenuItem>
       )}
       <ContextMenuSeparator />
+      {canReview(a) && (
+        <ContextMenuItem icon={<FileDiff />} title={ACTIONS.review.description} onSelect={() => reviewAgent(a)}>
+          {reviewLabel ?? ACTIONS.review.label}
+        </ContextMenuItem>
+      )}
       {a.archived ? (
         <ContextMenuItem icon={<ArchiveRestore />} onSelect={() => void setArchived(a.key, false).catch(() => {})}>
           {ACTIONS.reopen.label}
@@ -367,6 +375,8 @@ function selectByClick(e: Pick<ReactMouseEvent, "ctrlKey" | "metaKey" | "shiftKe
   return true;
 }
 
+const HAS_REVIEW = ["review"] as const;
+
 /** `index` is the row's place in its workspace: the only thing that moves it, so the only thing that makes it measure its layout. */
 function AgentRow({ agentKey: key, depth, index, fold }: { agentKey: string; depth: number; index: number; fold?: Fold }) {
   const a = useAgent(key);
@@ -381,7 +391,7 @@ function AgentRow({ agentKey: key, depth, index, fold }: { agentKey: string; dep
   const status = COLUMN_STATUS[a.column];
   const open = () => navigate({ name: "agent", hostId: a.hostId, agentId: a.id });
   return (
-    <PaneMenu fold={fold} paneId={a.paneId} bulk={bulk} items={bulk ? <BulkMenuItems /> : <AgentMenuItems a={a} open={open} />}>
+    <PaneMenu fold={fold} bulk={bulk} has={canReview(a) ? HAS_REVIEW : undefined} items={bulk ? <BulkMenuItems /> : <AgentMenuItems a={a} open={open} />}>
       <motion.button
         layout="position"
         layoutDependency={index}
@@ -460,7 +470,7 @@ function ShellRow({ hostId, pane, tabLabel, depth, fold }: { hostId: string; pan
   const detail = paneDetail(pane);
   // One Close (§3.5 "Closing"): asks only when something runs there; a main checkout's worktrees stay open.
   return (
-    <PaneMenu fold={fold} paneId={pane.id} items={<ShellMenuItems hostId={hostId} pane={pane} open={open} />}>
+    <PaneMenu fold={fold} items={<ShellMenuItems hostId={hostId} pane={pane} open={open} />}>
       <div className="group/shell relative">
       <button
         type="button"
@@ -609,33 +619,33 @@ function groupWorkspaces(list: Workspace[]): RepoGroup[] {
 function RepoTree({ hostId, group }: { hostId: string; group: RepoGroup }) {
   const [open, setOpen] = useState(true);
   const { openDialog } = useUi();
-  const multi = group.items.length > 1 || !!group.root;
-  if (!multi) {
-    const only = group.items[0];
-    return only ? <WorkspaceRow hostId={hostId} ws={only} nested={false} /> : null;
-  }
+  const { root, items } = group;
+  // A plain folder has no repository to stand under.
+  if (!root) return items[0] ? <WorkspaceRow hostId={hostId} ws={items[0]} nested={false} /> : null;
   return (
     <li>
-      <div className="group/repo flex h-7 items-center gap-1 rounded-sm pr-1 hover:bg-ink/3">
-        <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} title={group.root ? `${group.name} · ${group.root}` : group.name} className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm pl-1 text-left text-xs font-extrabold text-ink focus-ring">
-          <motion.span animate={{ rotate: open ? 90 : 0 }} transition={spring.snappy} className="grid place-items-center">
-            <ChevronRight className="size-3.5 text-mute-2" />
-          </motion.span>
-          <span className="truncate">{group.name}</span>
-        </button>
-        <IconButton
-          label={`${ACTIONS.newWorktree.label} in ${group.name}`}
-          size="sm"
-          className="size-5.5 opacity-0 group-hover/repo:opacity-100 focus-visible:opacity-100"
-          onClick={() => openDialog({ kind: "newWorktree", hostId, cwd: group.root })}
-        >
-          <Plus />
-        </IconButton>
-      </div>
+      <RepoActionsMenu hostId={hostId} repo={{ root, main: items.find((w) => !w.worktree) }}>
+        <div className="group/repo flex h-7 items-center gap-1 rounded-sm pr-1 hover:bg-ink/3 data-[state=open]:bg-ink/5">
+          <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} title={`${group.name} · ${root}`} className="flex min-w-0 flex-1 items-center gap-1.5 rounded-sm pl-1 text-left text-xs font-extrabold text-ink focus-ring">
+            <motion.span animate={{ rotate: open ? 90 : 0 }} transition={spring.snappy} className="grid place-items-center">
+              <ChevronRight className="size-3.5 text-mute-2" />
+            </motion.span>
+            <span className="truncate">{group.name}</span>
+          </button>
+          <IconButton
+            label={`${ACTIONS.newWorktree.label} in ${group.name}`}
+            size="sm"
+            className="size-5.5 opacity-0 group-hover/repo:opacity-100 focus-visible:opacity-100"
+            onClick={() => openDialog({ kind: "newWorktree", hostId, cwd: root })}
+          >
+            <Plus />
+          </IconButton>
+        </div>
+      </RepoActionsMenu>
       <AnimatePresence initial={false}>
         {open && (
           <motion.ul initial={{ height: 0, opacity: 0 }} animate={{ height: "auto", opacity: 1 }} exit={{ height: 0, opacity: 0 }} transition={spring.smooth} className="flex flex-col gap-px overflow-hidden">
-            {group.items.map((ws) => (
+            {items.map((ws) => (
               <WorkspaceRow key={ws.id} hostId={hostId} ws={ws} nested />
             ))}
           </motion.ul>

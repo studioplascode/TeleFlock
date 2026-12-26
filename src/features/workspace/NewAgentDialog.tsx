@@ -27,11 +27,11 @@ export type NewAgentMode = "workspace" | "folder";
  * Extra intent for the next `newAgent` dialog open (the ui dialog payload only carries host and
  * workspace). `openFolder: true` = the "Open folder" action: a workspace without an agent.
  */
-let pendingIntent: { mode: NewAgentMode; openFolder: boolean } | null = null;
+let pendingIntent: { mode: NewAgentMode; openFolder: boolean; folder?: string } | null = null;
 
-/** Open the New agent dialog; `openFolder` starts in folder mode with the agent switched off. */
-export function openNewAgent(opts: { hostId?: string; workspaceId?: string; mode?: NewAgentMode; openFolder?: boolean } = {}) {
-  pendingIntent = { mode: opts.openFolder ? "folder" : (opts.mode ?? "workspace"), openFolder: !!opts.openFolder };
+/** Open the New agent dialog; `openFolder` starts in folder mode with the agent switched off, `folder` with that folder picked. */
+export function openNewAgent(opts: { hostId?: string; workspaceId?: string; mode?: NewAgentMode; openFolder?: boolean; folder?: string } = {}) {
+  pendingIntent = { mode: opts.openFolder || opts.folder ? "folder" : (opts.mode ?? "workspace"), openFolder: !!opts.openFolder, folder: opts.folder };
   useUi.getState().openDialog({ kind: "newAgent", hostId: opts.hostId, workspaceId: opts.workspaceId });
 }
 
@@ -85,7 +85,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
   const [mode, setMode] = useState<NewAgentMode>(back?.form.mode ?? intent?.mode ?? "workspace");
   const [workspaceId, setWorkspaceId] = useState<string | undefined>(back?.form.workspaceId ?? initialWorkspaceId);
   const [split, setSplit] = useState<Split>(back?.form.split ?? "right");
-  const [folder, setFolder] = useState<FolderPick | null>(back?.form.folder ?? null);
+  const [folder, setFolder] = useState<FolderPick | null>(back?.form.folder ?? (intent?.folder ? { path: intent.folder } : null));
   const typedAt = place("newAgent.agent", hostId, initialWorkspaceId);
   const { n, slot, launch, another } = useLaunchForm(open, place("newAgent", hostId, initialWorkspaceId), (i) => !!drafts.get(nth(typedAt, i)), back);
   const labelKey = nth(draftKey("newAgent.label", hostId ?? ""), n);

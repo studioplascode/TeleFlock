@@ -122,12 +122,21 @@ leave out their native tooltip where the card is.
 **WORKSPACES tree.** Repo → worktree/folder → its agents and shells. A worktree or folder with exactly one row (one agent,
 or one shell: `soleRow` in `sidebarTree.ts`) takes one line: an agent's name, or for a shell the worktree's (branch, else
 label), with the other muted after it (left out when both say the same, `sameName`), the uncommitted count
-●N, and the pane's state; clicking opens the pane. Its right-click menu (long-press on touch) is the pane's own items
-(open, answer, beside, Mark done / Close shell…) followed by the worktree's `WorkspaceActionsMenu` items under a "Worktree · …" label (New agent here,
-New shell, Review, Remove worktree…, …); the pane's own open/close entries are not repeated (`leadingPanes`). Two or more
-rows keep the worktree row with its panes under it (the worktree row's click opens Review, as before). What is muted takes
-the room that is left and goes first (`SpareText`); an agent's name gives way in its middle (`CutName`: "harden-ssh… -careful"),
-since the names of related tasks differ at their ends.
+●N, and the pane's state; clicking opens the pane. Two or more rows keep the worktree row with its panes under it (the
+worktree row's click opens Review, as before). What is muted takes the room that is left and goes first (`SpareText`); an
+agent's name gives way in its middle (`CutName`: "harden-ssh… -careful"), since the names of related tasks differ at their ends.
+
+**Right-click menus** (long-press on touch): every option is on the row of what it applies to, and nowhere else.
+- A repository's folder (`RepoActionsMenu`): New task (its Dispatch thread), New worktree, New agent here, New shell here (both
+  in the main checkout, opened when it isn't), Past sessions….
+- A worktree or plain folder (`WorkspaceActionsMenu`): New agent here, New shell here, Review, Past sessions…, Rename…, Remove
+  worktree…, Close workspace; with two or more tabs also each tab's Rename tab… and Close tab (a tab has no row).
+- An agent or a shell: its own (open, answer, beside, Review, Mark done / Close). Where it shares its worktree's row, that one's
+  are its last entry, the submenu Worktree (Workspace for a checkout that is no worktree).
+
+Elsewhere a right-click opens nothing: the web view's own menu (Back, Refresh, Save as, Print) shows only on text fields, selected
+text, links, pictures, players and terminals (`guardNativeMenu`, `nativeMenu.ts`; in the desktop app's builds, not in a browser
+or `tauri dev`).
 
 ## Keyboard (desktop, spec §6)
 `SHORTCUTS` in `keyboard.ts` feeds the `?` sheet and is built from `vocab.ts` (`ACTIONS`, `VIEWS`, `SEND_KEYS`);

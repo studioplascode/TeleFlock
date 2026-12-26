@@ -27,7 +27,6 @@ export const useReplySends;                                  // what the strip s
 export function followUpsDone(agentKey, ids): Promise<boolean>;  // agent.followUpsDone
 export function doNow(agentKey, followUp): Promise<boolean>;     // agent.prompt (a follow-up while it works; a parked agent resumes)
 export function draftInDispatch(agentKey, followUps, opts?): Promise<number>; // Dispatch drafts + followUpsDone, toast with Open
-export function openDrafts(thread): void;                    // Dispatch on that thread
 export function keepAsDrafts(keys): { label; onClick } | null;   // Mark done's "Keep N as drafts"
 
 // ReplyStrip.tsx — above the composer

@@ -1,8 +1,9 @@
 import { create } from "zustand";
-import { core, getAgentViews, getWorkspacesSnapshot, navigate, parseAgentKey } from "@/core";
+import { core, getAgentViews, getWorkspacesSnapshot, parseAgentKey } from "@/core";
 import type { FollowUp, NeedsOption, NeedsYou } from "@/core/gen";
 import { toast } from "@/design";
 import { answerAgent, reportError } from "@/features/board/agentActions";
+import { openThread } from "@/features/dispatch/openThread";
 import { type DispatchDraft, threadKey, useDispatch } from "@/features/dispatch/store";
 import { optionAnswer } from "@/features/inbox/answers";
 import { haptic } from "@/features/shell/haptics";
@@ -77,12 +78,6 @@ export async function doNow(agentKey: string, f: Pick<FollowUp, "id" | "text">):
   return true;
 }
 
-/** Dispatch, on the thread `thread` (its host and repository). */
-export function openDrafts(thread: { hostId: string; repo: string }): void {
-  useDispatch.getState().select(thread.hostId, thread.repo);
-  navigate({ name: "dispatch" });
-}
-
 /**
  * Draft in Dispatch: each follow-up becomes an unsent draft in the agent's repository thread (a
  * chat's: the host's chat thread), and leaves the agent. Returns how many were drafted.
@@ -112,7 +107,7 @@ export async function draftInDispatch(agentKey: string, items: readonly Pick<Fol
     items.map((f) => f.id),
   );
   if (opts.toast !== false) {
-    toast({ title: `${drafts.length === 1 ? "1 draft" : `${drafts.length} drafts`} in Dispatch`, status: "done", action: { label: "Open", onClick: () => openDrafts(thread) } });
+    toast({ title: `${drafts.length === 1 ? "1 draft" : `${drafts.length} drafts`} in Dispatch`, status: "done", action: { label: "Open", onClick: () => openThread(thread) } });
   }
   return drafts.length;
 }
@@ -136,7 +131,7 @@ export function keepAsDrafts(keys: readonly string[]): { label: string; onClick:
         toast({
           title: `${drafted === 1 ? "1 draft" : `${drafted} drafts`} in Dispatch`,
           status: "done",
-          ...(thread ? { action: { label: "Open", onClick: () => openDrafts(thread) } } : {}),
+          ...(thread ? { action: { label: "Open", onClick: () => openThread(thread) } } : {}),
         });
       });
     },

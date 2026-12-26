@@ -3,11 +3,12 @@ import { createRoot } from "react-dom/client";
 import "@/design/styles/index.css";
 import { App } from "@/app/App";
 import { startCore, startDrafts, startDraftSweep } from "@/core";
-import { applyInitialMotionAttribute, startTheme } from "@/design";
+import { applyInitialMotionAttribute, isAndroid, isTauri, startTheme } from "@/design";
 import { resumeInterruptedNaming } from "@/features/dispatch/store";
 import { startOutbox } from "@/features/session/composer/outbox";
 import { installFieldUndo } from "@/features/shell/fieldUndo";
 import { guardStrayFileDrops } from "@/features/shell/fileDrops";
+import { guardNativeMenu } from "@/features/shell/nativeMenu";
 // Browser recordings attached to composer drafts come back after a restart (before drafts load).
 import "@/features/recording/register";
 
@@ -24,6 +25,8 @@ startOutbox();
 resumeInterruptedNaming();
 // A file dropped outside a drop zone never replaces the app (the webview would open it).
 guardStrayFileDrops();
+// A right-click where the app has no menu shows none, instead of the browser's Back, Refresh and Save as.
+if (isTauri() && !isAndroid && !import.meta.env.DEV) guardNativeMenu();
 // Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z (Ctrl+Y) in every text field (WebKitGTK binds no key to undo).
 installFieldUndo();
 

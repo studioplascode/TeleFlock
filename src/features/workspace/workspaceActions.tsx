@@ -1,4 +1,4 @@
-import { Bot, FileDiff, GitBranchPlus, History, type LucideIcon, PanelTopClose, PencilLine, SquareArrowOutUpRight, SquareTerminal, SquareX, Trash2, X } from "lucide-react";
+import { Bot, FileDiff, FolderOpen, GitBranch, GitBranchPlus, History, type LucideIcon, PanelTopClose, PencilLine, Send, SquareArrowOutUpRight, SquareTerminal, SquareX, Trash2, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { create } from "zustand";
 import { type AgentView, aiNamingEnabled, core, draftKey, drafts, getAgentViews, getHostStates, navigate, suggestTitle, toApiError, useUi } from "@/core";
@@ -9,6 +9,9 @@ import {
   ContextMenuItem,
   ContextMenuLabel,
   ContextMenuSeparator,
+  ContextMenuSub,
+  ContextMenuSubContent,
+  ContextMenuSubTrigger,
   ContextMenuTrigger,
   DropdownMenu,
   DropdownMenuContent,
@@ -20,6 +23,7 @@ import {
   toastWhile,
 } from "@/design";
 import { andList } from "@/features/cleanup/idleShells";
+import { openThread } from "@/features/dispatch/openThread";
 import { versionBelow } from "@/features/hosts/version";
 import { ACTIONS } from "@/features/shell/vocab";
 import { openNewShell } from "@/features/terminal/lastTerminal";
@@ -31,6 +35,7 @@ import { confirmAction, promptText } from "./shared/overlays";
 import { tildify } from "./shared/paths";
 
 export type WorkspaceActionId =
+  | "newTask"
   | "review"
   | "newAgent"
   | "newShell"
@@ -463,7 +468,7 @@ export function workspaceActions(hostId: string, ws: Workspace): WorkspaceAction
   const bind = (fn: (h: string, w: Workspace) => Promise<void>) => () => fn(hostId, ws);
   const actions: WorkspaceAction[] = [
     { id: "newAgent", label: "New agent here", description: ACTIONS.newAgent.description, icon: Bot, group: "create", run: bind(newAgentIn) },
-    { id: "newShell", label: "New shell", icon: SquareTerminal, group: "create", run: bind(newShell) },
+    { id: "newShell", label: "New shell here", icon: SquareTerminal, group: "create", run: bind(newShell) },
   ];
   if (ws.repo) {
     actions.push({ id: "newWorktree", label: "New worktree from this repo", description: ACTIONS.newWorktree.description, icon: GitBranchPlus, group: "create", run: bind(newWorktreeFrom) });
@@ -517,39 +522,67 @@ export function workspaceActions(hostId: string, ws: Workspace): WorkspaceAction
   return actions;
 }
 
+/** A repository as its folder's row in the sidebar shows it: where its main checkout is, and that one's workspace while it is open. */
+export interface RepoFolder {
+  root: string;
+  main?: Workspace;
+}
+
+/**
+ * What applies to a repository as a whole, in menu order: its folder's row has these, the rows below it their own. An agent
+ * or a shell started here opens the main checkout when it isn't.
+ */
+export function repoActions(hostId: string, { root, main }: RepoFolder): WorkspaceAction[] {
+  return [
+    { id: "newTask", label: ACTIONS.newTask.label, description: ACTIONS.newTask.description, icon: Send, group: "create", run: async () => openThread({ hostId, repo: root }) },
+    { id: "newWorktree", label: ACTIONS.newWorktree.label, description: ACTIONS.newWorktree.description, icon: GitBranchPlus, group: "create", run: async () => useUi.getState().openDialog({ kind: "newWorktree", hostId, cwd: root }) },
+    { id: "newAgent", label: "New agent here", description: ACTIONS.newAgent.description, icon: Bot, group: "create", run: async () => (main ? newAgentIn(hostId, main) : openNewAgent({ hostId, folder: root })) },
+    { id: "newShell", label: "New shell here", icon: SquareTerminal, group: "create", run: async () => (main ? newShell(hostId, main) : openNewShell({ hostId, workspaceId: null, cwd: root, split: "tab" })) },
+    { id: "pastSessions", label: "Past sessions…", description: ACTIONS.pastSessions.description, icon: History, group: "manage", run: async () => openPastSessions({ hostId, cwd: root, workspaceId: main?.id }) },
+  ];
+}
+
+/**
+ * The actions of a workspace's row in the sidebar, less those on another row: its repository's (the folder above it) and its
+ * panes' (their rows below it). An only tab is the workspace itself, so tabs show from two on. `had`: what the pane sharing
+ * the row offers already.
+ */
+export function rowActions(hostId: string, ws: Workspace, had: readonly WorkspaceActionId[] = []): WorkspaceAction[] {
+  return workspaceActions(hostId, ws).filter(({ id, group }) => {
+    if (group === "tabs") return ws.tabs.length > 1 && !id.startsWith("openPane:") && !id.startsWith("closePane:");
+    return id !== "newWorktree" && !had.includes(id);
+  });
+}
+
 export interface WorkspaceActionsMenuProps {
   hostId: string;
   workspace: Workspace;
   /** The trigger (rendered with `asChild`). */
   children: ReactNode;
-  /** `dropdown` (click, default) or `context` (right-click / long-press). */
+  /** `dropdown` (click, default) or `context` (right-click / long-press: a sidebar row, `rowActions`). */
   mode?: "dropdown" | "context";
   home?: string;
   /**
-   * Context mode only: items shown first (a folded sidebar row's own pane actions), then the workspace's under
-   * its label. `leadingPanes` are the panes those items already cover: their open/close entries are dropped below.
+   * Context mode only: the items of the pane that shares the workspace's row; the workspace's are a submenu below them, less
+   * those `leading` has itself (`leadingHas`).
    */
   leading?: ReactNode;
-  leadingPanes?: readonly string[];
+  leadingHas?: readonly WorkspaceActionId[];
   /** Context mode: show only `leading` (a bulk menu over the selection), none of the workspace's own items. */
   leadingOnly?: boolean;
 }
 
-/** The workspace's actions by group, in menu order, less those of the panes `covered` elsewhere in the menu. */
-function actionGroups(hostId: string, workspace: Workspace, covered?: readonly string[]): WorkspaceAction[][] {
-  const actions = workspaceActions(hostId, workspace).filter((a) => {
-    const pane = a.id.startsWith("openPane:") ? a.id.slice(9) : a.id.startsWith("closePane:") ? a.id.slice(10) : undefined;
-    return pane === undefined || !covered?.includes(pane);
-  });
+/** Actions by group, in menu order. */
+function byGroup(actions: readonly WorkspaceAction[]): WorkspaceAction[][] {
   return (["create", "manage", "tabs", "danger"] as const).map((g) => actions.filter((a) => a.group === g)).filter((g) => g.length > 0);
 }
 
 /** Per-tab actions get the tab label as a heading before their first item. */
 const heading = (g: WorkspaceAction[], i: number) => (g[i]?.section && g[i]?.section !== g[i - 1]?.section ? g[i]?.section : undefined);
 
-/** The items, mounted only while their menu is open: a sidebar row's closed menu builds none each time the row changes. */
-function ContextItems({ hostId, workspace, covered }: { hostId: string; workspace: Workspace; covered?: readonly string[] }) {
-  return actionGroups(hostId, workspace, covered).map((g, i) => (
+/** The items, made (`of`) only while their menu is open: a sidebar row's closed menu builds none each time the row changes. */
+function ContextItems({ of }: { of: () => WorkspaceAction[] }) {
+  return byGroup(of()).map((g, i) => (
     <div key={g[0]?.group}>
       {i > 0 && <ContextMenuSeparator />}
       {g.map((a, j) => (
@@ -565,7 +598,7 @@ function ContextItems({ hostId, workspace, covered }: { hostId: string; workspac
 }
 
 function DropdownItems({ hostId, workspace }: { hostId: string; workspace: Workspace }) {
-  return actionGroups(hostId, workspace).map((g) => (
+  return byGroup(workspaceActions(hostId, workspace)).map((g) => (
     <div key={g[0]?.group}>
       <DropdownMenuSeparator />
       {g.map((a, j) => (
@@ -580,21 +613,38 @@ function DropdownItems({ hostId, workspace }: { hostId: string; workspace: Works
   ));
 }
 
-/** Ready-made menu of `workspaceActions` for the sidebar tree and board. */
-export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "dropdown", home, leading, leadingPanes, leadingOnly }: WorkspaceActionsMenuProps) {
+/** The right-click menu of a repository's folder in the sidebar (`repoActions`). */
+export function RepoActionsMenu({ hostId, repo, children }: { hostId: string; repo: RepoFolder; children: ReactNode }) {
+  return (
+    <ContextMenu>
+      <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
+      <ContextMenuContent>
+        <ContextItems of={() => repoActions(hostId, repo)} />
+      </ContextMenuContent>
+    </ContextMenu>
+  );
+}
+
+const MENU_H = "max-h-[min(560px,var(--radix-context-menu-content-available-height))]";
+
+/** Ready-made menu of `workspaceActions` for the sidebar tree and Review. */
+export function WorkspaceActionsMenu({ hostId, workspace, children, mode = "dropdown", home, leading, leadingHas, leadingOnly }: WorkspaceActionsMenuProps) {
   if (mode === "context") {
+    const items = <ContextItems of={() => rowActions(hostId, workspace, leadingHas)} />;
     return (
       <ContextMenu>
         <ContextMenuTrigger asChild>{children}</ContextMenuTrigger>
-        <ContextMenuContent className="max-h-[min(560px,var(--radix-context-menu-content-available-height))] overflow-y-auto">
-          {leading}
+        <ContextMenuContent className={MENU_H}>
+          {leading ?? items}
           {leading && !leadingOnly && (
             <>
               <ContextMenuSeparator />
-              <ContextMenuLabel className="truncate">Worktree · {workspace.label}</ContextMenuLabel>
+              <ContextMenuSub>
+                <ContextMenuSubTrigger icon={workspace.worktree ? <GitBranch /> : <FolderOpen />}>{workspace.worktree ? "Worktree" : "Workspace"}</ContextMenuSubTrigger>
+                <ContextMenuSubContent className={MENU_H}>{items}</ContextMenuSubContent>
+              </ContextMenuSub>
             </>
           )}
-          {!leadingOnly && <ContextItems hostId={hostId} workspace={workspace} covered={leadingPanes} />}
         </ContextMenuContent>
       </ContextMenu>
     );

@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import type { AgentView, HostEntry } from "@/core";
 import { coreStore } from "@/core/store/store";
-import type { CloseParams, CloseResult } from "@/core/gen";
-import { type CloseDeps, type CloseTarget, cardsLeaveSentence, cardsLeaving, closeConfirmText, runClose } from "./workspaceActions";
+import type { CloseParams, CloseResult, Workspace } from "@/core/gen";
+import { type CloseDeps, type CloseTarget, cardsLeaveSentence, cardsLeaving, closeConfirmText, repoActions, rowActions, runClose } from "./workspaceActions";
 
 const CHECKOUT = "/home/demo/.herdr/worktrees/teleflock/fix-reconnect";
 
@@ -119,6 +119,37 @@ describe("one Close", () => {
     expect(closeConfirmText(BASH, { running: ["x".repeat(80)] }).title).toBe(`${"x".repeat(47)}… is running here`);
     // a shell named after the command it runs isn't named twice
     expect(closeConfirmText({ kind: "pane", id: "w1:p2", name: "npm run dev" }, { running: ["npm run dev"] })).toMatchObject({ title: "npm run dev is running here", body: "Stop it and close?" });
+  });
+});
+
+describe("the sidebar's right-click menus", () => {
+  const pane = (id: string) => ({ id, focused: false, agent: "omp" });
+  const tree = (tabs: [string, string[]][]): Workspace =>
+    ({
+      id: "w2",
+      label: "fix/reconnect",
+      cwd: CHECKOUT,
+      order: 1,
+      repo: { name: "teleflock", root: "/home/demo/teleflock" },
+      worktree: { path: CHECKOUT, branch: "fix/reconnect", isLinked: true },
+      tabs: tabs.map(([id, panes]) => ({ id, label: id, panes: panes.map(pane) })),
+    }) as unknown as Workspace;
+  const ids = (actions: readonly { id: string }[]) => actions.map((a) => a.id);
+
+  const own = ["newAgent", "newShell", "review", "pastSessions", "rename", "removeWorktree", "close"];
+
+  test("a repository's options are on its folder; a worktree's row has its own, none of the folder's or its panes'", () => {
+    expect(ids(repoActions("h", { root: "/home/demo/teleflock" }))).toEqual(["newTask", "newWorktree", "newAgent", "newShell", "pastSessions"]);
+    expect(ids(rowActions("h", tree([["t1", ["p1", "p2"]]])))).toEqual(own);
+  });
+
+  test("tabs have no row, so from two on the worktree's row can name and close each", () => {
+    const tabs = ids(rowActions("h", tree([["t1", ["p1"]], ["t2", ["p2"]]]))).filter((id) => !own.includes(id));
+    expect(tabs).toEqual(["renameTab:t1", "closeTab:t1", "renameTab:t2", "closeTab:t2"]);
+  });
+
+  test("what the pane sharing the row offers is not offered twice", () => {
+    expect(ids(rowActions("h", tree([["t1", ["p1"]]]), ["review"]))).toEqual(own.filter((id) => id !== "review"));
   });
 });
 

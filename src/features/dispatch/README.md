@@ -66,6 +66,9 @@ export function dispatchBranches(threads, hostId, root): Set<string>;           
 export function chatHostsOf(states, ids): string[];                             // the hosts of ids whose daemon starts chats (HostInfo.chats)
 export function chatRefusal(world, target): { title; description? } | null;     // why target can't take a chat (daemon from before chats or not known yet; Auto: no host of the group starts chats), CHATS_NEED_UPDATE words
 
+// src/features/dispatch/openThread.ts — "New task" of a repository's folder in the sidebar, "Open" on the drafts toast
+export function openThread(thread: { hostId; repo }): void; // Dispatch on that repository (or the chats) of that host
+
 // src/features/dispatch/openChat.ts — "New chat" (palette, phone create sheet)
 export function openChat(): void; // Dispatch on its current target (last host or group, else the first host) with "No folder · chat" picked and the task box focused
 

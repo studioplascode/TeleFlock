@@ -19,15 +19,18 @@ export function openPastSessions(opts?: { hostId?: string; cwd?: string; workspa
 
 // @/features/workspace/workspaceActions
 export interface WorkspaceAction {
-  id: "review" | "newAgent" | "newShell" | "newWorktree" | "pastSessions" | "rename" | "close" | "removeWorktree"
-    | `renameTab:${string}` | `closeTab:${string}` | `closePane:${string}`;
+  id: "newTask" | "review" | "newAgent" | "newShell" | "newWorktree" | "pastSessions" | "rename" | "close" | "removeWorktree"
+    | `renameTab:${string}` | `openPane:${string}` | `closeTab:${string}` | `closePane:${string}`;
   label: string; icon: LucideIcon; description?: string /* menu tooltip, from ACTIONS */; danger?: boolean; group: "create" | "manage" | "tabs" | "danger";
   section?: string;                     // tab label for per-tab actions
   run(): Promise<void>;                 // owns its confirms/toasts/errors; never rejects
 }
 export function workspaceActions(hostId: string, ws: Workspace): WorkspaceAction[];   // pure
-export function WorkspaceActionsMenu(props: { hostId: string; workspace: Workspace; children: ReactNode; mode?: "dropdown" | "context"; home?: string; leading?: ReactNode; leadingPanes?: readonly string[] }): JSX.Element;
-// context mode: `leading` items first (the sidebar's folded one-pane row puts its pane's own actions there), then the workspace's under a "Worktree · label" heading; `leadingPanes` pane ids' openPane/closePane entries are dropped as already covered.
+export function rowActions(hostId: string, ws: Workspace, had?: readonly WorkspaceActionId[]): WorkspaceAction[];     // a sidebar row's: less the repository's (on its folder), the panes' (on their rows), an only tab's, and `had`
+export function repoActions(hostId: string, repo: RepoFolder /* { root, main? } */): WorkspaceAction[];               // the repository's folder row: newTask, newWorktree, newAgent, newShell, pastSessions
+export function RepoActionsMenu(props: { hostId: string; repo: RepoFolder; children: ReactNode }): JSX.Element;       // its right-click menu
+export function WorkspaceActionsMenu(props: { hostId: string; workspace: Workspace; children: ReactNode; mode?: "dropdown" | "context"; home?: string; leading?: ReactNode; leadingHas?: readonly WorkspaceActionId[]; leadingOnly?: boolean }): JSX.Element;
+// dropdown (Review's button): all of workspaceActions. context (a sidebar row): rowActions; with `leading` (the items of the pane that shares the row) they are a submenu below those, less `leadingHas`.
 export function openReview / newAgentIn / newWorktreeFrom / revealPastSessions / newShell / renameWorkspace / closeWorkspace / removeWorktree: (hostId: string, ws: Workspace) => Promise<void>;
 export function renameTab(hostId: string, tab: Tab): Promise<void>;
 export function closeTab(hostId: string, ws: Workspace, tab: Tab): Promise<void>;   // group-close refusal → toast with "Close workspace…"
