@@ -5871,7 +5871,7 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-teleflock-android"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "jni 0.21.1",
  "log",
@@ -6016,7 +6016,7 @@ dependencies = [
 
 [[package]]
 name = "teleflock"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "base64 0.22.1",
  "block2",
@@ -6088,7 +6088,7 @@ dependencies = [
 
 [[package]]
 name = "tf-client"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "async-compression",
  "async-trait",
@@ -6125,7 +6125,7 @@ dependencies = [
 
 [[package]]
 name = "tf-collab"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -6145,7 +6145,7 @@ dependencies = [
 
 [[package]]
 name = "tf-devserver"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "axum",
  "clap",
@@ -6164,7 +6164,7 @@ dependencies = [
 
 [[package]]
 name = "tf-dictation"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "block2",
  "bzip2",
@@ -6189,7 +6189,7 @@ dependencies = [
 
 [[package]]
 name = "tf-herdr"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -6201,7 +6201,7 @@ dependencies = [
 
 [[package]]
 name = "tf-hostd"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "aes-gcm 0.10.3",
  "anyhow",
@@ -6244,7 +6244,7 @@ dependencies = [
 
 [[package]]
 name = "tf-proto"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -6254,7 +6254,7 @@ dependencies = [
 
 [[package]]
 name = "tf-transport"
-version = "0.10.3"
+version = "0.10.4"
 dependencies = [
  "async-trait",
  "bytes",
