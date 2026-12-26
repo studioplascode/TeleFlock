@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Automation triggers lab setup (architecture §3.11 "Automations: triggers, GitHub watch, API trigger, event
-# runs", §3.39 "Best of a fan-out"): a lab herdr server, tf-hostd and real omp on the models lab's mock
-# Anthropic provider (scripts/lab/models/mock.ts, one signed-in account with a fake token, so the runs'
+# runs"): a lab herdr server, tf-hostd and real omp on the models lab's mock Anthropic provider
+# (scripts/lab/models/mock.ts, one signed-in account with a fake token, so the runs'
 # agents start and answer), a git repository whose `origin` is https://github.com/lab/repo.git (never
 # fetched: there is no network), and a fake gh (./gh) first on the lab tf-hostd's PATH that plays GitHub's
 # REST API for lab/repo from <lab>/gh/{pulls,issues,releases}.json, and a fake glab (./glab) beside it that
@@ -122,7 +122,7 @@ fi
 start mock "$logs/mock.out" env "MOCK_LOG=$logs/mock.log" "MOCK_PORT=$mock_port" bun "$models/mock.ts"
 wait_for "mock (127.0.0.1:$mock_port)" 20 "${enter[@]}" bash -c "exec 2>/dev/null 3<>/dev/tcp/127.0.0.1/$mock_port"
 # The fake gh first on the daemon's own PATH too (its login shell's PATH comes from .profile above).
-start hostd "$logs/hostd.stderr" bash -c "PATH=$root/bin:\$PATH TF_HOSTD_LOG=info,tf_hostd::automations=debug,tf_hostd::bestof=debug exec $hostd --relay-port $relay daemon"
+start hostd "$logs/hostd.stderr" bash -c "PATH=$root/bin:\$PATH TF_HOSTD_LOG=info,tf_hostd::automations=debug exec $hostd --relay-port $relay daemon"
 wait_for "tf-hostd daemon" 30 test -S "$home/run/hostd.sock"
 inns bash -lc 'command -v gh' | grep -qx "$root/bin/gh" || { echo "setup: the fake gh is not first on the lab login shell's PATH" >&2; exit 1; }
 inns bash -lc 'command -v glab' | grep -qx "$root/bin/glab" || { echo "setup: the fake glab is not first on the lab login shell's PATH" >&2; exit 1; }

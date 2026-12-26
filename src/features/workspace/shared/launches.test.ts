@@ -28,7 +28,7 @@ function launch(over: Partial<LaunchSpec<{ prompt: string }, Started>> = {}) {
     label: "Starting push",
     what: "push",
     failed: "Couldn't start push",
-    names: ["push"],
+    name: "push",
     form: { prompt: "Fix the login" },
     drafts: [PROMPT],
     run: () => {

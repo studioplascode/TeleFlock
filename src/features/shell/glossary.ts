@@ -25,7 +25,6 @@ export const GLOSSARY = {
   advisor: { term: "Advisor", text: "A second model omp consults on hard steps. Its cost counts toward the session." },
   btw: { term: "BTW", text: "Side questions answered without interrupting the agent (/btw)." },
   dispatch: { term: "Dispatch", text: "Send a task like a message: it gets its own worktree and agent." },
-  fanOut: { term: "Fan out", text: "Run one task on several agents at once, each in its own worktree, and keep the best." },
   markDone: { term: "Mark done", text: "Moves a card to Done. The worktree and session stay; drag it back to reopen." },
   stale: { term: "Stale", text: "The last known state of a host that is offline. Frozen until it reconnects; what you send its agents waits for it." },
   collab: { term: "Session sharing", text: "omp's collab: TeleFlock joins each session as a private guest on the host, so it sees it live." },

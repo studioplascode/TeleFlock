@@ -336,8 +336,6 @@ async fn async_main(paths: Paths, relay_port: u16, bound: crate::ipc::Bound) -> 
     crate::automations::start(&daemon);
     // TeleFlock's agent tools: the bridges' `call`s, under the host's policy (§3.37).
     crate::agent_tools::start(&daemon);
-    // Fan-out best-ofs: their judges start when the variants are done, with no app connected (§3.39).
-    crate::bestof::start(&daemon);
     // Collision radar: worktrees whose changes meet, read while an app looks (§3.44).
     crate::radar::start(&daemon);
     // Dev servers on agents' cards: what their omp sessions started that listen, while an app looks (§3.48).

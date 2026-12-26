@@ -1,4 +1,4 @@
-/** Branch / agent-name slugs derived from free text (fan-out, dispatch). */
+/** Branch / agent-name slugs derived from free text (Dispatch, New worktree's auto name). */
 
 /** Lowercase `[a-z0-9-]` slug, at most `max` chars. */
 export function slugify(s: string, max: number): string {

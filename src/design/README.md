@@ -12,7 +12,7 @@ No `:has()` on `body`, `html` or any other element that holds much of the page. 
 
 ## Names, and what stands beside them
 
-Agent and fan-out names run to 32 characters, start alike and differ at the end. `CutName {name}` cuts one in its middle ("harden-ssh… -careful"; `splitName`), whole where it fits and in its tooltip. `SpareText {text}` is what comes second on the line (a branch, a tool): it takes only the room that is left, truncates, and goes where less than four characters of it would show.
+Agent names run to 32 characters, and those of related tasks start alike and differ at the end. `CutName {name}` cuts one in its middle ("harden-ssh… -careful"; `splitName`), whole where it fits and in its tooltip. `SpareText {text}` is what comes second on the line (a branch, a tool): it takes only the room that is left, truncates, and goes where less than four characters of it would show.
 
 ## Focus in dialogs
 

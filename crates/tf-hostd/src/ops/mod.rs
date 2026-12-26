@@ -249,7 +249,6 @@ pub async fn dispatch(ctx: &Arc<Ctx>, req: HostMethod, client: &ClientHandle) ->
         "skills" | "plugins" => Box::pin(plugins::handle(ctx, req)),
         "rules" => Box::pin(rules::handle(ctx, req)),
         "automation" => Box::pin(automation::handle(ctx, req, client)),
-        "fanout" => Box::pin(crate::bestof::handle(ctx, req)),
         "pulls" => Box::pin(pulls::handle(ctx, req, client)),
         "prFeedback" => Box::pin(crate::prfeedback::handle(ctx, req, client)),
         "radar" => Box::pin(crate::radar::handle(ctx, req)),

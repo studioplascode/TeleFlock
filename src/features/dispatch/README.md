@@ -140,15 +140,10 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   its menu leaves out the branches of Dispatch's worktrees, `dispatchBranches`, and old
   `dispatch/*` ones). The last target, the last repo per target and each thread's mode are
   remembered. Picking a repo (chip menu, empty-state chips, Browse…) or a mode puts focus in the
-  task box. With no recent repos the empty state offers "Browse for a repository…". Beside the
-  send button (phones: right under the composer, so the footer keeps the model pill readable),
-  "Fan out" (`Split`, tooltip `ACTIONS.fanOut`; repository threads only, single host or Auto, never
-  a chat or a folder that is no repository) hands the task
-  to the Fan out dialog: host (Auto: the host the next send would go to), repo and the current
-  draft's text, on its task step (`openDialog({ kind: "fanOut", …, handoff })`). Once a variant
-  got the task, the dialog clears that Dispatch draft's text if it still holds what it took
-  (images and files stay). Under the composer: "New worktree" (not for a folder that is no
-  repository) opens that dialog prefilled with the host and repo. The composer block is a
+  task box. With no recent repos the empty state offers "Browse for a repository…". Under the
+  composer (phones: until the thread has its first message): "New worktree" (repository threads
+  only, never a chat or a folder that is no repository) opens that dialog prefilled with the host
+  (Auto: the host the next send would go to) and repo. The composer block is a
   `data-toast-anchor`: toasts (a persistent needs-you one too) sit above it, never over the task
   box or its send button.
 - In this folder (`inPlace[threadKey]`, per thread; `folders[threadKey]` for a folder that is no
@@ -173,7 +168,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   start chats (`chatRefusal`): a host whose daemon has no `HostInfo.chats` (`CHATS_NEED_UPDATE`
   words, the update hint as tooltip) or that was never heard from ("offline"), a group none of
   whose hosts start chats. Picked, the chip reads "No folder · chat", there is no base chip, no
-  trust and no Fan out button or New worktree link, and the hint, placeholder and empty thread say each
+  trust and no New worktree link, and the hint, placeholder and empty thread say each
   message starts an omp agent in a new folder of its own on the host (under `HostInfo.chats`), no
   repository. Images, videos, large pastes, templates, plan and More agent options work as for a
   repository. A send is `agent.start { target: { kind: "chat" }, spec }` with the same spec as a
@@ -303,7 +298,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   the levels of the model the choice runs (`thinkingChoices(models, mainSelector(model, roles, own))`): the host
   default's and a role's model too, so `max` shows wherever the model has it (Opus 5.5), `auto` with any reasoning
   model, every level while the catalog doesn't say; a level the new model lacks falls back to Default when the model
-  changes. New worktree / New agent (`AgentFields`) offer the same, Automations and Fan out the full level list.
+  changes. New worktree / New agent (`AgentFields`) and Automations offer the same.
   **Plan** and **Goal** (footer toggles, also in the menu; omp starts in one mode, so each turns the other off):
   in Goal mode the task (a template's framing included, video lines too) becomes the agent's goal, `command:
   "/goal set <task>"` (`goalCommand`: one line, line breaks folded into spaces; images follow it as the next prompt),
@@ -324,7 +319,7 @@ scales images > 3 MB to ≤ 2560 px and adds them within the caps, as the sessio
   (`toolPlan.ts`, `useStepFit`), what a dispatch needs least first: Plan drops its word and More options what is set,
   then More options and Goal go into the composer's ⋯, then the model pill shortens to its first word, then attach, Plan
   and the microphone go into ⋯ too (the pill, ⋯ and Send stay; ⋯ is tinted while a toggle in it is on); why sending is
-  impossible is the placeholder there (a line above the box while a draft hides it). A template's prompt frames the message (as in Fan out). With
+  impossible is the placeholder there (a line above the box while a draft hides it). A template's prompt frames the message. With
   Settings → New agents → AI naming on (and the host's omp able to answer), the entry first goes through
   `naming`: omp's tiny model suggests the
   slug (`suggestBranch`, 10 s cap, "Naming…" on the card, ✨ beside the result); otherwise, on no

@@ -197,7 +197,7 @@ back to, the desktop sidebar lights it, and phones slide between the two as a pu
 
 `useUi(sel?)` (zustand; `.getState()`): `dialog: UiDialog | null`, `openDialog`, `closeDialog`,
 `paletteOpen`/`setPalette`, `answerNextOpen`/`setAnswerNext` (AppEvent `answerNext` opens it),
-`split`/`setSplit`, `sidebarCollapsed`/`toggleSidebar` (persisted), `selectedKey`/`select`, `focusMode`/`setFocusMode`. Dialog kinds include `fanOut { hostId?, cwd?, prompt? }`.
+`split`/`setSplit`, `sidebarCollapsed`/`toggleSidebar` (persisted), `selectedKey`/`select`, `focusMode`/`setFocusMode`.
 AppEvent `openAgent` navigates to the session; `openPresented` (a system notification about a presented
 document) is handled by `src/features/notify` (`openPresented`: the session with the document in the viewer).
 

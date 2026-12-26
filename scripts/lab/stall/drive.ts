@@ -257,7 +257,11 @@ const steps: Step[] = [
 		name: "leave",
 		prep: async () => {
 			await board();
-			await page.click(button("document", /^\s*New agent/), "New agent");
+			await page.key("k", 2);
+			const newAgent = "[...document.querySelectorAll('[cmdk-item]')].find(e => /^New agent/.test(e.innerText))";
+			await page.until(newAgent, 15);
+			await Bun.sleep(300);
+			await page.click(newAgent, "New agent");
 			await page.until(`${dialog} && ${button(dialog, /Start agent/)}`, 15);
 			await Bun.sleep(400);
 			await page.click(`${dialog}.querySelector('input[placeholder]')`, "the name field");

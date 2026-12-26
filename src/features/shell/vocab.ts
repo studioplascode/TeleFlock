@@ -125,7 +125,6 @@ export const ACTIONS = {
   newChat: { label: "New chat", description: "Ask an agent anything: no repository or folder needed" },
   newWorktree: { label: "New worktree", shortcut: "N", description: "Choose the branch, base and agent yourself" },
   newAgent: { label: "New agent", description: "Start omp in a checkout you already have" },
-  fanOut: { label: "Fan out", description: "One task on 2–5 agents, each in its own worktree; keep the best" },
   openFolder: { label: "Open folder", description: "Add any folder as a workspace, with or without an agent" },
   pastSessions: { label: "Past sessions", description: "Resume an earlier omp session in a new pane" },
   quickCapture: { label: "Quick capture", description: "A small box over any app: send a task, paste a screenshot, answer the next question" },

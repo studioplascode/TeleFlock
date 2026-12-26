@@ -20,10 +20,10 @@ export function soleRow<A, S>({ agents, shells }: WorkspaceRows<A, S>): { kind: 
 
 /**
  * Whether a folded row's workspace and pane are called the same, so that one of the names says it: an agent `fix-login` in
- * the worktree `fix-login` or `feat/fix-login`, a fan-out's agent `shortcuts-fast` on its branch `fanout/shortcuts/fast`.
+ * the worktree `fix-login` or `feat/fix-login`.
  */
 export function sameName(workspace: string, pane: string): boolean {
-  const parts = workspace.trim().toLowerCase().split("/");
+  const place = workspace.trim().toLowerCase();
   const name = pane.trim().toLowerCase();
-  return parts.some((_, i) => parts.slice(i).join("-") === name);
+  return place === name || place.endsWith(`/${name}`);
 }

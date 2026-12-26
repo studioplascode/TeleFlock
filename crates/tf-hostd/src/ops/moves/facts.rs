@@ -368,7 +368,7 @@ pub async fn git_facts(cwd: &Path, network: bool) -> Result<Option<GitFacts>, Ap
     g.default_branch = git::default_branch(t).await.map(|d| d.name);
     if let (Some(branch), Some(remote)) = (g.branch.clone(), g.remote.clone()) {
         let tracking = format!("refs/remotes/{remote}/{branch}");
-        // Always asked anew (not `fetch_branch`'s 20 s fan-out cache): the job re-checks right
+        // Always asked anew (not `fetch_branch`'s 20 s cache): the job re-checks right
         // before pushing, and a remote that changed since the preflight must be seen.
         let fetched = if network {
             let refspec = format!("refs/heads/{branch}");

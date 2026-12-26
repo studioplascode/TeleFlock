@@ -78,15 +78,16 @@ the host editor (`useUi().dialog.kind === "hostEditor"`), the "make this host li
 `src/features/hostSync`), the shortcuts sheet (`kind: "shortcuts"`) and the toaster.
 
 ## Desktop sidebar
-Top to bottom: **＋ New task** (`D`, opens Dispatch) · launcher row (New worktree · New agent · Fan out ·
-Open folder · Past sessions; labelled from 240 px, wrapping onto a second or third row, icon-only below; drag the right edge to
-resize, double-click resets) · nav rows Board · Inbox (badge = needs plus decided-for-you count, sunset while something needs
+Top to bottom: **＋ New task** (`D`, opens Dispatch) · Open folder and Past sessions, side by side at every width (in the 64 px
+rail their icons, one above the other; drag the right edge to resize, double-click resets) · nav rows
+Board · Inbox (badge = needs plus decided-for-you count, sunset while something needs
 you, calm neutral with only decisions; dot = unread updates) · Pull requests (when a host has them) · one row of icon-only
 buttons under them: Activity · Usage (Flock Wrapped opens from it, and Usage stays lit while it is open) · Automations · Wall ·
 Browser (not on Android), evenly spread across the width (fits at the 220 px minimum; each has the view's tooltip with its key,
 `aria-label` = the view's label, `aria-current` and a tinted accent pill when active; in the 64 px rail they stack in a column
 like the other icons) · WORKSPACES tree (all remaining height) · footer ⚙ Settings + collapse. Labels, keys and
-tooltips come from `vocab.ts`. Hosts are not in the sidebar: the title bar's host pill (`HostPill`, `TitleBarParts.tsx`) is the one
+tooltips come from `vocab.ts`. New worktree (`N`) and New agent start from the palette, a repository's + and a worktree's menu.
+Hosts are not in the sidebar: the title bar's host pill (`HostPill`, `TitleBarParts.tsx`) is the one
 place for them. Its menu has a row per host (colour swatch · name · latency, with CPU, RAM and disk while online; ✓ when
 the flock is filtered to it): clicking filters to that host (again: back to all hosts), a host that isn't online shows its
 phase and verb (Connect / Retry / Sign in / Verify) and clicking runs it; below: Connect/Disconnect and Edit for the filtered host,
@@ -126,7 +127,7 @@ label), with the other muted after it (left out when both say the same, `sameNam
 New shell, Review, Remove worktree…, …); the pane's own open/close entries are not repeated (`leadingPanes`). Two or more
 rows keep the worktree row with its panes under it (the worktree row's click opens Review, as before). What is muted takes
 the room that is left and goes first (`SpareText`); an agent's name gives way in its middle (`CutName`: "harden-ssh… -careful"),
-since a fan-out's names differ at their ends.
+since the names of related tasks differ at their ends.
 
 ## Keyboard (desktop, spec §6)
 `SHORTCUTS` in `keyboard.ts` feeds the `?` sheet and is built from `vocab.ts` (`ACTIONS`, `VIEWS`, `SEND_KEYS`);

@@ -12,7 +12,6 @@ import { tildify } from "../workspace/shared/paths";
 import { RefreshNote } from "../workspace/shared/RefreshNote";
 import { useHostQuery } from "../workspace/shared/useHostQuery";
 import { WorkspaceActionsMenu } from "../workspace/workspaceActions";
-import { FanOutSiblings } from "./FanOutSiblings";
 import { BaseRef, DiffBody, DiffControls, DiffFilesRail, DiffSkeleton, MobileFilePage, ViewedProgress, useDiffKeys, useDiffReview } from "./DiffPane";
 import { DiffBar, type MarkdownView } from "./diff/DiffViewer";
 import type { MediaView } from "./diff/MediaPreview";
@@ -321,7 +320,6 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
           </div>
           {refreshNote}
           {diff.data?.truncated && <Chip tone="needs-you">Patch truncated: very large diff</Chip>}
-          <FanOutSiblings hostId={hostId} workspaceId={workspaceId} />
           <AnimatePresence>{working.length > 0 && <LiveBanner hostId={hostId} working={working} compact />}</AnimatePresence>
         </div>
         <div className="min-h-0 flex-1 px-3">
@@ -433,7 +431,6 @@ export function ReviewView({ hostId, workspaceId, file }: { hostId: string; work
           </Tooltip>
         )}
       </header>
-      <FanOutSiblings hostId={hostId} workspaceId={workspaceId} />
       <AnimatePresence>{working.length > 0 && <LiveBanner hostId={hostId} working={working} />}</AnimatePresence>
       <div ref={bodyRef} className="flex min-h-0 flex-1 gap-3">
         <AnimatePresence initial={false}>{hasFiles && filesRail && <DiffFilesRail review={review} filterRef={filterRef} />}</AnimatePresence>

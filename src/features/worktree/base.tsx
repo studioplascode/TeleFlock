@@ -31,11 +31,10 @@ export function remoteOf(list: BranchList | undefined, ref: string): [string, st
 }
 
 /** Command-preview line for hostd's best-effort fetch of a remote-tracking base (null for local bases). */
-export function fetchPreview(list: BranchList | undefined, ref: string, branches: "one" | "many" = "one"): PreviewLine | null {
+export function fetchPreview(list: BranchList | undefined, ref: string): PreviewLine | null {
   const r = remoteOf(list, ref);
   if (!r) return null;
-  const which = branches === "one" ? "the new branch doesn't" : "new branches don't";
-  return { argv: ["git", "fetch", shellQuote(r[0]), shellQuote(r[1])], note: `fetched first (skipped when offline); ${which} track ${ref}` };
+  return { argv: ["git", "fetch", shellQuote(r[0]), shellQuote(r[1])], note: `fetched first (skipped when offline); the new branch doesn't track ${ref}` };
 }
 
 /** Base select options: the default base first, then the local default branch, other branches, HEAD. */

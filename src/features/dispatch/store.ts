@@ -521,7 +521,7 @@ async function specOf(e: DispatchEntry, hostId: string): Promise<AgentSpec> {
     model: e.options.model === DEFAULT ? undefined : e.options.model,
     thinking: e.options.thinking === DEFAULT ? undefined : e.options.thinking,
     plan: e.options.plan && !goalOn,
-    // A command runs as typed; a task gets a template's own instructions framing it (as in Fan out).
+    // A command runs as typed; a task gets a template's own instructions framing it.
     // In goal mode the framed task is the goal (one line: omp's `/goal set` takes one), its images follow it.
     ...(e.command ? { command: e.command } : goalOn ? { command: goalCommand(framed) } : { prompt: framed }),
     ...(images ? { images } : {}),

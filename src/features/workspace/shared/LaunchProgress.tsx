@@ -31,7 +31,7 @@ export function WorkingPanel({ launch: { hostId, label, detail, since } }: { lau
 }
 
 /** Says that a launch goes on without its dialog, and when its host has gone quiet. */
-export function LeaveHint({ hostId }: { hostId: string }) {
+function LeaveHint({ hostId }: { hostId: string }) {
   const silent = useHosts((s) => s.status[hostId]?.silentSince !== undefined);
   return (
     <p className="mx-auto max-w-sm text-center text-xs text-mute">

@@ -9,7 +9,7 @@ export type GroupBy = "status" | "repo";
 interface BoardState {
   /** Repo name filter (`null` = all repos). Host filter lives in core (`useHosts().filter`). */
   repo: string | null;
-  /** The "Filter agents…" text: kept while the app runs, never over a restart (a fan-out's would hide the next day's agents). */
+  /** The "Filter agents…" text: kept while the app runs, never over a restart (it would hide the next day's agents). */
   q: string;
   groupBy: GroupBy;
   /** Card order inside each lane (desktop and phone); kept on this device (localStorage "tf.board"). */

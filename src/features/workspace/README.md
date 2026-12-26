@@ -38,17 +38,6 @@ export function useGoingAway(hostId: string, id: string | undefined): boolean;  
 export function cardsLeaving(hostId: string, t: { workspaceId?: string; path: string }): AgentView[];
 export function cardsLeaveSentence(cards: readonly { id: string; name: string; kind: string }[]): string | null;   // Past sessions named only for omp cards
 
-// @/features/worktree/FanOutDialog       kind "fanOut" { hostId?, cwd?, prompt?, handoff?: { draftKey, text } }
-export function FanOutDialog(): JSX.Element | null;   // N worktrees fanout/<slug>/<variant>, agents <slug>-<variant>; finishes on the board with q = slug
-// "Use the best of these" (hosts with HostInfo.bestOf, ≥ 0.10.0; remembered per host with the judge's model and thinking, draft
-// "fanOut.bestOf"): once every variant runs, `fanout.bestOf` with their branches, folders, agents and models; tf-hostd waits for
-// them, then starts the judge in fanout/<slug>/best (named by worktree/bestOf.ts judgeName, tf-hostd's rule). With variants failed
-// it waits for a retry, "Compare N" or any way out of the dialog (board button, Esc, ✕, backdrop), which all register it over the
-// variants running (a refusal: a toast); variants retried after Compare join it once they run. Its row shows tf-hostd's answer
-// (waiting with Cancel, a judge that already started, failed, cancelled) and names variants that ran too late to be judged.
-// `handoff` (Dispatch's Fan out button): that draft's text is cleared once a variant got the task, if it still holds `text`.
-export function parseFanOutBranch(branch?: string): { slug: string; variant: string } | null;
-
 // @/features/workspace/shared — what every feature uses while a host takes its time
 export function confirmAction(words: ConfirmWords, later?: Promise<Partial<ConfirmWords>>): Promise<boolean>;   // `later` rewords the open confirm once the host said more (`confirmLabel: null`: nothing to confirm after all); it may be confirmed before
 export function useHostQuery(hostId, method, params, opts?: { keep?: boolean }): HostQuery<Result>;   // `keep`: the last answer (24 kept in memory) shows at once when a view asks the same again, and stays beside the error when that fails (hostAnswers.ts, tested)
@@ -57,8 +46,8 @@ export function RefreshNote(props: { query: HostQuery<unknown>; polled?: boolean
 // Templates (Settings.templates): picker + "Save as template" live inside AgentFields (New worktree / New agent);
 // helpers in workspace/shared/templates.tsx (applyTemplate, matchingTemplate, saveDraftAsTemplate).
 // Agent options (workspace/shared/AgentOptions.tsx): <AgentOptions summary={chips} defaultOpen?>{<AgentOptionsSection title note? action?>…}</AgentOptions>,
-// a collapsed "Agent options" box whose header shows each section's chip; in AgentFields (New worktree / New agent),
-// each Fan out variant and the automation editor (Dispatch: "More agent options" dialog). Sections: model presets
+// a collapsed "Agent options" box whose header shows each section's chip; in AgentFields (New worktree / New agent)
+// and the automation editor (Dispatch: "More agent options" dialog). Sections: model presets
 // (features/agentRoles ModelPresetsSection, below); the agent's own
 // model roles + fallback chains (features/agentRoles AgentRolesSection → AgentSpec.roleModels / fallbackChains; the
 // launch preview then adds `--config <tf-hostd home>/agent-config/<this agent>.yml`, and an own `default` role replaces
@@ -79,16 +68,13 @@ export function RefreshNote(props: { query: HostQuery<unknown>; polled?: boolean
 // Demo (`src/core/demo/engine.ts` settings): "Opus everywhere" (opus-5 · high for the main model and every chat role, no
 // fallback away from Anthropic: the one-model cyber review) and "Cheap subagents" (task / smol on luna, Anthropic falls
 // back to GPT-5.5).
-// Branch/agent slugs from free text: workspace/shared/slug.ts (slugify, slugFromPrompt), used by Fan out and Dispatch.
+// Branch/agent slugs from free text: workspace/shared/slug.ts (slugify, slugFromPrompt), used by Dispatch and New worktree.
 // AI naming (omp's tiny model via @/core ai.ts; marks/buttons in workspace/shared/ai.tsx), each with its deterministic fallback:
 //   New worktree: "Name it from the task" (new branch, empty name) → suggestBranch at Create (worktree/autoName.ts dedupes
 //   vs existing branches; fallback baseSlug), agent name → suggestAgentName (fallback: from the branch);
-//   New agent: suggestAgentName placeholder, used on Start (≤ 2 s wait); Fan out: suggestBranch for the untouched slug;
+//   New agent: suggestAgentName placeholder, used on Start (≤ 2 s wait);
 //   Rename workspace / session: "✨ Suggest" → suggestTitle; Save as template: name prefilled by suggestTemplateName.
 //   promptText({ suggest?, prefill? }) in shared/overlays.tsx carries the last two.
-// Review shows a "Compare" sibling switcher (review/FanOutSiblings.tsx) for fanout/* branches, with the fan-out's best of
-// (worktree/BestOfChip.tsx: useBestOfs lists them, again every 10 s while one waits; Cancel while it waits; the trophy only on a
-// worktree tf-hostd made for a judge).
 
 // @/features/review/ReviewView           route #/review/:hostId/:workspaceId[?file=<path>]
 export function ReviewView(props: { hostId: string; workspaceId: string; file?: string }): JSX.Element;
@@ -112,26 +98,25 @@ export function FolderBrowser(props: { hostId: string; mode: "repo" | "folder"; 
   at once when nothing runs, else one plain confirm naming what runs ("npm run dev is running here" / "Stop it and close
   bash?"), then `stop`. A main checkout closes alone; its worktrees stay. Hosts before 0.10.0 (`unknown_method`) get the
   older confirm-then-close; their group refusal says it needs TeleFlock 0.10.0 or newer on the host.
-- Base of a new worktree branch (`worktree/base.tsx`, New worktree + Fan out): the untouched Base select shows the
+- Base of a new worktree branch (`worktree/base.tsx`, New worktree): the untouched Base select shows the
   host's `defaultBase` (`origin/main`) and sends no `base` (hostd fetches it, forks, drops the upstream); the preview
   shows the fetch and `--base`. Explicit picks (local `main`, HEAD, any branch) are sent. Older hosts without
   `defaultBase` get the shown ref (default branch, else HEAD).
 - Keyboard (`shared/useWizardKey.ts`): Ctrl/⌘+Enter does what the primary button of the step does, from any field, in New
-  worktree, Fan out and New agent; a held key counts once. A step opens with the focus in its first field (New worktree's
+  worktree and New agent; a held key counts once. A step opens with the focus in its first field (New worktree's
   agent step: in the prompt).
 - Long forms say when they open on text from before, and how to begin again (`shared/KeptNote.tsx`).
-- Launches (`shared/launches.ts`: New agent, New worktree, Fan out, Past sessions). A launch lives in one store, not in its
+- Launches (`shared/launches.ts`: New agent, New worktree, Past sessions). A launch lives in one store, not in its
   dialog: `startLaunch(spec)`; the dialog shows it (`useLaunchForm` / `useShownLaunch`) and can be left at any moment ("Keep
   working", Esc, ✕, the backdrop). While it stays open: progress, then a success burst and the new agent's session as soon as
   it appears in host state (the pane's terminal after 15 s). Left: a running toast ("Show"), then the outcome, up ("Open
   session") or failed with the host's reason and hint ("Try again…" brings the dialog back with the form as it was sent).
   - A form's drafts are cleared once its launch worked, unless they were changed since. The form is held while its launch is on
     its way, so it can't be sent twice: opening the dialog there again shows the launch, "Start another" goes on to the next
-    form of that place (`nth`: draft keys of its own), and its agent names count as taken (`useNamesTaken`).
+    form of that place (`nth`: draft keys of its own), and its agent's name counts as taken (`useNamesTaken`).
   - An answer that never came (timeout, connection lost after asking) is no plain failure: the toast says to look on the
     board, and the launch counts as up once the board shows what it asked for (`find`, 10 min).
-  - Fan out (`worktree/fanOutLaunch.ts`): one launch for all variants; with some failed it is a failed launch whose retry
-    starts only those. Tests: `shared/launches.test.ts`, `worktree/fanOutLaunch.test.ts`.
+  - Tests: `shared/launches.test.ts`.
 - An action whose menu or dialog is gone says that it is under way (`toastWhile`: closing, renaming, removing a worktree);
   a second go at the same one only says so again.
 - Review: `git.status` + `git.diff` (opened again, the last ones show while the host reads the worktree anew); virtualized diff (unified/split, wrap, per-file collapse, pinned file header,

@@ -12,10 +12,9 @@ function ranked(query: string, items: Record<string, string[]>): string[] {
 }
 
 describe("palette ranking", () => {
-  test("a word of the title goes before a keyword: “model” switches the model, it doesn't fan out", () => {
+  test("a word of the title goes before a keyword: “model” switches the model, it doesn't open omp's settings", () => {
     expect(
       ranked("model", {
-        "Fan out…": ["parallel", "compare", "many agents", "models", "worktrees"],
         "omp settings": ["models", "roles", "model roles"],
         "Switch model…": ["/switch", "/model", "provider"],
       })[0],
@@ -28,12 +27,12 @@ describe("palette ranking", () => {
 
   test("a keyword still finds, and the more of it was typed at its start the better", () => {
     expect(ranked("spawn", { "New agent": ["start", "omp", "spawn"], "Add a host…": ["connect"] })).toEqual(["New agent"]);
-    expect(ranked("work", { "Fan out…": ["worktrees"], "Mark done": ["framework"] })).toEqual(["Fan out…", "Mark done"]);
+    expect(ranked("work", { Cleanup: ["worktrees"], "Mark done": ["framework"] })).toEqual(["Cleanup", "Mark done"]);
   });
 
   test("sessions stand between a command with a word that starts with the query and one that only has its letters", () => {
     expect(rankItem("model", "Switch model…")).toBeGreaterThan(SECTION_RANK);
-    expect(rankItem("model", "Fan out…", ["models"])).toBeGreaterThan(SECTION_RANK);
+    expect(rankItem("model", "omp settings", ["models"])).toBeGreaterThan(SECTION_RANK);
     expect(rankItem("tree", "New worktree")).toBeLessThan(SECTION_RANK);
     expect(rankItem("mdl", "Switch model…")).toBeLessThan(SECTION_RANK);
   });

@@ -54,7 +54,6 @@ import { quickCommand } from "../quickCommand";
 import { AgentSim, type SimHost } from "./agent";
 import { demoAiComplete, demoAiLatency } from "./ai";
 import { DemoAutomations } from "./automations";
-import { DemoBestOf } from "./bestOf";
 import { DemoBtws } from "./btw";
 import { DemoPulls } from "./pulls";
 import { DemoPrFeedback } from "./prFeedback";
@@ -511,8 +510,6 @@ export class DemoHost implements SimHost {
   });
   /** tf-hostd's automations (`./automations`); studio-pc plays a host whose tf-hostd predates them. */
   private automations?: DemoAutomations;
-  /** A fan-out's best of (`fanout.*`, `./bestOf`); studio-pc plays a host whose tf-hostd predates it. */
-  private bestOf?: DemoBestOf;
   /** Pull requests agents presented for review (`pulls.*`, `HostInfo.pulls`, `./pulls`); studio-pc plays a tf-hostd before 0.10.0. */
   private pulls?: DemoPulls;
   /** PR feedback finds its agent (`prFeedback.*`, `HostInfo.prFeedback`, `./prFeedback`); studio-pc plays a tf-hostd before 0.10.0. */
@@ -710,9 +707,7 @@ export class DemoHost implements SimHost {
       // forge's tf-hostd (root, systemd) runs itself, sshd, tailscaled, herdr and omp above what the
       // agents run (§3.35); studio-pc plays a tf-hostd before 0.9.5, which does not report it.
       ...(variant === "forge" ? { priority: { raised: ["TeleFlock", "SSH server", "Tailscale", "herdr", "omp"], checkedAt: now - 2 * 60_000 } } : {}),
-      // forge plays a current tf-hostd: it runs a fan-out's best of (hosts ≥ 0.10.0).
-      ...(variant === "forge" ? { bestOf: true } : {}),
-      // … and keeps notes on agents (hosts ≥ 0.10.2, `./notes`).
+      // forge plays a current tf-hostd: it keeps notes on agents (hosts ≥ 0.10.2, `./notes`).
       ...(variant === "forge" ? { agentNotes: true } : {}),
       ...(this.clientSettings ? { clientSettings: this.clientSettings.info() } : {}),
       ...(variant === "forge" ? { prFeedback: this.prFeedbackSim().info() } : {}),
@@ -1174,7 +1169,6 @@ export class DemoHost implements SimHost {
     for (const t of this.terms.values()) t.close("host removed");
     this.tools.stop();
     this.herdr.stop();
-    this.bestOf?.dispose();
   }
 
   private connectSequence(withAuth: boolean): void {
@@ -1596,15 +1590,6 @@ export class DemoHost implements SimHost {
       if (this.variant !== "forge") throw apiError("unknown_method", `unknown method \`${method}\``);
       return this.pullsSim().call(method, p);
     }
-    if (method.startsWith("fanout."))
-      return (this.bestOf ??= new DemoBestOf({
-        supported: this.variant === "forge",
-        clock: this.env.clock,
-        agents: () => this.agentsList(),
-        folderExists: (path) => this.isDir(path),
-        call: (m, q) => this.dispatch(m, q),
-        notify: (agentId, kind, title, body) => this.notify(agentId, kind, title, body),
-      })).call(method, p);
     if (method.startsWith("upload.")) return (this.uploads ??= new DemoUploads(this.env.clock, HOME)).call(method, p);
     if (method === "session.artifacts" || method === "session.artifact" || method === "session.writeLocal" || method === "session.context") {
       const sim = this.sim(p.agentId);

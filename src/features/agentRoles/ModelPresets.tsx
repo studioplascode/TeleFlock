@@ -150,10 +150,10 @@ export interface ModelPresetsSectionProps {
 }
 
 /**
- * The model presets of a launch's options (New agent, New worktree, Fan out, automations, Dispatch's
- * More options) and of a running session's roles: the saved presets (one click applies; ⋯ renames
- * or deletes), Save as preset, One model for every role and Reset all. Each change of more than
- * the host's defaults offers Undo.
+ * The model presets of a launch's options (New agent, New worktree, automations, Dispatch's More
+ * options) and of a running session's roles: the saved presets (one click applies; ⋯ renames or
+ * deletes), Save as preset, One model for every role and Reset all. Each change of more than the
+ * host's defaults offers Undo.
  */
 export function ModelPresetsSection({ hostId, value, onApply, session = false }: ModelPresetsSectionProps) {
   const presets = useSettings((s) => s.modelPresets);

@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lightbulb, ListTodo, Lock, Mic, MicOff, MoreHorizontal, Paperclip, Slash, SlidersHorizontal, Sparkles, Split, X } from "lucide-react";
+import { ArrowUp, Check, ClipboardList, Cpu, Goal, Hash, Layers, LayoutTemplate, Lightbulb, ListTodo, Lock, Mic, MicOff, MoreHorizontal, Paperclip, Slash, SlidersHorizontal, Sparkles, X } from "lucide-react";
 import { type ClipboardEvent, type DragEvent, forwardRef, type KeyboardEvent, type ReactNode, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { type DraftImage, useAiNaming, useAiSuggestion, useCore, useDraft, useDraftImages, useHosts, useSettings } from "@/core";
 import { attachImages, dragHasFiles, splitAttachments, transferFiles } from "@/core/clipboardImages";
@@ -52,7 +52,6 @@ import { isSlashDraft } from "@/features/session/composer/slash";
 import { useSlashPalette } from "@/features/session/composer/SlashPalette";
 import { usePasteAttach } from "@/features/session/composer/usePasteAttach";
 import { useUndoHistory } from "@/features/session/composer/useUndoHistory";
-import { ACTIONS } from "@/features/shell/vocab";
 import { UploadChips } from "@/features/session/composer/UploadChips";
 import { useComposerRefs } from "@/features/refs/ComposerRefs";
 import { useFolderRefScope } from "@/features/refs/scope";
@@ -98,8 +97,6 @@ const fitTools: FitMeasure = (row) => {
 
 export interface DispatchComposerHandle {
   focus(): void;
-  /** The unsent task text. */
-  text(): string;
 }
 
 export interface DispatchComposerProps {
@@ -124,8 +121,6 @@ export interface DispatchComposerProps {
   onIssues?(issues: DispatchIssue[], note: string): void;
   /** Why sending is impossible right now (no repo, host offline); disables the composer (phones: its placeholder). */
   disabledReason?: string | null;
-  /** Present for a repository thread: the "Fan out" button beside Send (desktop; phones show it under the composer, `DispatchView`) hands the task to the Fan out dialog. */
-  onFanOut?: () => void;
   /**
    * Present for a repository thread: the footer's ⋯ offers "Suggest work" (`open`), a few tasks the host finds in
    * the repository (`about`: what it reads, shown under it); `blocked` says why it can't now (an older host).
@@ -153,13 +148,12 @@ export interface DispatchComposerProps {
  * holds the per-dispatch options: template or model + thinking, and plan mode, and a ⋯ after the
  * mic whose "Task list" (`tasks`) opens the thread's task list and "Suggest work" (a repository
  * thread, `suggest`) Suggest work's panel; either sits above the box (`overlay`) and gives way to
- * the `/` palette and `#` picker while they are open;
- * beside the send button (desktop), "Fan out" (`onFanOut`) hands the task to the Fan out dialog instead.
- * On phones the footer steps back to fit its row (`toolPlan.ts`: words first, then controls into ⋯;
- * the model pill and the send button stay), and why sending is impossible is the placeholder.
+ * the `/` palette and `#` picker while they are open. On phones the footer steps back to fit its
+ * row (`toolPlan.ts`: words first, then controls into ⋯; the model pill and the send button stay),
+ * and why sending is impossible is the placeholder.
  */
 export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchComposerProps>(function DispatchComposer(
-  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, onFanOut, suggest, tasks, overlay, placeholder, mobile },
+  { hostId, repo, folder = false, draftKey, uploadHost, options, onOptionsChange, onSend, onIssues, disabledReason, suggest, tasks, overlay, placeholder, mobile },
   ref,
 ) {
   const [text, setText, clearText] = useDraft(draftKey);
@@ -180,9 +174,7 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
   const paste = usePasteAttach({ draftKey, hostId, text, setText, ta, fileOff: "The new agent has no session yet: attach it as a block or inline" });
   /** The task as it would be sent: paste tokens expanded. */
   const expanded = paste.pastes.length ? expandPastes(text, paste.pastes) : text;
-  const latest = useRef(expanded);
-  latest.current = expanded;
-  useImperativeHandle(ref, () => ({ focus: () => ta.current?.focus(), text: () => latest.current }), []);
+  useImperativeHandle(ref, () => ({ focus: () => ta.current?.focus() }), []);
   const disabled = !!disabledReason;
   // Dictation, tidied into a task by a model on the target host when Rambler is on (Settings → Dictation).
   // The repository's words (its files and changes) bias the speech recognizer and go to Rambler, with what it is in short.
@@ -649,16 +641,9 @@ export const DispatchComposer = forwardRef<DispatchComposerHandle, DispatchCompo
                 </span>
               )
             )}
-            <span className="ml-auto flex shrink-0 items-center gap-1.5">
-              {onFanOut && !mobile && (
-                <Button size="sm" icon={<Split />} onClick={onFanOut} disabled={disabled} title={ACTIONS.fanOut.description} className="h-7 rounded-full px-2.5 text-2xs">
-                  {ACTIONS.fanOut.label}
-                </Button>
-              )}
-              <IconButton label={mobile ? "Dispatch" : "Dispatch (Enter)"} size={mobile ? "md" : "sm"} variant="primary" onClick={send} disabled={!canSend}>
-                <ArrowUp />
-              </IconButton>
-            </span>
+            <IconButton label={mobile ? "Dispatch" : "Dispatch (Enter)"} size={mobile ? "md" : "sm"} variant="primary" onClick={send} disabled={!canSend} className="ml-auto">
+              <ArrowUp />
+            </IconButton>
           </>
         }
       />

@@ -652,9 +652,9 @@ mod tests {
         assert_eq!(plan_branch(&clone, &params("feat/y", false, Some("origin/unfetched"))).await.unwrap_err().code, "invalid_params");
     }
 
-    /// Dispatch's "Start one per issue" and Fan out create several worktrees of one repository at
-    /// once, and herdr's `worktree.create` run in parallel in one repository fails one of them after
-    /// it made its branch. Through the gate they run one at a time (entered from the main checkout or
+    /// Dispatch's "Start one per issue" creates several worktrees of one repository at once, and
+    /// herdr's `worktree.create` run in parallel in one repository fails one of them after it made
+    /// its branch. Through the gate they run one at a time (entered from the main checkout or
     /// a linked worktree alike: one key, the common dir) and every one lands; another repository's
     /// creation meanwhile doesn't wait.
     #[tokio::test]

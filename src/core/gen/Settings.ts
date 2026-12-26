@@ -53,7 +53,7 @@ deviceName: string,
  */
 mutedAgents: Array<string>, 
 /**
- * Saved agent presets for the new-agent / new-worktree / fan-out flows.
+ * Saved agent presets for Dispatch and the new-agent / new-worktree dialogs.
  */
 templates: Array<AgentTemplate>, 
 /**

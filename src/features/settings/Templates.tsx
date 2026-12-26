@@ -87,7 +87,7 @@ function TemplateForm({ initial, draftKey, onSave }: { initial: AgentTemplate; d
   );
 }
 
-/** Settings → New agents: saved agent presets for the new-agent, new-worktree and fan-out flows. */
+/** Settings → New agents: saved agent presets, picked where an agent or a worktree starts. */
 export function Templates() {
   const templates = useSettings((s) => s.templates);
   const saveTemplate = useSettings((s) => s.saveTemplate);
@@ -138,7 +138,7 @@ export function Templates() {
 
   return (
     <Section>
-      <SettingRow id="templates" help={<p>Pick one when you start an agent, a worktree or a fan-out.</p>}>
+      <SettingRow id="templates" help={<p>Pick one when you start an agent or a worktree.</p>}>
         <Button size="sm" variant="secondary" icon={<Plus />} onClick={() => edit(null)}>
           New
         </Button>

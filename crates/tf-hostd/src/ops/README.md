@@ -84,7 +84,7 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   appended to the ssh command git would use (`GIT_SSH_COMMAND` / `core.sshCommand` / an OpenSSH
   `GIT_SSH` program (quoted) / `ssh`; other programs are left alone), 8 s (the fetch must leave the
   agent start its share of the app's 300 s launch timeout on a slow host). Single-flight per repo + branch, and an attempt answers for 20 s
-  (fan-outs fork from one commit and pay one timeout). A failed fetch is logged and creation
+  (worktrees made in that time fork from one commit and pay one timeout). A failed fetch is logged and creation
   continues from the existing ref; a base that does not exist locally is `invalid_params`. herdr then
   runs `git worktree add -b <branch> <path> <base>`, which makes the branch track a remote base
   (`branch.autoSetupMerge`); hostd drops exactly that upstream (retried while parallel creations hold
@@ -93,7 +93,7 @@ crate::herdr_health::down_error(session) -> Option<ApiError> // `herdr_down` whi
   (`trust`, git refuses to read them) skip all of this: an absent base is herdr's HEAD there.
   One creation per repository at a time (`RepoGate`, keyed by the canonical git common dir, so the
   main checkout and its linked worktrees share it): herdr's `worktree.create` run in parallel in one
-  repository failed one of them after making its branch (Dispatch's "Start one per issue", Fan out).
+  repository failed one of them after making its branch (Dispatch's "Start one per issue").
   The gate covers herdr's create and the upstream drop, not the base's fetch nor the agent's start;
   other repositories never wait. A creation that still fails takes back the branch it made (absent
   before, checked out nowhere, still at its base), so a retry doesn't meet `branch_exists`.

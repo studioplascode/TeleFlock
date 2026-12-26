@@ -22,7 +22,7 @@ export function BoardView(): JSX.Element;
 // and latency or phase → Hosts; several: the filter and "1/2 online" → host-filter sheet driving useHosts().setFilter),
 // Keep me posted, ⋯. Measured, they step back until they fit (`useStepFit`): "Repos", the host's name, the sort's word,
 // a picked repo's name, then the host's detail truncates (never under 3 characters) and goes; icons, orbs and chevrons
-// stay, nothing spills. "+" FAB above the bottom nav → create sheet (new worktree / agent, fan out, open folder, past sessions); away while the
+// stay, nothing spills. "+" FAB above the bottom nav → create sheet (new task, chat, worktree / agent, open folder, past sessions); away while the
 // list is read down (it would lie on a row's button), back as soon as it is scrolled up.
 // Acting tiles: "need you · Answer →" opens the HUD, "running ↓" scrolls to Running (counts quiet agents: quiet.ts
 // `silentSince`, no events for QUIET_AFTER_MS where something should be coming), "$ … today ›" opens Usage. Above them

@@ -241,7 +241,7 @@ wire_struct! {
         /// Agents whose OS notifications are muted (`<hostId>::<agentId>` keys).
         #[serde(default)]
         pub muted_agents: Vec<String>,
-        /// Saved agent presets for the new-agent / new-worktree / fan-out flows.
+        /// Saved agent presets for Dispatch and the new-agent / new-worktree dialogs.
         #[serde(default)]
         pub templates: Vec<AgentTemplate>,
         /// Check GitHub releases while the app runs (launch, hourly, back in front) and install a

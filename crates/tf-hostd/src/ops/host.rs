@@ -1236,8 +1236,6 @@ pub async fn probe_info(ctx: &Ctx) -> HostInfo {
         priority: None,
         // Kept by the state store (`set_info`): omp's agent mesh on this host (`crate::mesh`).
         agent_mesh: None,
-        // This daemon judges fan-outs (`fanout.bestOf`, §3.39).
-        best_of: Some(true),
         // The session's pull request sets (§3.40); the state store keeps a newer one `ops::pulls` published.
         pulls: Some(crate::ops::pulls::info(&ctx.paths.home, &ctx.herdr_session)),
         // Kept by the state store (`set_info`): TeleFlock's recommended omp settings (`ops::omp_recommend`).

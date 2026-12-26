@@ -164,9 +164,9 @@ export function autoAnswerChip(value: AutoAnswer | undefined): ReactNode {
 }
 
 /**
- * `AgentOptions` section of the launch forms (New agent, New worktree, Fan out, Dispatch,
- * Automations): the agent's own decide-for-me policy (`AgentSpec.autoAnswer`); `undefined` = the
- * host default. A host without decide for me says so instead.
+ * `AgentOptions` section of the launch forms (New agent, New worktree, Dispatch, Automations): the
+ * agent's own decide-for-me policy (`AgentSpec.autoAnswer`); `undefined` = the host default. A host
+ * without decide for me says so instead.
  */
 export function AutoAnswerSection({ hostId, value, onChange }: { hostId: string; value: AutoAnswer | undefined; onChange(value: AutoAnswer | undefined): void }) {
   const hostDefault = useHostAutoAnswer(hostId);

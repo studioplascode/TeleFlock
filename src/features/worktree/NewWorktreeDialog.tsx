@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { ArrowLeft, ArrowRight, Cpu, FolderGit2, GitBranch, GitBranchPlus, Pencil, ShieldAlert, Sparkles, Split, TriangleAlert } from "lucide-react";
+import { ArrowLeft, ArrowRight, Cpu, FolderGit2, GitBranch, GitBranchPlus, Pencil, ShieldAlert, Sparkles, TriangleAlert } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import { core, draftKey, drafts, navigate, suggestAgentName, suggestBranch, useAiNaming, useAiSuggestion, useDraftState, useHostIds, useHostState, usePrefs, useSettings, useUi } from "@/core";
 import type { WorktreeCreateParams, WorktreeCreated } from "@/core/gen";
@@ -237,7 +237,7 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
       detail: `git worktree add ${summary.path}`,
       what: p.branch,
       failed: `Couldn't create ${p.branch}`,
-      names: p.agent?.name ? [p.agent.name] : [],
+      name: p.agent?.name,
       form: { repo, trust: p.trust, agent, inlineBranch: needBranch ? p.branch : null, named, summary: { ...summary, mode: p.existing ? "existing" : "new" } },
       drafts: [branchKey, agentKey],
       run: () => core.host(hostId).call("worktree.create", p),
@@ -472,32 +472,16 @@ function WorktreeWizard({ open, initialHostId, initialCwd, onClose }: WizardProp
                   />
                 )}
                 {step === 2 && hostId && (
-                  <div className="flex flex-col gap-3">
-                    <AgentFields
-                      hostId={hostId}
-                      toggleable
-                      draft={agent}
-                      onChange={patchAgent}
-                      derivedName={needBranch && !effectiveBranch ? "named from the task" : derivedName}
-                      suggestedName={autoAgent.ai ? autoAgent.name : null}
-                      takenNames={takenNames}
-                      promptFocus={!mobile}
-                    />
-                    <button
-                      type="button"
-                      onClick={() => openDialog({ kind: "fanOut", hostId, cwd: repo?.path, prompt: agent.prompt.trim() || undefined })}
-                      className="group flex items-center gap-3 rounded-lg bg-ink/[0.03] px-3.5 py-2.5 text-left shadow-hairline transition-colors focus-ring pressable hover:bg-accent/[0.08]"
-                    >
-                      <Split className="size-4 text-accent transition-transform duration-500 ease-spring group-hover:rotate-90" />
-                      <span className="flex min-w-0 flex-1 flex-col">
-                        <span className="text-sm font-bold">Try N approaches</span>
-                        <span className="text-2xs text-mute">
-                          {ACTIONS.fanOut.label}: {ACTIONS.fanOut.description}
-                        </span>
-                      </span>
-                      <ArrowRight className="size-4 text-mute-2 transition-transform group-hover:translate-x-0.5" />
-                    </button>
-                  </div>
+                  <AgentFields
+                    hostId={hostId}
+                    toggleable
+                    draft={agent}
+                    onChange={patchAgent}
+                    derivedName={needBranch && !effectiveBranch ? "named from the task" : derivedName}
+                    suggestedName={autoAgent.ai ? autoAgent.name : null}
+                    takenNames={takenNames}
+                    promptFocus={!mobile}
+                  />
                 )}
                 {step === 3 && (
                   <div className="flex flex-col gap-4">

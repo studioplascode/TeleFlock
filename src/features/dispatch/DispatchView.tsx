@@ -1,5 +1,5 @@
 import { AnimatePresence, motion } from "motion/react";
-import { Eraser, FolderGit2, FolderOpen, FolderSearch, Lightbulb, MessagesSquare, MoreHorizontal, Send, Server, Shuffle, Split } from "lucide-react";
+import { Eraser, FolderGit2, FolderOpen, FolderSearch, Lightbulb, MessagesSquare, MoreHorizontal, Send, Server, Shuffle } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { type DraftImage, drafts, navigate, useHostIds, useHostStates, useHosts, useSettings, useUi } from "@/core";
 import { CHAT_REPO, isChatRepo } from "@/core/chats";
@@ -711,17 +711,7 @@ export function DispatchView() {
     <Thread key={key} entries={entries} resolved={resolved} ctx={ctx} empty={{ ...threadEmpty, hidden: !!suggestAt || tasksOpen }} mobile={mobile} />
   );
 
-  // Fan out (beside Send; on phones under the composer, so the footer keeps its model pill readable): a repository
-  // thread's task, handed to the Fan out dialog on the work host (a chat or a folder has no repository to branch).
-  // The draft it took is cleared once the variants launch.
   const draft = dispatchDraftKey(target ?? "", repo ?? "");
-  const fanOut =
-    workHost && repo && !chat && !folder
-      ? () => {
-          const prompt = composer.current?.text().trim() || undefined;
-          useUi.getState().openDialog({ kind: "fanOut", hostId: workHost, cwd: workRepo ?? undefined, prompt, ...(prompt ? { handoff: { draftKey: draft, text: drafts.get(draft) } } : {}) });
-        }
-      : undefined;
   const composerEl = (
     <DispatchComposer
       ref={composer}
@@ -735,7 +725,6 @@ export function DispatchView() {
       onSend={send}
       onIssues={chat || folder ? undefined : (issues, note) => void startIssues(issues, note)}
       disabledReason={disabledReason}
-      onFanOut={mobile ? undefined : fanOut}
       suggest={openSuggest ? { open: openSuggest, about: `TODOs, issues and failing checks in ${repoName}`, blocked: suggestBlocked } : undefined}
       tasks={key ? { open: openTasks, about: taskItems ? progressWords(taskItems) : "Paste a list, send it item by item" } : undefined}
       overlay={
@@ -784,7 +773,7 @@ export function DispatchView() {
   // The other launcher, for when Dispatch's one-message flow isn't what's needed (a chat or a folder has no repository to branch).
   const link = "font-bold text-accent-hi rounded-[3px] hover:underline focus-ring";
   const alternatives = workHost && !chat && !folder && (
-    <p className={cn("text-[11px] font-semibold text-mute-2", mobile ? "min-w-0 flex-1 leading-relaxed" : "mt-1.5 truncate px-2")}>
+    <p className={cn("px-2 text-[11px] font-semibold text-mute-2", mobile ? "mt-1 leading-relaxed" : "mt-1.5 truncate")}>
       Need a specific branch or model?{" "}
       <button type="button" className={link} title={ACTIONS.newWorktree.description} onClick={() => useUi.getState().openDialog({ kind: "newWorktree", hostId: workHost, cwd: workRepo ?? undefined })}>
         {ACTIONS.newWorktree.label}
@@ -858,16 +847,7 @@ export function DispatchView() {
           <PrefillBanner target={target} repo={repo} mobile />
           {manualHint && <p className="px-2 pb-1.5 text-[11px] leading-snug font-semibold text-mute-2">{manualHint}</p>}
           {composerEl}
-          {((entries.length === 0 && alternatives) || fanOut) && (
-            <div className="mt-1 flex items-center gap-2 px-2">
-              {entries.length === 0 && alternatives}
-              {fanOut && (
-                <Button size="sm" icon={<Split />} onClick={fanOut} disabled={!!disabledReason} title={ACTIONS.fanOut.description} className="ml-auto h-7 shrink-0 rounded-full px-2.5 text-2xs">
-                  {ACTIONS.fanOut.label}
-                </Button>
-              )}
-            </div>
-          )}
+          {entries.length === 0 && alternatives}
         </div>
       </div>
     );

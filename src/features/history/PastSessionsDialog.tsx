@@ -197,7 +197,6 @@ function PastSessionsBody({ open, initialHostId, onClose }: { open: boolean; ini
       detail: "omp --resume",
       what: title,
       failed: `Couldn't resume ${title}`,
-      names: [],
       form: { scope, session: s, title, target: into, preview },
       drafts: [],
       run: () =>

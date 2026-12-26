@@ -227,9 +227,6 @@ wire_struct! {
         /// omp's agent mesh on this host (§3.34, hosts ≥ 0.9.8): what `host.agentMesh` holds now,
         /// so apps fetch it again when it moves. Absent from older daemons.
         pub agent_mesh: Option<crate::mesh::AgentMeshInfo>,
-        /// `true` on daemons that run a fan-out's best of (`fanout.bestOf`, hosts ≥ 0.10.0), so
-        /// apps offer "Use the best of these" only there.
-        pub best_of: Option<bool>,
         /// The sets of pull requests agents presented for review in this herdr session (§3.40,
         /// hosts ≥ 0.10.0): its presence says the host reviews pull requests (`pulls.*`). Absent
         /// from older daemons, so apps hide the feature for them.

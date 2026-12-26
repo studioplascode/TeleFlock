@@ -882,9 +882,9 @@ pub(crate) async fn merge_base<S: AsRef<str>>(cwd: &Path, a: &str, others: &[S])
     o.ok().then(|| o.line()).filter(|s| !s.is_empty())
 }
 
-/// A base fetched (or failed to fetch) this recently is not fetched again: fan-outs create several
-/// worktrees from the same base within seconds; they should fork from the same commit, and an
-/// unreachable remote should cost one timeout, not one per worktree.
+/// A base fetched (or failed to fetch) this recently is not fetched again: worktrees made from the
+/// same base within seconds (Dispatch's "Start one per issue") should fork from the same commit, and
+/// an unreachable remote should cost one timeout, not one per worktree.
 const FETCH_FRESH: Duration = Duration::from_secs(20);
 
 /// `(remote, branch)` when `r` names a branch of a configured remote (`origin/main`,

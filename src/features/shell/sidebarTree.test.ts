@@ -19,7 +19,6 @@ describe("sameName", () => {
   test("the worktree is called like the pane, with or without its prefix", () => {
     expect(sameName("feat/fix-login", "fix-login")).toBe(true);
     expect(sameName("ci-main-prs-green", "CI-main-prs-green")).toBe(true);
-    expect(sameName("fanout/keyboard-shortcuts/careful", "keyboard-shortcuts-careful")).toBe(true);
   });
 
   test("a name that only shares some words says something of its own", () => {

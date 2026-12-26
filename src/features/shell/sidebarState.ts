@@ -13,11 +13,6 @@ export const useSidebarPeek = create<{ open: boolean; set(open: boolean): void }
 }));
 
 const WIDTH_KEY = "tf.sidebarWidth";
-/**
- * From this width on, the launcher row shows every label next to its icon (wrapping onto a second
- * or third row as needed), so a new user reads each start action at the default width.
- */
-export const SIDEBAR_LABELS_W = 240;
 export const SIDEBAR_DEFAULT_W = 264;
 export const SIDEBAR_MIN_W = 220;
 export const SIDEBAR_MAX_W = 420;

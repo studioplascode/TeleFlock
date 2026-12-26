@@ -1,4 +1,4 @@
-import { ArrowDownUp, Bot, Check, ChevronDown, FolderGit2, FolderOpen, GitBranchPlus, GitFork, History, MessagesSquare, Plus, Send, Server } from "lucide-react";
+import { ArrowDownUp, Bot, Check, ChevronDown, FolderGit2, FolderOpen, GitBranchPlus, History, MessagesSquare, Plus, Send, Server } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ReactNode, type RefObject, useEffect, useRef, useState } from "react";
 import { navigate, useCore, useHostIds, useHosts, useUi } from "@/core";
@@ -59,7 +59,7 @@ function CreateActions() {
     closeSheet();
     run(host);
   };
-  const row = (id: "newWorktree" | "newAgent" | "fanOut" | "openFolder" | "pastSessions", icon: ReactNode, run: (hostId: string | undefined) => void) => (
+  const row = (id: "newWorktree" | "newAgent" | "openFolder" | "pastSessions", icon: ReactNode, run: (hostId: string | undefined) => void) => (
     <SheetRow icon={icon} label={ACTIONS[id].label} hint={ACTIONS[id].description} onClick={act(run)} />
   );
   return (
@@ -86,7 +86,6 @@ function CreateActions() {
       />
       {row("newWorktree", <GitBranchPlus />, (hostId) => openDialog({ kind: "newWorktree", hostId }))}
       {row("newAgent", <Bot />, (hostId) => openDialog({ kind: "newAgent", hostId }))}
-      {row("fanOut", <GitFork />, (hostId) => openDialog({ kind: "fanOut", hostId }))}
       {row("openFolder", <FolderOpen />, (hostId) => openNewAgent({ hostId, openFolder: true }))}
       {row("pastSessions", <History />, (hostId) => openDialog({ kind: "pastSessions", hostId }))}
     </div>

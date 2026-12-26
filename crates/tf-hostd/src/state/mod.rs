@@ -1470,7 +1470,6 @@ fn initial_info(session: &str, relay_port: u16, relay: bool) -> HostInfo {
         priority: None,
         // `set_agent_mesh`, by `crate::mesh`.
         agent_mesh: None,
-        best_of: None,
         // `set_pulls`, by `ops::pulls`, and the host probe.
         pulls: None,
         // `set_omp_recommendations`, by `ops::omp_recommend`.

@@ -146,7 +146,6 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
         label: `Opening ${what}`,
         what,
         failed: `Couldn't open ${what}`,
-        names: [],
         drafts: [labelKey],
         run: () => core.host(hostId).call("workspace.create", { cwd, label: target.label ?? undefined }),
         agentOf: () => undefined,
@@ -162,7 +161,7 @@ function NewAgentBody({ open, initialHostId, initialWorkspaceId, onClose }: { op
     // Without a name (nothing to derive one from) the host picks it.
     const as = (agentName: string) => {
       const what = agentName || "the agent";
-      return { label: `Starting ${what}`, what, failed: `Couldn't start ${what}`, names: agentName ? [agentName] : [] };
+      return { label: `Starting ${what}`, what, failed: `Couldn't start ${what}`, name: agentName || undefined };
     };
     const unnamed = askAi && !aiName.value;
     let startName = name;

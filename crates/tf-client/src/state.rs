@@ -86,7 +86,6 @@ pub(crate) mod fixtures {
                 away: None,
                 priority: None,
                 agent_mesh: None,
-                best_of: None,
                 pulls: None,
                 omp_recommendations: None,
                 replies: None,

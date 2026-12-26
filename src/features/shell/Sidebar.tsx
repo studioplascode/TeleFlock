@@ -9,8 +9,6 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
-  GitBranchPlus,
-  GitFork,
   Globe,
   History,
   type LucideIcon,
@@ -96,7 +94,7 @@ import { closePane, WorkspaceActionsMenu } from "@/features/workspace/workspaceA
 import { paneDetail, paneName } from "@/features/terminal/panes";
 import { sameName, soleRow } from "./sidebarTree";
 import { agentTier, COLUMN_STATUS } from "./status";
-import { SIDEBAR_DEFAULT_W, SIDEBAR_LABELS_W, SIDEBAR_RAIL_QUERY, toggleSidebar, useSidebarPeek, useSidebarWidth } from "./sidebarState";
+import { SIDEBAR_DEFAULT_W, SIDEBAR_RAIL_QUERY, toggleSidebar, useSidebarPeek, useSidebarWidth } from "./sidebarState";
 import { ACTIONS, type ActionDef, agentStateId, STATE_SHORT, type ViewDef, VIEWS } from "./vocab";
 
 const ROLLUP_STATUS: Record<HerdrState, Status> = {
@@ -673,21 +671,21 @@ function HostTree({ hostId, showHeader }: { hostId: string; showHeader: boolean 
   );
 }
 
-/** One start-work launcher: icon + label (wrapping row) from 240 px, icon only below; tooltip = label, key, description. */
-function Launcher({ def, icon: Icon, onClick, collapsed, labelled }: { def: ActionDef; icon: LucideIcon; onClick: () => void; collapsed: boolean; labelled: boolean }) {
+/** A start action under New task: icon and label, sharing the row's width with the one beside it; in the rail its icon. */
+function Launcher({ def, icon: Icon, onClick, collapsed }: { def: ActionDef; icon: LucideIcon; onClick: () => void; collapsed: boolean }) {
   return (
-    <Tooltip content={<ActionTip def={def} />} shortcut={def.shortcut} side={collapsed ? "right" : "top"}>
+    <Tooltip content={<ActionTip def={def} />} side={collapsed ? "right" : "top"}>
       <button
         type="button"
         onClick={onClick}
         className={cn(
-          "flex items-center gap-2 rounded-md text-xs font-bold text-mute transition-colors pressable focus-ring hover:bg-ink/6 hover:text-ink",
-          labelled ? "h-8 px-2" : collapsed ? "size-9 justify-center" : "size-8 justify-center",
+          "flex items-center justify-center rounded-md text-xs font-bold text-mute transition-colors pressable focus-ring hover:bg-ink/6 hover:text-ink",
+          collapsed ? "size-9" : "h-8 min-w-0 flex-auto gap-1.5 px-0.5",
         )}
         aria-label={def.label}
       >
         <Icon className="size-4 shrink-0" />
-        {labelled && <span className="truncate">{def.label}</span>}
+        {!collapsed && <span className="truncate">{def.label}</span>}
       </button>
     </Tooltip>
   );
@@ -752,7 +750,6 @@ export function Sidebar() {
   const onlineIds = ids.filter((id) => status[id]?.phase === "online" || status[id]?.phase === "reconnecting");
   const treeIds = filter === "all" ? ids : ids.filter((id) => id === filter);
   const host = filter === "all" ? onlineIds[0] : filter;
-  const labelled = !collapsed && width >= SIDEBAR_LABELS_W;
 
   // The multi-selection: Esc clears it (before the session's stop-turn Esc), agents that vanished leave it.
   const selecting = useBoard((s) => s.picked.length > 0);
@@ -784,9 +781,6 @@ export function Sidebar() {
   }, [overlay, setPeek]);
 
   const launchers: { def: ActionDef; icon: LucideIcon; run: () => void }[] = [
-    { def: ACTIONS.newWorktree, icon: GitBranchPlus, run: () => openDialog({ kind: "newWorktree", hostId: host }) },
-    { def: ACTIONS.newAgent, icon: Bot, run: () => openDialog({ kind: "newAgent", hostId: host }) },
-    { def: ACTIONS.fanOut, icon: GitFork, run: () => openDialog({ kind: "fanOut", hostId: host }) },
     { def: ACTIONS.openFolder, icon: FolderOpen, run: () => openNewAgent({ hostId: host, openFolder: true }) },
     { def: ACTIONS.pastSessions, icon: History, run: () => openDialog({ kind: "pastSessions", hostId: host }) },
   ];
@@ -844,9 +838,9 @@ export function Sidebar() {
             </Button>
           )}
         </Tooltip>
-        <div className={cn("flex", collapsed ? "flex-col items-center gap-0.5" : labelled ? "flex-wrap gap-x-0.5" : "justify-between")}>
+        <div className={cn("flex", collapsed && "flex-col items-center gap-0.5")}>
           {launchers.map((l) => (
-            <Launcher key={l.def.label} def={l.def} icon={l.icon} onClick={l.run} collapsed={collapsed} labelled={labelled} />
+            <Launcher key={l.def.label} def={l.def} icon={l.icon} onClick={l.run} collapsed={collapsed} />
           ))}
         </div>
       </div>

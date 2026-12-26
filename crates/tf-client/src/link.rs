@@ -37,8 +37,8 @@ pub const TERM_OPEN_TIMEOUT: Duration = Duration::from_secs(45);
 /// becoming interactive (90 s) or being found running after all (60 s), and before that for a parked
 /// agent's worktree (60 s).
 pub const LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
-/// A new worktree waits for the ones of its repository asked for before it (a fan-out asks for all at
-/// once, the host gives each 120 s), then for its agent.
+/// A new worktree waits for the ones of its repository asked for before it (Dispatch's "Start one per
+/// issue" asks for all at once, the host gives each 120 s), then for its agent.
 pub const WORKTREE_TIMEOUT: Duration = Duration::from_secs(610);
 /// What changes a repository: a commit runs the user's hooks, a push and `gh` go to the forge (the
 /// host gives each 180 s), and removing a big worktree takes a minute, with git asked before and after.

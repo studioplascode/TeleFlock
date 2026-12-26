@@ -14,9 +14,9 @@ export interface AgentOptionsProps {
 }
 
 /**
- * "Agent options": the optional per-agent settings of a launch (New agent, New worktree, Fan out
- * variants, Dispatch, Automations), collapsed by default. The header shows each section's summary
- * chip, so what is set stays visible while collapsed; the body stacks the sections.
+ * "Agent options": the optional per-agent settings of a launch (New agent, New worktree, Dispatch,
+ * Automations), collapsed by default. The header shows each section's summary chip, so what is set
+ * stays visible while collapsed; the body stacks the sections.
  */
 export function AgentOptions({ summary = [], defaultOpen = false, className, children }: AgentOptionsProps) {
   const [open, setOpen] = useState(defaultOpen);

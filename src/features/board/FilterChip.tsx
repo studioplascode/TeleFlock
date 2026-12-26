@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { cn, spring } from "@/design";
 import { useBoard } from "./boardStore";
 
-/** "Filtered: <q> ✕" — visible whenever the board search is active (e.g. after a fan-out). */
+/** "Filtered: <q> ✕" — visible whenever the board search is active. */
 export function FilterChip({ className }: { className?: string }) {
   const q = useBoard((s) => s.q.trim());
   const setQ = useBoard((s) => s.setQ);

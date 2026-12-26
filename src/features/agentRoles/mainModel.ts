@@ -1,5 +1,5 @@
 /**
- * A launch's main model as a launch form picks it (Dispatch, New worktree / New agent, Fan out):
+ * A launch's main model as a launch form picks it (Dispatch, New worktree / New agent, Automations):
  * `default` (the host's default role), one of omp's model roles as `@<role>` (`@slow`, `@smol`, …:
  * omp resolves it when the agent starts, the agent's own roles included), or a `provider/id`. And
  * the thinking levels that choice offers. Pure (tested in mainModel.test.ts).

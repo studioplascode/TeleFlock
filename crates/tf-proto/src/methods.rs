@@ -2036,89 +2036,6 @@ wire_struct! {
     }
 }
 
-// ───────────────────────────── fan-out: best of ─────────────────────────────
-
-wire_struct! {
-    /// One variant of a fan-out (`BestOfParams.variants`).
-    pub struct BestOfVariant {
-        /// Its key (`opus`): the last part of its branch.
-        pub key: String,
-        /// `fanout/<slug>/<key>`.
-        pub branch: String,
-        /// Its worktree folder.
-        pub path: String,
-        /// Its agent, as `worktree.create` started it.
-        pub agent_id: Option<String>,
-        /// What it runs (`provider/id`, `@role`; absent: the host default), for the judge.
-        pub model: Option<String>,
-    }
-}
-
-wire_struct! {
-    /// `fanout.bestOf`: once every variant of a fan-out is done, tf-hostd makes the worktree
-    /// `fanout/<slug>/best` from the variants' base and starts a judge agent there that compares
-    /// them and brings the best one into its branch.
-    pub struct BestOfParams {
-        /// The repository the variants were made in.
-        pub cwd: String,
-        /// The fan-out's name (`fanout/<slug>/…`).
-        pub slug: String,
-        /// The task every variant got.
-        pub task: String,
-        /// Their base as sent to `worktree.create` (absent: the default base).
-        pub base: Option<String>,
-        /// At least two.
-        pub variants: Vec<BestOfVariant>,
-        /// The variants' worktrees were made trusting the repository (`WorktreeCreateParams.trust`):
-        /// the judge's is too.
-        #[serde(default)]
-        pub trust: bool,
-        /// The judge agent: model, thinking, plan, roles, decide for me (kind, name and prompt
-        /// are the host's).
-        pub judge: AgentSpec,
-    }
-}
-
-wire_enum! {
-    /// Where a best-of is: waiting for its variants, its judge started, failed to start it, or
-    /// cancelled before it started.
-    pub enum BestOfStatus { Waiting, Started, Failed, Cancelled }
-}
-
-wire_struct! {
-    /// A best-of of this herdr session (`fanout.bestOfList`).
-    pub struct BestOf {
-        pub id: String,
-        pub cwd: String,
-        pub slug: String,
-        pub task: String,
-        pub base: Option<String>,
-        pub variants: Vec<BestOfVariant>,
-        pub status: BestOfStatus,
-        /// Variants done so far.
-        pub done: u32,
-        pub created_at: Millis,
-        /// When its judge started, failed or it was cancelled.
-        pub ended_at: Option<Millis>,
-        /// The judge's worktree branch (`fanout/<slug>/best`) and folder, once made.
-        pub branch: Option<String>,
-        pub path: Option<String>,
-        pub agent_id: Option<String>,
-        pub workspace_id: Option<String>,
-        /// Why it failed.
-        pub error: Option<String>,
-    }
-}
-
-wire_struct! {
-    pub struct BestOfList {
-        /// Newest first.
-        pub items: Vec<BestOf>,
-    }
-}
-
-wire_struct! { pub struct BestOfRef { pub id: String } }
-
 methods!(HostMethod, "HostMethods", {
     "state.get" => StateGet(Empty) -> HostState;
     "session.open" => SessionOpen(SessionOpenParams) -> SessionSnapshot;
@@ -2325,11 +2242,6 @@ methods!(HostMethod, "HostMethods", {
     "automation.delete" => AutomationDelete(AutomationRef) -> Empty;
     "automation.run" => AutomationRunNow(AutomationRunParams) -> AutomationRun;
     "automation.preview" => AutomationPreview(SchedulePreviewParams) -> SchedulePreview;
-
-    // Best of a fan-out (bestof.rs, hosts ≥ 0.10.0): a judge agent once every variant is done.
-    "fanout.bestOf" => FanoutBestOf(BestOfParams) -> BestOf;
-    "fanout.bestOfList" => FanoutBestOfList(Empty) -> BestOfList;
-    "fanout.bestOfCancel" => FanoutBestOfCancel(BestOfRef) -> BestOf;
 
     // Pull request review (ops/pulls, §3.40, hosts ≥ 0.10.0): the sets of pull requests agents
     // presented, read through gh on the host; the user's review, the message to the agent, merges.

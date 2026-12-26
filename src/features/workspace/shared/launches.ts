@@ -9,7 +9,7 @@ import { ACTIONS } from "@/features/shell/vocab";
 import { describeError } from "./errors";
 
 /*
- * What the launch dialogs (New agent, New worktree, Fan out, Past sessions) started. A host may take minutes to answer, so
+ * What the launch dialogs (New agent, New worktree, Past sessions) started. A host may take minutes to answer, so
  * a launch lives here and not in its dialog: the dialog shows it while it is open on it and can be left at any moment, the
  * launch goes on, and a toast then says how it went. In memory: after a reload the host still finishes what it was asked
  * for, and the text is still in the dialog's drafts.
@@ -19,7 +19,7 @@ import { describeError } from "./errors";
  * launch from the same place is typed into another form there, with draft keys of its own (`nth`).
  */
 
-type LaunchDialog = Extract<UiDialog, { kind: "newAgent" | "newWorktree" | "fanOut" | "pastSessions" }>;
+type LaunchDialog = Extract<UiDialog, { kind: "newAgent" | "newWorktree" | "pastSessions" }>;
 
 /** What a dialog hands over: `F` is its form as it was sent, `R` the host's answer. */
 export interface LaunchSpec<F, R> {
@@ -37,8 +37,8 @@ export interface LaunchSpec<F, R> {
   what: string;
   /** The title when it didn't work: "Couldn't start push". */
   failed: string;
-  /** Names its agents get: no other launch on the host takes them meanwhile. */
-  names: readonly string[];
+  /** The name its agent gets, where it is known: no other launch on the host takes it meanwhile. */
+  name?: string;
   /** The form as it was sent: what its dialog shows of it, and comes back with. */
   form: F;
   /** Draft keys of the form, cleared once it worked. */
@@ -50,8 +50,6 @@ export interface LaunchSpec<F, R> {
   up(result: R, agent: Agent | undefined): ToastInput;
   /** What it started, as the host's board shows it: found there, it worked although the answer never came. */
   find?(host: HostState): R | undefined;
-  /** No dialog shows it (any more). May be called more than once. */
-  alone?(): void;
 }
 
 type LaunchState<R> =
@@ -75,7 +73,7 @@ const SEEN_MS = 1500;
 /** How long a started agent may take to reach the board before its terminal is offered instead. */
 export const AGENT_WAIT_MS = 15_000;
 /** How long something whose start was never answered is looked for on the host's board. */
-export const LOST_WAIT_MS = 10 * 60_000;
+const LOST_WAIT_MS = 10 * 60_000;
 /** Forms per place looked through for text typed into them. */
 const FORMS = 8;
 
@@ -83,11 +81,11 @@ const FORMS = 8;
 const LOST: Record<string, true> = { timeout: true, not_connected: true, disconnected: true };
 
 /** The host may have gone on with a request that failed so: it was `online` when asked, and its answer never came. */
-export function answerLost(e: unknown, online: boolean): boolean {
+function answerLost(e: unknown, online: boolean): boolean {
   return online && LOST[toApiError(e).code] === true;
 }
 
-export function hostOnline(hostId: string): boolean {
+function hostOnline(hostId: string): boolean {
   return useHosts.getState().status[hostId]?.phase === "online";
 }
 
@@ -131,8 +129,8 @@ let ids = 0;
 const get = (slot: string): Launch | undefined => useLaunches.getState().launches[slot];
 const put = (slot: string, l: Launch): void => useLaunches.setState((s) => ({ launches: { ...s.launches, [slot]: l } }));
 
-/** Changes what a launch says or shows of itself. */
-export function patchLaunch(slot: string, change: Partial<Pick<Launch, "label" | "what" | "failed" | "names" | "form">>): void {
+/** Changes what a launch says of itself. */
+export function patchLaunch(slot: string, change: Partial<Pick<Launch, "label" | "what" | "failed" | "name">>): void {
   const l = get(slot);
   if (l) put(slot, { ...l, ...change });
 }
@@ -183,7 +181,7 @@ function settle(slot: string, id: number, state: LaunchState<unknown>): void {
  * What launch `id` was given up on is up after all: the host had gone on with it. A form changed since is another task by
  * now: it stays as it is, and only the toast tells.
  */
-export function cameUp(slot: string, id: number, result: unknown): void {
+function cameUp(slot: string, id: number, result: unknown): void {
   const l = get(slot);
   if (l?.id !== id || l.phase !== "failed") return;
   if (l.drafts.every((k, i) => drafts.get(k) === l.text[i])) return settle(slot, id, { phase: "started", at: Date.now(), result });
@@ -196,7 +194,7 @@ useLaunches.subscribe((s) => setDraftWorkBusy("launches", Object.values(s.launch
 
 /** Agent names a launch from `slot` can't use: those of the host's agents, and of other launches on their way there. */
 function takenBy(agents: readonly Agent[], launches: Readonly<Record<string, Launch>>, hostId: string, slot: string): string[] {
-  const coming = Object.entries(launches).flatMap(([k, l]) => (k !== slot && l.hostId === hostId && l.phase !== "failed" ? l.names : []));
+  const coming = Object.entries(launches).flatMap(([k, l]) => (k !== slot && l.hostId === hostId && l.phase !== "failed" && l.name ? [l.name] : []));
   return [...agents.map((a) => a.name), ...coming];
 }
 
@@ -217,8 +215,6 @@ const watched = new Map<string, number>();
 const timers = new Map<string, number>();
 /** The toast each launch has, and what it says. */
 const said = new Map<string, { id: number; phase: Launch["phase"] }>();
-
-export const launchWatched = (slot: string): boolean => watched.has(slot);
 
 /** `then` in a moment, unless a dialog shows the launch by then. */
 function soon(slot: string, then: () => void): void {
@@ -257,12 +253,8 @@ export function watchLaunch(slot: string): () => void {
     }
     watched.delete(slot);
     const l = get(slot);
-    const read = l?.phase === "failed" && Date.now() - l.at >= SEEN_MS ? l : undefined;
-    soon(slot, () => {
-      if (!read) return tell(slot);
-      read.alone?.();
-      dropLaunch(slot);
-    });
+    const read = l?.phase === "failed" && Date.now() - l.at >= SEEN_MS;
+    soon(slot, () => (read ? dropLaunch(slot) : tell(slot)));
   };
 }
 
@@ -274,7 +266,7 @@ export function whyFailed(l: Pick<Launch, "failed" | "what" | "hostId"> & { erro
 }
 
 /** Goes there from a toast: closes the dialog that is open, if any (what was typed stays in its drafts). */
-export function leaveTo(route: Route): void {
+function leaveTo(route: Route): void {
   useUi.getState().closeDialog();
   navigate(route);
 }
@@ -294,7 +286,6 @@ function tellUp(l: Launch, result: unknown): void {
 function tell(slot: string): void {
   const l = get(slot);
   if (!l) return;
-  l.alone?.();
   if (l.phase === "failed") {
     const { title, reason, hint } = whyFailed(l);
     say(slot, "failed", { title, description: hint ? `${reason} — ${hint}` : reason, status: "error", action: { label: "Try again…", onClick: () => openLaunch(slot) } });

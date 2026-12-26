@@ -28,13 +28,13 @@ it; `countdown.earlier`) gets that answer, not ★: "auto-sends your earlier ans
 answer in 12:40".
 
 Launches: `AutoAnswerSection` sits after the model roles in the Agent options of New agent and New
-worktree (`workspace/shared/AgentFields.tsx`), each Fan out variant, the automation editor and
-Dispatch's "More agent options", with `autoAnswerChip` in the header while set (Dispatch: in its
-footer chip's text). A spec carries the policy through `specAutoAnswer(value, hostDecides(info))`,
-so only when set and the host has decide for me: `toAgentSpec(draft, decides)`, Fan out's `specOf`,
-Dispatch's `specOf(entry, hostId)` (checked against the host each task goes to: Auto sends none to
-an older tf-hostd) and `automationDraft` (`AutomationDraft.autoAnswer`; editing loads
-`Automation.autoAnswer`, the card's switch keeps it through `toDraft`). Templates don't carry it.
+worktree (`workspace/shared/AgentFields.tsx`), the automation editor and Dispatch's "More agent
+options", with `autoAnswerChip` in the header while set (Dispatch: in its footer chip's text). A
+spec carries the policy through `specAutoAnswer(value, hostDecides(info))`, so only when set and
+the host has decide for me: `toAgentSpec(draft, decides)`, Dispatch's `specOf(entry, hostId)`
+(checked against the host each task goes to: Auto sends none to an older tf-hostd) and
+`automationDraft` (`AutomationDraft.autoAnswer`; editing loads `Automation.autoAnswer`, the card's
+switch keeps it through `toDraft`). Templates don't carry it.
 
 Demo (`?demo`, `src/core/demo/autoAnswer.ts`): forge's default is on (20 min), studio-pc's off; push's
 ★ question counts down from 12:40, flags (its own 30 min, only with no app) stands at 25:00 left;

@@ -11,7 +11,6 @@ import { BeforeYouGo } from "@/features/beforeYouGo/BeforeYouGo";
 import { QueueAllDialog } from "@/features/board/QueueAllDialog";
 import { NewWorktreeDialog } from "@/features/worktree/NewWorktreeDialog";
 import { PastSessionsDialog } from "@/features/history/PastSessionsDialog";
-import { FanOutDialog } from "@/features/worktree/FanOutDialog";
 import { AnswerNextHud } from "@/features/inbox/AnswerNextHud";
 import { HostEditor } from "@/features/hosts/HostEditor";
 import { HostSyncDialog } from "@/features/hostSync/HostSyncDialog";
@@ -51,7 +50,6 @@ function GlobalOverlays() {
       <QueueAllDialog />
       <BeforeYouGo />
       <PastSessionsDialog />
-      <FanOutDialog />
       <HostEditor />
       <HostSyncDialog />
       <ShortcutsSheet />

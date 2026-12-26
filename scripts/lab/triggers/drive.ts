@@ -1,8 +1,8 @@
 #!/usr/bin/env bun
 /**
  * Automation triggers lab driver (architecture §3.11 "Automations: triggers, GitHub watch, API trigger, event
- * runs", §3.39 "Best of a fan-out"): plays the TeleFlock app against the lab tf-hostd (`tf-hostd attach`, JSON
- * lines) and GitHub through the fake gh (setup.sh: <GH_DATA>/pulls.json), and checks on a real herdr, git and omp:
+ * runs"): plays the TeleFlock app against the lab tf-hostd (`tf-hostd attach`, JSON lines) and GitHub through
+ * the fake gh (setup.sh: <GH_DATA>/pulls.json), and checks on a real herdr, git and omp:
  *
  *   a. a GitHub trigger saved without a repository (pull request ready for review, author alice, reviewers @me)
  *      resolves to lab/repo, and its watch reports a check with no error;
@@ -14,9 +14,7 @@
  *   e. #7 seen again unchanged starts nothing more;
  *   f. `tf-hostd fire` refuses an automation without an API trigger (exit 1); with one it runs it with
  *      trigger api and the text as its event (exit 0), and so does the host's `fireCommand` (the lab's home and relay
- *      port) as the app shows it; two fires at the same moment both run, on distinct branches;
- *   g. a best of two worktree agents: waiting, then once both went idle its judge starts on
- *      `fanout/<slug>/best` as `<slug>-best`, its first prompt naming both variants; a fresh one cancels.
+ *      port) as the app shows it; two fires at the same moment both run, on distinct branches.
  *
  * Usage (setup.sh prints it): scripts/lab/run <lab> -- nsenter --net=<ns> bun scripts/lab/triggers/drive.ts --lab-env /tmp/tf-lab-<lab>/lab.env
  * Log: <LOGS>/drive-<time>.log. Exit 0 when every check held, 2 when one failed, 1 on an error.
@@ -76,7 +74,6 @@ async function waitFor<T>(what: string, ms: number, probe: () => T | undefined |
 const attach = Bun.spawn([HOSTD, "--relay-port", RELAY_PORT!, "attach", "--session", SESSION!], { stdin: "pipe", stdout: "pipe", stderr: Bun.file(`${LOGS}/drive.attach.stderr`) });
 const pending = new Map<number, { resolve: (v: Json) => void; reject: (e: Error) => void }>();
 let nextId = 1;
-let host: Json = { agents: [] };
 const welcome = Promise.withResolvers<void>();
 function send(m: Json): void {
 	attach.stdin.write(`${JSON.stringify(m)}\n`);
@@ -104,13 +101,6 @@ function call(method: string, params: Json = {}): Promise<Json> {
 				continue;
 			}
 			if (m.t === "welcome") welcome.resolve();
-			else if (m.t === "snapshot") host = m.state;
-			else if (m.t === "patch")
-				for (const op of m.ops ?? []) {
-					if (op.op !== "agent") continue;
-					host.agents = (host.agents ?? []).filter((a: Json) => a.id !== op.id);
-					if (op.value) host.agents.push(op.value);
-				}
 			else if (m.t === "res") {
 				const p = pending.get(m.id);
 				pending.delete(m.id);
@@ -120,7 +110,6 @@ function call(method: string, params: Json = {}): Promise<Json> {
 		}
 	}
 })();
-const agentOf = (id?: string): Json => (host.agents ?? []).find((a: Json) => a.id === id) ?? {};
 
 // ── GitHub, as the fake gh plays it ────────────────────────────────────────────────────────────
 const REPO = "lab/repo";
@@ -358,49 +347,6 @@ async function main(): Promise<number> {
 	);
 	const listedPair = (await listed()).runs.filter((r) => pair.some((p) => p?.id === r.id));
 	check(listedPair.length === 2 && new Set(listedPair.map((r) => r.event?.summary)).size === 2, "f. …and automation.list records both, each with its own text", listedPair.map(pick));
-
-	// g. best of a fan-out
-	const variants: Json[] = [];
-	for (const key of ["a", "b"]) {
-		const branch = `fanout/labfan/${key}`;
-		const w = await call("worktree.create", { cwd: WORK, branch, existing: false, trust: false, agent: { kind: "omp", plan: false, prompt: `LABFAN variant ${key}: reply with one word.` } });
-		note("worktree", `${branch}: ${JSON.stringify(w)}`);
-		check(w.branch === branch && !!w.agent?.agentId, `g. variant ${key}: worktree and agent`, w);
-		variants.push({ key, branch, path: w.path, agentId: w.agent?.agentId });
-	}
-	const task = "LABFAN: reply with one word.";
-	const bo = await call("fanout.bestOf", { cwd: WORK, slug: "labfan", task, variants, trust: false, judge: { kind: "omp", plan: false } });
-	note("bestOf", JSON.stringify(bo));
-	// A second one whose variants are nowhere (gone needs two looks): still waiting when cancelled at once.
-	const spare = await call("fanout.bestOf", {
-		cwd: WORK,
-		slug: "labcancel",
-		task,
-		variants: [{ key: "x", branch: "fanout/labcancel/x", path: `${WORK}-nowhere/x` }, { key: "y", branch: "fanout/labcancel/y", path: `${WORK}-nowhere/y` }],
-		trust: false,
-		judge: { kind: "omp", plan: false },
-	});
-	const cancelled = await call("fanout.bestOfCancel", { id: spare.id });
-	check(spare.status === "waiting" && cancelled.status === "cancelled", "g. a fresh best-of cancels", { spare: spare.status, cancelled });
-	const waiting = ((await call("fanout.bestOfList")).items ?? []).find((b: Json) => b.id === bo.id);
-	check(bo.status === "waiting" && waiting?.status === "waiting", "g. fanout.bestOfList shows it waiting", waiting);
-	const ended = await waitFor("the judge to start", 300_000, async () => {
-		const b = ((await call("fanout.bestOfList")).items ?? []).find((x: Json) => x.id === bo.id);
-		return b && b.status !== "waiting" && b;
-	});
-	note("bestOf", `ended: ${JSON.stringify(ended)}`);
-	note("variants", variants.map((v) => `${v.key}: ${JSON.stringify({ state: agentOf(v.agentId).state, column: agentOf(v.agentId).column, turns: agentOf(v.agentId).turns })}`).join("; "));
-	check(ended?.status === "started" && ended?.branch === "fanout/labfan/best" && existsSync(ended?.path ?? "/nonexistent") && ended?.done === 2, "g. once both went idle the judge started on fanout/labfan/best", ended);
-	const judge = await waitFor("the judge on the board", 60_000, () => ended?.agentId && agentOf(ended.agentId).id && agentOf(ended.agentId));
-	check(judge?.name === "labfan-best", "g. the judge is on the board as labfan-best", judge && { id: judge.id, name: judge.name, cwd: judge.cwd });
-	const pJudge = await waitFor("the judge's first prompt", 90_000, () => firstPrompt(ended?.path));
-	check(
-		!!pJudge && variants.every((v) => pJudge.includes(`branch \`${v.branch}\``) && pJudge.includes(v.path)) && pJudge.includes(task) && pJudge.includes("fanout/labfan/best"),
-		"g. its first prompt lists both variants and the task",
-		(pJudge ?? "no session").slice(0, 600),
-	);
-	const after = ((await call("fanout.bestOfList")).items ?? []).find((b: Json) => b.id === spare.id);
-	check(after?.status === "cancelled", "g. the cancelled one stays cancelled", after);
 
 	note("done", failures.length ? `${failures.length} check(s) failed: ${failures.join("; ")}` : "every check held");
 	return failures.length ? 2 : 0;
