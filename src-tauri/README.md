@@ -299,7 +299,8 @@ the app's FileProvider (`${applicationId}.fileprovider`, `res/xml/file_paths.xml
 
 Desktop window chrome: `src/design/ui/TitleBar.tsx` (drag region, window controls; the maximize
 button has `id="tf-max"` for the Windows 11 Snap Layouts overlay of `tauri-plugin-snap-layout`).
-Linux uses the same undecorated window (opaque: `tauri.linux.conf.json`); macOS keeps native
+Linux uses the same undecorated window (able to be translucent, which a theme's `--color-bg`
+decides: `tauri.linux.conf.json`, `syncNativeBackground`); macOS keeps native
 traffic lights over the bar (`tauri.macos.conf.json`, `titleBarStyle: Overlay`) and TitleBar
 drops its own buttons there.
 

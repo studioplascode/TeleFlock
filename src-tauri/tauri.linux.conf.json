@@ -12,7 +12,7 @@
         "center": true,
         "resizable": true,
         "decorations": false,
-        "transparent": false,
+        "transparent": true,
         "backgroundColor": "#0b0b10",
         "dragDropEnabled": false
       }

@@ -1,14 +1,21 @@
 import type { ITheme } from "@xterm/xterm";
-import { readThemeColor, TERMINAL_KEYS, withAlpha } from "@/design";
+import { parseColor, readThemeColor, TERMINAL_KEYS, withAlpha } from "@/design";
+
+/** Does the current theme let what is behind a terminal show through (a translucent `--term-bg`)? */
+export function termIsTranslucent(): boolean {
+  return (parseColor(readThemeColor("--term-bg", "#07070b"))?.a ?? 1) < 1;
+}
 
 /**
  * The xterm palette of the current theme: the `--term-*` variables (tokens.css for the default,
  * tuned against its background: every normal/bright colour clears 4.5:1 except `black`, which
  * programs use as a background shade). Call again after a theme change (`onThemeChange`).
+ * A translucent background is left to the pane's frame, which paints it once under xterm's layers.
  */
 export function termTheme(): ITheme {
   const theme: Record<string, string> = {};
   for (const [key, name] of TERMINAL_KEYS) theme[key] = readThemeColor(name, key === "background" ? "#07070b" : "#dcdce4");
+  if (theme.background && termIsTranslucent()) theme.background = withAlpha(theme.background, 0);
   const { foreground = "#dcdce4", cursor = foreground, selectionBackground = "rgba(163, 92, 240, 0.38)", brightWhite = "#f5f5f7" } = theme;
   return {
     ...theme,

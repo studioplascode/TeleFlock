@@ -152,7 +152,7 @@ export function stripAnsi(input: string): string {
 
 export function ansiCss(style: AnsiStyle): CSSProperties | undefined {
   if (!style.fg && !style.bg && !style.bold && !style.dim && !style.italic && !style.underline && !style.inverse && !style.strike) return undefined;
-  const fg = style.inverse ? (style.bg ?? "var(--term-bg)") : style.fg;
+  const fg = style.inverse ? (style.bg ?? "rgb(from var(--term-bg) r g b / 1)") : style.fg;
   const bg = style.inverse ? (style.fg ?? "var(--term-fg)") : style.bg;
   const deco = [style.underline && "underline", style.strike && "line-through"].filter(Boolean).join(" ");
   return {

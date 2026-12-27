@@ -1,6 +1,6 @@
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { useSyncExternalStore } from "react";
-import { isAndroid, isTauri } from "../lib/platform";
+import { isAndroid, isLinux, isTauri } from "../lib/platform";
 import { toast } from "../ui/Toast";
 import { parseColor } from "./color";
 import { hasErrors, inspectThemeCss, scopeThemeCss } from "./css";
@@ -52,12 +52,14 @@ let nativeBackground = "";
  * Desktop app: the native window and webview background (what shows before the page paints and in
  * areas a resize exposes) takes the theme's `--color-bg`, so a light theme doesn't flash dark on a
  * reload or resize. A new window still opens with tauri.conf.json's colour until the page runs.
+ * On Linux a translucent `--color-bg` clears it instead: the page alone paints the tint, and the
+ * desktop shows through the window.
  */
 function syncNativeBackground(): void {
   if (!isTauri() || isAndroid) return;
   const c = parseColor(readThemeColor("--color-bg", "#0b0b10"));
   if (!c) return;
-  const rgba: [number, number, number, number] = [Math.round(c.r), Math.round(c.g), Math.round(c.b), 255];
+  const rgba: [number, number, number, number] = [Math.round(c.r), Math.round(c.g), Math.round(c.b), isLinux && c.a < 1 ? 0 : 255];
   const key = rgba.join(",");
   if (key === nativeBackground) return;
   nativeBackground = key;

@@ -197,7 +197,7 @@ xterm.js attached to any herdr pane, in **Fira Code** with **Nerd Font** icons. 
 
 ### Themes
 
-Settings → Appearance has seven themes: TeleFlock (the default), **Daylight** (light), **High contrast**, **Nord**, **Dracula**, **Catppuccin Mocha** and **Gruvbox**; the terminal palette and code highlighting follow the theme, and each device keeps its own unless you sync settings. Write your own in CSS: start from any theme with every variable listed, edit it with a live preview, and import or export `.css` files. A new custom theme sticks only once you press **Keep**, and if one ever leaves TeleFlock unreadable, `Ctrl+Alt+Shift+T` brings back the default.
+Settings → Appearance has seven themes: TeleFlock (the default), **Daylight** (light), **High contrast**, **Nord**, **Dracula**, **Catppuccin Mocha** and **Gruvbox**; the terminal palette and code highlighting follow the theme, and each device keeps its own unless you sync settings. Write your own in CSS: start from any theme with every variable listed, edit it with a live preview, and import or export `.css` files. On Linux a theme with a translucent `--color-bg` lets your desktop show through the window; the seven built-in ones are solid. A new custom theme sticks only once you press **Keep**, and if one ever leaves TeleFlock unreadable, `Ctrl+Alt+Shift+T` brings back the default.
 
 <img src="docs/assets/readme/themes.webp" alt="Settings, Appearance in the Daylight theme: the list of pages, seven themes, New theme, Import and Animation" width="100%">
 

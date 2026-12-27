@@ -12,6 +12,9 @@ export const isWindows = /Windows/i.test(ua);
 /** macOS: the Tauri window keeps native traffic lights over the title bar (tauri.macos.conf.json). */
 export const isMac = !isAndroid && /Macintosh|Mac OS X/i.test(ua);
 
+/** Desktop Linux: the only platform whose window is created able to show what is behind it (tauri.linux.conf.json). */
+export const isLinux = !isAndroid && /Linux/i.test(ua);
+
 /** The app has the phone layout now, for code that runs once; components follow it with `useIsMobile`. */
 export function phoneLayout(): boolean {
   return typeof matchMedia === "function" && matchMedia(PHONE_LAYOUT).matches;

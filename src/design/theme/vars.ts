@@ -22,7 +22,7 @@ export const THEME_VAR_GROUPS: readonly ThemeVarGroup[] = [
   {
     title: "Surfaces",
     vars: [
-      v("color-bg", "app background"),
+      v("color-bg", "app background (on Linux the desktop shows through a translucent one)"),
       v("color-bg-deep", "terminals, deep wells"),
       v("color-chrome", "title bar, phone header and navigation"),
       v("color-tile-1", "tile bottom"),

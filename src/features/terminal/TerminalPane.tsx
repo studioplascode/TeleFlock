@@ -42,7 +42,7 @@ import { applyMods, encodeKey } from "./keys";
 import { observeTransform } from "./observeScale";
 import { PaneOverlay, closedCopy } from "./PaneOverlay";
 import { type TermPhase, TermSession } from "./session";
-import { COMPACT_FONT_SIZE, DEFAULT_FONT_SIZE, TERM_FONT_FAMILY, clampFontSize, isTermFontFace, loadTermFonts, termTheme } from "./theme";
+import { COMPACT_FONT_SIZE, DEFAULT_FONT_SIZE, TERM_FONT_FAMILY, clampFontSize, isTermFontFace, loadTermFonts, termIsTranslucent, termTheme } from "./theme";
 import { setTermRenderer, useTermRenderer } from "./renderer";
 import { SearchBar } from "./SearchBar";
 import { TermUploads } from "./termUploads";
@@ -238,6 +238,8 @@ export function TerminalPane({
       fontSize: fontSizeRef.current,
       lineHeight: 1.12,
       theme: termTheme(),
+      // Fixed once open: a terminal opened under an opaque theme turns translucent when reopened.
+      allowTransparency: termIsTranslucent(),
       cursorBlink: interactive,
       cursorStyle: "bar",
       cursorInactiveStyle: "outline",
@@ -323,7 +325,8 @@ export function TerminalPane({
   /* ---------- renderer: WebGL unless the user opted out (Wall tiles stay on DOM: browsers cap live WebGL contexts) ---------- */
   useEffect(() => {
     const term = termRef.current;
-    if (!inst || !term || compact || renderer !== "webgl" || webglBroken) return;
+    // The WebGL addon paints solid boxes behind dim and italic text of a translucent terminal.
+    if (!inst || !term || compact || renderer !== "webgl" || webglBroken || term.options.allowTransparency) return;
     let webgl: WebglAddon | null = null;
     let canvas: HTMLCanvasElement | undefined;
     const drop = () => {
@@ -1000,7 +1003,6 @@ export function TerminalPane({
     <div
       ref={frameRef}
       className={cn("relative min-h-0 flex-1 overflow-hidden", compact ? "p-1" : "px-2.5 pt-2 pb-1")}
-      style={frameStyle}
       onClick={() => interactive && termRef.current?.focus()}
       // Dropped files: uploaded, then their host paths are pasted (control mode). No drop ever
       // navigates the webview to the file.
@@ -1030,6 +1032,8 @@ export function TerminalPane({
       <div
         ref={hostRef}
         className={cn(
+          // The frame paints the background; xterm.css puts solid black on its viewport.
+          "[&_.xterm-viewport]:bg-transparent!",
           // Fira Code ligatures off: the WebGL renderer draws cell by cell, so the DOM renderer matches it.
           "absolute origin-top-left transition-[filter,opacity] duration-500 [font-variant-ligatures:none]",
           // DOM renderer: glyphs wider than their cell (Nerd Font icons are 1 em) get a negative letter-spacing
@@ -1251,7 +1255,7 @@ export function TerminalPane({
         <div
           aria-hidden
           className={cn(
-            "pointer-events-none absolute inset-0 z-raised rounded-[inherit] shadow-[inset_0_0_0_1.5px_rgb(163_92_240/0.75),inset_0_0_28px_-10px_rgb(163_92_240/0.55)] transition-opacity duration-300",
+            "pointer-events-none absolute inset-0 z-raised rounded-[inherit] shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--color-accent)_75%,transparent),inset_0_0_28px_-10px_color-mix(in_srgb,var(--color-accent)_55%,transparent)] transition-opacity duration-300",
             focused && live ? "opacity-100" : "opacity-0",
           )}
         />
