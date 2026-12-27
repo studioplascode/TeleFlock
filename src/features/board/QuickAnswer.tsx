@@ -13,7 +13,7 @@ import { byOption, giveAnswer, useGiven } from "@/features/inbox/given";
 import { earlierChoices, useTicks } from "@/features/inbox/ticks";
 import { useHostsBrowser } from "@/features/browser/RequestCard";
 import { SecretQuickAnswer } from "@/features/session/secrets/SecretAnswer";
-import { answerAgent, openAgent, openAnswerHud, openTerminal } from "./agentActions";
+import { answerAgent, openAgent, openAnswerHud, openTerminal, wantsBeside } from "./agentActions";
 
 export type QuickAnswerAppearance = "card" | "hero" | "big";
 
@@ -212,7 +212,7 @@ function QuickAnswerControls({
   if (!live) {
     return (
       <div className={cn("flex flex-wrap gap-1.5", className)} onClick={stop} onPointerDown={stop}>
-        <button type="button" className={cn(chip.base, chip.action, "pressable focus-ring")} onClick={() => openTerminal(agentKey, mobile)}>
+        <button type="button" className={cn(chip.base, chip.action, "pressable focus-ring")} onClick={(e) => openTerminal(agentKey, wantsBeside(e))}>
           Answer in terminal
         </button>
         {needs.kind === "planReview" && (

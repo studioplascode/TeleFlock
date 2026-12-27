@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, Check, Ellipsis, EyeOff, GripVertical, Maximize2, Pin, PinOff, Plus, Reply, Replace, SquareTerminal, Square, StickyNote } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Columns2, Ellipsis, EyeOff, GripVertical, Maximize2, Pin, PinOff, Plus, Reply, Replace, SquareTerminal, Square, StickyNote } from "lucide-react";
 import { type DragEvent, lazy, Suspense, useEffect, useState } from "react";
 import { parseAgentKey, useAgent, useCore, useHostStale, useHosts, useSuccessor } from "@/core";
 import { isChat } from "@/core/chats";
@@ -101,8 +101,11 @@ function TileMenu({ index, agentKey, pinned, size, onReply }: { index: number; a
         <DropdownMenuItem icon={<Maximize2 />} onSelect={() => openAgent(agentKey)}>
           Open full view
         </DropdownMenuItem>
-        <DropdownMenuItem icon={<SquareTerminal />} onSelect={() => openTerminal(agentKey, false)}>
+        <DropdownMenuItem icon={<SquareTerminal />} onSelect={() => openTerminal(agentKey)}>
           {ACTIONS.terminal.label}
+        </DropdownMenuItem>
+        <DropdownMenuItem icon={<Columns2 />} onSelect={() => openTerminal(agentKey, true)}>
+          {ACTIONS.terminalBeside.label}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         {pinned ? (

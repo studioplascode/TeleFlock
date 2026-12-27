@@ -11,7 +11,7 @@ export function typing(target: EventTarget | null): boolean {
 
 /**
  * Board keys (spec §6): J/K or ↓/↑ move within the flat card order, H/L or ←/→ jump lanes,
- * Enter opens, A answers (HUD at the card), T opens the terminal split, X toggles the card in the
+ * Enter opens, A answers (HUD at the card), T opens the terminal, X toggles the card in the
  * multi-selection, / focuses search, Esc clears the multi-selection, then the cursor.
  * `groups` is the visible order: one array of keys per lane/column.
  */
@@ -56,7 +56,7 @@ export function useBoardKeys(groups: readonly (readonly string[])[], searchRef: 
       } else if (k === "Enter" && cur) openAgent(cur);
       else if ((k === "a" || k === "A") && cur && needs) openAnswerHud(cur);
       else if ((k === "a" || k === "A") && !cur) ui.setAnswerNext(true);
-      else if ((k === "t" || k === "T") && cur) openTerminal(cur, false);
+      else if ((k === "t" || k === "T") && cur) openTerminal(cur);
       else if (k === "/") searchRef.current?.focus();
       else if ((k === "x" || k === "X") && cur) useBoard.getState().togglePick(cur);
       else if (k === "Escape" && useBoard.getState().picked.length > 0) useBoard.getState().clearPicked();

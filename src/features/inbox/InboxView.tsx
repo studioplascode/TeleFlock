@@ -6,7 +6,7 @@ import { DecidedSection } from "@/features/autoAnswer/DecidedForYou";
 import { PullsInboxSection, useWaitingSets } from "@/features/pulls/InboxSection";
 import { PrFeedbackInboxSection, useFeedbackGroups } from "@/features/prFeedback/InboxSection";
 import { useDecisions } from "@/features/autoAnswer/hooks";
-import { openAgent, openAnswerHud, openTerminal } from "@/features/board/agentActions";
+import { openAgent, openAnswerHud, openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { QuickAnswer } from "@/features/board/QuickAnswer";
 import { typing } from "@/features/board/useBoardKeys";
 import { UpdatesActions, UpdatesList, useUpdates } from "@/features/notify/NotificationCenter";
@@ -129,7 +129,7 @@ function InboxItem({ agentKey, index, mobile, keys }: { agentKey: string; index:
           <Button size="sm" variant="ghost" onClick={() => openAgent(agentKey)}>
             {ACTIONS.openSession.label}
           </Button>
-          <Button size="sm" variant="ghost" onClick={() => openTerminal(agentKey, mobile)}>
+          <Button size="sm" variant="ghost" onClick={(e) => openTerminal(agentKey, wantsBeside(e))}>
             {ACTIONS.terminal.label}
           </Button>
           {!mobile && (

@@ -110,7 +110,7 @@ const ICON = {
 function swipeActions(key: string, column: Column): SwipeAction[] {
   const out: SwipeAction[] = [];
   if (column === "needs") out.push({ id: "answer", label: ACTIONS.answer.label, icon: ICON.answer, tone: "bg-sun text-on-sun", run: () => openAnswerHud(key) });
-  out.push({ id: "terminal", label: ACTIONS.terminal.label, icon: ICON.terminal, tone: "bg-tile-5 text-ink", run: () => openTerminal(key, true) });
+  out.push({ id: "terminal", label: ACTIONS.terminal.label, icon: ICON.terminal, tone: "bg-tile-5 text-ink", run: () => openTerminal(key) });
   if (column === "running") out.push({ id: "stop", label: ACTIONS.stopTurn.label, icon: ICON.stop, tone: "bg-error text-on-error", run: () => void stopTurn(key) });
   if (column === "review") out.push({ id: "markDone", label: ACTIONS.markDone.label, icon: ICON.markDone, tone: "bg-done text-on-done", run: () => void archiveWithUndo([key]) });
   if (column === "done") out.push({ id: "reopen", label: ACTIONS.reopen.label, icon: ICON.reopen, tone: "bg-review text-on-review", run: () => void setArchived(key, false).catch(() => {}) });

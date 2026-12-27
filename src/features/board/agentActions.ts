@@ -1,7 +1,7 @@
 import { type AgentView, core, getAgentViews, getWorkspacesSnapshot, markResuming, navigate, parseAgentKey, resumeAgent, showAtOnce, useSettings, useUi } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Answer, ApiError } from "@/core/gen";
-import { dismissToast, morphTo, toast } from "@/design";
+import { dismissToast, morphTo, phoneLayout, toast } from "@/design";
 import { blockedAction } from "@/features/browser/actions";
 import { haptic } from "@/features/shell/haptics";
 import { confirmResumeMoved } from "@/features/move/resumeGuard";
@@ -219,18 +219,31 @@ export function canReview(agent: { repo?: string; diff?: { files: number }; turn
   return !isChat(agent) && !!agent.repo && ((agent.diff?.files ?? 0) > 0 || agent.turns > 0);
 }
 
+/** Ctrl/⌘+click on a Terminal button: the terminal beside what is on screen, not its full view. */
+export function wantsBeside(e: { ctrlKey: boolean; metaKey: boolean }): boolean {
+  return e.ctrlKey || e.metaKey;
+}
+
 /**
- * Desktop: open the agent's terminal in the split pane. Mobile: the full terminal view. A parked
- * agent has no pane: it resumes first, then its new pane opens.
+ * Open the agent's terminal: its full view, or `beside` what is on screen in the split pane (phones
+ * have none: always the full view). A parked agent has no pane: it resumes first, then its new pane opens.
  */
-export function openTerminal(key: string, mobile: boolean): void {
+export function openTerminal(key: string, beside = false): void {
   if (getAgentViews().some((a) => a.key === key && a.parked)) {
-    void resumeParked(key).then((next) => next && openTerminal(next, mobile));
+    void resumeParked(key).then((next) => next && openTerminal(next, beside));
     return;
   }
   const { hostId, agentId } = parseAgentKey(key);
-  if (mobile) navigate({ name: "terminal", hostId, agentId });
-  else useUi.getState().setSplit({ kind: "terminal", hostId, agentId });
+  const { split, setSplit, answerNextOpen, setAnswerNext } = useUi.getState();
+  // "Answer in terminal" in the Answer-next HUD, which would cover it.
+  if (answerNextOpen) setAnswerNext(false);
+  if (beside && !phoneLayout()) {
+    setSplit({ kind: "terminal", hostId, agentId });
+    return;
+  }
+  // The full view replaces the same terminal beside.
+  if (split?.kind === "terminal" && split.hostId === hostId && split.agentId === agentId) setSplit(null);
+  navigate({ name: "terminal", hostId, agentId });
 }
 
 /** Answer-next HUD, starting at this agent. */

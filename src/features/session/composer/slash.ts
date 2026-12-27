@@ -14,8 +14,8 @@ export interface SlashContext {
   agentId: string;
   key: string;
   meta: SessionMeta | undefined;
-  /** Desktop: the agent's terminal in the split pane. Mobile: the terminal view. */
-  openTerminal(): void;
+  /** The agent's terminal: its full view, or `beside` the session (phones: always the full view). */
+  openTerminal(beside: boolean): void;
   /** Extension, prompt-template and skill commands of this session (`agent.commands`). */
   custom?: readonly CommandInfo[];
 }
@@ -362,13 +362,13 @@ const APP_ONLY: SlashCommand[] = [
   {
     name: "terminal",
     aliases: ["term"],
-    description: "Open the real terminal beside the session",
+    description: "Open the agent's real terminal",
     mode: "native",
     instant: true,
     source: "teleflock",
     modeFor: () => "native",
     run: (c) => {
-      c.openTerminal();
+      c.openTerminal(false);
       return Promise.resolve(true);
     },
   },
@@ -502,7 +502,7 @@ async function viaOmp(ctx: SlashContext, command: string, mode: OmpCommandMode):
     return r.ok;
   }
   // Panels and selectors may hold the call open until the user closes them: show the terminal now.
-  ctx.openTerminal();
+  ctx.openTerminal(true);
   toast({
     title: mode === "terminal" ? `${command} opens in the terminal` : `Sent ${command}`,
     description: mode === "terminal" ? "Continue in omp's own UI there; Esc closes it." : "omp shows the result in its terminal.",

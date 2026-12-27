@@ -29,6 +29,7 @@ export const SHORTCUTS: readonly ShortcutGroup[] = [
       { keys: caps(ACTIONS.newTask.shortcut), label: ACTIONS.newTask.label },
       { keys: caps(ACTIONS.newWorktree.shortcut), label: ACTIONS.newWorktree.label },
       { keys: caps(ACTIONS.terminalBeside.shortcut), label: "Split view (terminal beside)" },
+      { keys: ["Ctrl", "Click"], label: "On a Terminal button: open the terminal beside" },
       { keys: ["Ctrl", "B"], label: "Toggle sidebar" },
       { keys: ["?"], label: "Keyboard shortcuts" },
       { keys: ["Esc"], label: "Close overlay → leave focus mode → stop turn" },

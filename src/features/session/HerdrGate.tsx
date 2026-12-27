@@ -1,7 +1,8 @@
 import { Power, SquareTerminal } from "lucide-react";
-import { parseAgentKey, useUi } from "@/core";
+import { parseAgentKey } from "@/core";
 import type { HerdrHealth } from "@/core/gen";
 import { Button, EmptyState } from "@/design";
+import { openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { HerdrStatusText, RestartHerdrButton } from "@/features/hosts/HerdrControls";
 import { herdrAgentLine } from "@/features/hosts/herdrHealth";
 
@@ -12,9 +13,8 @@ import { herdrAgentLine } from "@/features/hosts/herdrHealth";
  */
 
 function TerminalButton({ agentKey }: { agentKey: string }) {
-  const { hostId, agentId } = parseAgentKey(agentKey);
   return (
-    <Button size="sm" variant="ghost" icon={<SquareTerminal />} onClick={() => useUi.getState().setSplit({ kind: "terminal", hostId, agentId })}>
+    <Button size="sm" variant="ghost" icon={<SquareTerminal />} onClick={(e) => openTerminal(agentKey, wantsBeside(e))}>
       Terminal
     </Button>
   );

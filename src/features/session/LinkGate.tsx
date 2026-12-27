@@ -1,19 +1,15 @@
 import { CircleAlert, PlugZap, RefreshCw, ShieldCheck, SquareTerminal, Unplug } from "lucide-react";
 import type { ReactNode } from "react";
-import { type AgentView, navigate, parseAgentKey, useAgent, useCore, useSession, useUi } from "@/core";
+import { type AgentView, navigate, parseAgentKey, useAgent, useCore, useSession } from "@/core";
 import type { LinkReason } from "@/core/gen";
 import { Button, EmptyState, Shimmer, Skeleton, Spinner, useNow } from "@/design";
+import { openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { connAction } from "@/features/hosts/ConnStatusCard";
 import { PHASE_TEXT } from "@/features/shell/status";
 import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { hostCall, usePending } from "./api";
 import { HerdrDown, HerdrStrip } from "./HerdrGate";
 import { ParkedStrip, ParkedWithComposer } from "./ParkedGate";
-
-function openTerminal(agentKey: string, paneId?: string) {
-  const { hostId, agentId } = parseAgentKey(agentKey);
-  useUi.getState().setSplit({ kind: "terminal", hostId, agentId, paneId });
-}
 
 /** A wait this long without progress gets the "still waiting" explanation (slow hosts take minutes). */
 const STUCK_MS = 20_000;
@@ -118,7 +114,7 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
   const reason = omp?.linkReason;
   const cause = omp?.linkError;
   const terminalBtn = (
-    <Button icon={<SquareTerminal />} onClick={() => openTerminal(agentKey, agent.paneId)}>
+    <Button icon={<SquareTerminal />} onClick={(e) => openTerminal(agentKey, wantsBeside(e))}>
       Open terminal
     </Button>
   );
@@ -153,7 +149,7 @@ export function LinkGate({ agentKey, onRetry, children }: { agentKey: string; on
               Retry
             </Button>
           )}
-          <Button size="sm" variant="ghost" icon={<SquareTerminal />} onClick={() => openTerminal(agentKey, agent.paneId)}>
+          <Button size="sm" variant="ghost" icon={<SquareTerminal />} onClick={(e) => openTerminal(agentKey, wantsBeside(e))}>
             Terminal
           </Button>
         </div>,

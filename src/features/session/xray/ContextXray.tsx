@@ -1,9 +1,9 @@
 import { ChevronDown, ChevronRight, ImageOff, Layers, RefreshCw, ScanSearch, SquareTerminal } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type MouseEvent, useEffect, useRef, useState } from "react";
 import { core, getTranscript, parseAgentKey, toApiError, useAgent, useSession } from "@/core";
 import type { ContextXray as Xray, XrayCategory } from "@/core/gen";
 import { BottomSheet, Button, cn, contextHint, contextPct, Dialog, DialogContent, Elapsed, EmptyState, formatAge, IconButton, Input, Skeleton, toast, useIsMobile, useNow } from "@/design";
-import { openTerminal } from "@/features/board/agentActions";
+import { openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { confirmAction } from "@/features/workspace/shared/overlays";
 import { hostCall, usePending } from "../api";
 import { compactSession } from "../compaction";
@@ -86,9 +86,9 @@ function XrayView({ agentKey }: { agentKey: string }) {
     const r = await run(hostCall(hostId, "agent.slash", { agentId, command: "/shake images" }, { success: `Dropping ${images} image${images === 1 ? "" : "s"}…` }));
     if (r.ok) window.setTimeout(() => setNonce((n) => n + 1), 1500);
   };
-  const inTerminal = () => {
+  const inTerminal = (e: MouseEvent) => {
     void hostCall(hostId, "agent.slash", { agentId, command: "/context" });
-    openTerminal(agentKey, mobile);
+    openTerminal(agentKey, wantsBeside(e));
     close();
   };
   const jump = (callId: string) => {
@@ -148,7 +148,7 @@ function XrayView({ agentKey }: { agentKey: string }) {
 }
 
 /** No breakdown (an older bridge, no bridge, a parked agent): omp's status-line totals and the terminal way. */
-function Fallback({ agentKey, error, onTerminal }: { agentKey: string; error: NonNullable<Load["error"]>; onTerminal: () => void }) {
+function Fallback({ agentKey, error, onTerminal }: { agentKey: string; error: NonNullable<Load["error"]>; onTerminal: (e: MouseEvent) => void }) {
   const omp = useAgent(agentKey)?.omp;
   const ctx = omp?.context;
   const model = omp?.model?.id;

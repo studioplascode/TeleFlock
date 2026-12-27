@@ -19,8 +19,8 @@ import {
   Lock,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { agentKey, core, navigate, useUi } from "@/core";
-import { contextLabel, contextPct, phoneLayout, toast, toastWhile } from "@/design";
+import { agentKey, core } from "@/core";
+import { contextLabel, contextPct, toast, toastWhile } from "@/design";
 import { openTerminal } from "@/features/board/agentActions";
 import { canRenameAgain, renameAgain } from "@/features/board/renameAgain";
 import { type CompactOptions, compactSession } from "@/features/session/compaction";
@@ -240,13 +240,7 @@ export function sessionCommands(hostId: string, agent: Agent): SessionCommand[] 
               agentId,
               key: agentKey(hostId, agentId),
               meta: undefined,
-              // a parked agent has no pane: it resumes first, then its new pane opens (as in the composer)
-              openTerminal: () => {
-                const mobile = phoneLayout();
-                if (agent.parked) openTerminal(agentKey(hostId, agentId), mobile);
-                else if (mobile) navigate({ name: "terminal", hostId, agentId });
-                else useUi.getState().setSplit({ kind: "terminal", hostId, agentId, paneId: agent.paneId });
-              },
+              openTerminal: (beside) => openTerminal(agentKey(hostId, agentId), beside),
             },
             command,
           );

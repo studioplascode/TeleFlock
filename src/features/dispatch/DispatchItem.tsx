@@ -5,7 +5,7 @@ import { type AgentView, agentKey, navigate, useAgent, useCore, useResuming } fr
 import { type DraftUpload, useUploads } from "@/core/draftUploads";
 import type { Column } from "@/core/gen";
 import { AgentGlyph, Elapsed, Lightbox, LightboxTrigger, Shimmer, StatusPill, type Status, cn, formatAge, spring, useNow } from "@/design";
-import { canReview, openAgent, openTerminal, resumeParked } from "@/features/board/agentActions";
+import { canReview, openAgent, openTerminal, resumeParked, wantsBeside } from "@/features/board/agentActions";
 import { LANE_BY_COLUMN } from "@/features/board/lanes";
 import { AgentOrb, LiveLine, QuietChip, useQuiet } from "@/features/board/LiveBits";
 import { RetryLine } from "@/features/board/RetryLine";
@@ -15,7 +15,7 @@ import { ChatTag } from "@/features/chats/ChatTag";
 import { RefsText } from "@/features/refs/ForgeChip";
 import { OriginChip } from "@/features/refs/OriginChip";
 import { RefScopeCtx } from "@/features/refs/scope";
-import { ACTIONS, agentStateWord, isFresh } from "@/features/shell/vocab";
+import { ACTIONS, agentStateWord, isFresh, TERMINAL_TIP } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
 import { AiMark } from "@/features/workspace/shared/ai";
 import { tildify } from "@/features/workspace/shared/paths";
@@ -468,7 +468,7 @@ function Body({ shown, entry, agentKey: key, parkedKey, ctx, online }: { shown: 
       <button type="button" className={secondary} onClick={() => openAgent(key)} title={ACTIONS.openSession.description}>
         {ACTIONS.openSession.label}
       </button>
-      <button type="button" className={ghost} onClick={() => openTerminal(key, ctx.mobile)} title={ACTIONS.terminal.description}>
+      <button type="button" className={ghost} onClick={(e) => openTerminal(key, wantsBeside(e))} title={ctx.mobile ? ACTIONS.terminal.description : TERMINAL_TIP}>
         <SquareTerminal /> {ACTIONS.terminal.label}
       </button>
       {canReview(agent) && !entry.chat && (

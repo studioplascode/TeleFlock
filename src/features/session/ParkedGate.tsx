@@ -1,7 +1,7 @@
 import { MoonStar, Play, SquareTerminal } from "lucide-react";
 import { useAgent, useResuming } from "@/core";
 import { Button, EmptyState, Shimmer, Spinner, cn, useIsMobile } from "@/design";
-import { openTerminal, resumeParked } from "@/features/board/agentActions";
+import { openTerminal, resumeParked, wantsBeside } from "@/features/board/agentActions";
 import { ACTIONS } from "@/features/shell/vocab";
 import { Composer } from "./composer/Composer";
 import { TRANSCRIPT_MAX_WIDTH } from "./transcript/Transcript";
@@ -24,7 +24,6 @@ function ResumeButton({ agentKey, size = "md" }: { agentKey: string; size?: "sm"
  */
 export function ParkedNotice({ agentKey, terminal = true, className }: { agentKey: string; terminal?: boolean; className?: string }) {
   const name = useAgent(agentKey)?.name ?? "This agent";
-  const mobile = useIsMobile();
   return (
     <EmptyState
       className={className}
@@ -35,7 +34,7 @@ export function ParkedNotice({ agentKey, terminal = true, className }: { agentKe
         <div className="flex flex-wrap justify-center gap-2">
           <ResumeButton agentKey={agentKey} />
           {terminal && (
-            <Button icon={<SquareTerminal />} onClick={() => openTerminal(agentKey, mobile)} title="Resume it, then open its new terminal">
+            <Button icon={<SquareTerminal />} onClick={(e) => openTerminal(agentKey, wantsBeside(e))} title="Resume it, then open its new terminal">
               {ACTIONS.terminal.label}
             </Button>
           )}

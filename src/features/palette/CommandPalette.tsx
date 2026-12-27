@@ -190,8 +190,7 @@ function useEntries(device: SettingsDevice): { entries: Entry[]; session?: strin
         icon: <SquareTerminal />,
         shortcut: ACTIONS.terminal.shortcut,
         hint: ACTIONS.terminal.description,
-        // The full Terminal view (`openTerminal`'s phone form); a parked agent resumes first, then its new pane opens.
-        run: () => openTerminal(ctxAgent.key, true),
+        run: () => openTerminal(ctxAgent.key),
       },
       ctxAgent.archived
         ? {

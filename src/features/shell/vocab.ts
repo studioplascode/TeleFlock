@@ -188,6 +188,9 @@ export const ACTIONS = {
 
 export type ActionId = keyof typeof ACTIONS;
 
+/** Tooltip of a Terminal button on a desktop: what a click opens, and what puts it beside instead. */
+export const TERMINAL_TIP = `${ACTIONS.terminal.description}. Ctrl+click opens it beside`;
+
 /** A view: its label, shortcut and one-line description (`ActionDef`) plus the one icon every entry point shows. */
 export interface ViewDef extends ActionDef {
   icon: LucideIcon;

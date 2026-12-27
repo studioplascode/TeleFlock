@@ -506,7 +506,7 @@ open ask card or terminal-wait card (phones too), which call `toastAnchorsChange
 
 A wait only the agent's terminal can answer (`needs.answerable` false, no dialog open in the session: an omp prompt the
 host can't bring here, herdr's `blocked`) shows where the ask card goes (`ask/TerminalWait.tsx`, `terminalWait`): its
-question and detail and **Answer in terminal** (desktop: the terminal beside the session; phone: the terminal view), as
+question and detail and **Answer in terminal** (the terminal view; Ctrl/⌘-click: beside the session), as
 the board, Inbox and Answer-next HUD offer it. Before, the session showed nothing above "Answer above, or steer…".
 
 Decide for me on the ask card (`features/autoAnswer/AskCountdown`, hosts ≥ 0.7.0): while the card's question has a

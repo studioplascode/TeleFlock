@@ -1,7 +1,7 @@
 import { ArrowUp, AtSign, Clock, CornerDownRight, FileText, ListPlus, Lock, MessageCircleQuestion, Mic, MicOff, Paperclip, Square, SquareTerminal, X } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { type ClipboardEvent, type DragEvent, type KeyboardEvent, type RefObject, useEffect, useRef, useState } from "react";
-import { core, drafts, getTranscript, navigate, parseAgentKey, useAgent, useCore, useDraft, useDraftImages, useHostStale, useSession, useUi } from "@/core";
+import { core, drafts, getTranscript, parseAgentKey, useAgent, useCore, useDraft, useDraftImages, useHostStale, useSession, useUi } from "@/core";
 import { attachImages, dragHasFiles, IMAGES_TOO_LARGE, imageChars, MAX_PROMPT_IMAGE_CHARS, splitAttachments, transferFiles } from "@/core/clipboardImages";
 import { attachUploads, detachDraftUploads, releaseUploads, removeDraftUpload, retryUploads, startUploads, type UploadRef, useDraftUploads, whenUploaded, withUploadRefs } from "@/core/draftUploads";
 import type { CommandInfo } from "@/core/gen";
@@ -192,8 +192,7 @@ export function Composer({ agentKey, mobile = false, className, autoFocus = fals
     key: agentKey,
     meta,
     custom,
-    openTerminal: () =>
-      agent?.parked ? openTerminal(agentKey, mobile) : mobile ? navigate({ name: "terminal", hostId, agentId }) : useUi.getState().setSplit({ kind: "terminal", hostId, agentId, paneId: agent?.paneId }),
+    openTerminal: (beside) => openTerminal(agentKey, beside),
   };
   const palette = useSlashPalette({
     custom,

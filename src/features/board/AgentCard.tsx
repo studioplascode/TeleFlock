@@ -25,9 +25,9 @@ import { useHerdrDown } from "@/features/hosts/HerdrControls";
 import { herdrAgentWord, herdrOrbStatus } from "@/features/hosts/herdrHealth";
 import { hostAccent } from "@/features/hosts/kinds";
 import { ShipStepper } from "@/features/review/ShipPanel";
-import { ACTIONS, type AgentStateId, agentStateId, agentStateWord } from "@/features/shell/vocab";
+import { ACTIONS, type AgentStateId, agentStateId, agentStateWord, TERMINAL_TIP } from "@/features/shell/vocab";
 import { Ticks } from "@/features/shell/Ticks";
-import { archiveWithUndo, canReview, deleteWorktree, openAgent, openTerminal, promptAgent, useMuted } from "./agentActions";
+import { archiveWithUndo, canReview, deleteWorktree, openAgent, openTerminal, promptAgent, useMuted, wantsBeside } from "./agentActions";
 import { AgentSaid } from "@/features/session/ask/AgentSaid";
 import { withoutQuestion } from "@/features/session/ask/askContext";
 import { resumeNow } from "@/features/session/resume/actions";
@@ -352,11 +352,11 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
           >
             Prompt…
           </button>
-          <Tooltip content={ACTIONS.terminal.description} shortcut={ACTIONS.terminal.shortcut}>
+          <Tooltip content={TERMINAL_TIP} shortcut={ACTIONS.terminal.shortcut}>
             <button
               type="button"
               className="h-7 rounded-sm px-2.5 text-2xs font-bold text-mute pressable focus-ring hover:bg-ink/6 hover:text-ink"
-              onClick={() => openTerminal(agentKey, false)}
+              onClick={(e) => openTerminal(agentKey, wantsBeside(e))}
             >
               {ACTIONS.terminal.label}
             </button>
@@ -537,8 +537,8 @@ export function AgentCard({ agentKey, lane, selected = false, picked = false, fl
                   </svg>
                 </IconButton>
               </Tooltip>
-              <Tooltip content={ACTIONS.terminal.description} shortcut={ACTIONS.terminal.shortcut}>
-                <IconButton label={ACTIONS.terminal.label} size="sm" onClick={() => openTerminal(agentKey, false)}>
+              <Tooltip content={TERMINAL_TIP} shortcut={ACTIONS.terminal.shortcut}>
+                <IconButton label={ACTIONS.terminal.label} size="sm" onClick={(e) => openTerminal(agentKey, wantsBeside(e))}>
                   <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
                     <path d="m3 4.5 3 3-3 3M8 11.5h5" strokeLinecap="round" strokeLinejoin="round" />
                   </svg>

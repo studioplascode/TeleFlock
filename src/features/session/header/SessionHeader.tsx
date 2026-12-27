@@ -8,10 +8,10 @@ import { HostBadge, useMultiHost } from "@/features/hosts/HostBadge";
 import { herdrAgentWord } from "@/features/hosts/herdrHealth";
 import { ChatTag } from "@/features/chats/ChatTag";
 import { Term } from "@/features/shell/Term";
-import { openTerminal } from "@/features/board/agentActions";
+import { openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { RecapLine } from "@/features/board/RecapLine";
 import { StateTime } from "@/features/board/StateTime";
-import { ACTIONS, agentStateId, agentStateWord, VIEWS } from "@/features/shell/vocab";
+import { ACTIONS, agentStateId, agentStateWord, TERMINAL_TIP, VIEWS } from "@/features/shell/vocab";
 import { useMute, useShownStatus } from "../api";
 import { stopTurn, useStopping } from "../stop";
 import { AutoResumeStrip } from "../resume/AutoResumeStrip";
@@ -116,7 +116,7 @@ const titleRoom: FitMeasure = (line) => ({ room: widthOf(line), need: lineNeed(l
  * As it narrows, what sits beside the name and the title gives way first (`headerFit`).
  */
 export function SessionHeader({ agentKey, compact = false, inspector = false }: { agentKey: string; compact?: boolean; inspector?: boolean }) {
-  const { hostId, agentId } = parseAgentKey(agentKey);
+  const { hostId } = parseAgentKey(agentKey);
   const agent = useAgent(agentKey);
   const { meta } = useSession(agentKey);
   // herdr is down: the agent isn't running whatever its cached column says; the pill says what herdr does
@@ -254,14 +254,13 @@ export function SessionHeader({ agentKey, compact = false, inspector = false }: 
             </Button>
           </Tooltip>
         )}
-        <Tooltip content={ACTIONS.terminalBeside.description} shortcut={ACTIONS.terminalBeside.shortcut}>
+        <Tooltip content={TERMINAL_TIP}>
           <Button
             size="sm"
             variant="ghost"
             icon={<SquareTerminal />}
-            // a parked agent resumes first, then its new pane opens beside
-            onClick={() => (agent.parked ? openTerminal(agent.key, false) : useUi.getState().setSplit({ kind: "terminal", hostId, agentId, paneId: agent.paneId }))}
-            aria-label={ACTIONS.terminalBeside.label}
+            onClick={(e) => openTerminal(agent.key, wantsBeside(e))}
+            aria-label={ACTIONS.terminal.label}
             className="shrink-0"
           >
             <span data-fit="give" className={cn("hidden", beside.has("words") && "@min-[46rem]/hdr:inline")}>

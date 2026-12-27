@@ -85,7 +85,7 @@ export function deleteWorktree(key: string): Promise<void>; // the same flow for
 export function resumeParked(key: string): Promise<string | null>; // agent.resume of a parked agent → new key (failures toast; old hosts: "update")
 // setArchived(key, archived, after?): the card moves at once (`showAtOnce` in @/core), back when the host refuses; unarchiving a parked agent resumes it
 // also: answerAgent, openAgent, promptAgent (stopping: `stopTurn` in features/session/stop.ts),
-// openTerminal (parked: resume first, then the new pane), openAnswerHud, canReview, setMuted, useMuted
+// openTerminal (full view, or beside: Ctrl/⌘-click, wantsBeside; parked: resume first, then the new pane), openAnswerHud, canReview, setMuted, useMuted
 
 // src/features/board/renameAgain.ts — "Name it again" (✨ in every agent menu: sidebar, board card ⋯/right-click, phone rows, session header ⋯ and sheet, palette)
 export function renameAgain(key: string): Promise<void>; // session.digest of the agent's whole session (omp agents; ≤ 5 s, else none) → suggestAgentRename for its overall work → agent.renameHandle, then agent.rename (title only through omp's bridge or when idle, and only where the session has one); "Naming…" toast, Undo toast; a name or title given meanwhile stays (the answer is dropped with a toast); failures say why; never rejects
@@ -335,7 +335,7 @@ card comes back when `kanban` ends its turn; `?demo&next=empty` starts with an e
 
 ## Board keyboard (desktop, only while the board is mounted and focus is not in a text field)
 `J`/`K` (or arrows) move selection (`useUi().select`), `H`/`L` jump lanes, `Enter` open session, `A` answer (opens the
-HUD at the selected card), `T` terminal split, `X` select, `/` focus search, `Esc` clear selection.
+HUD at the selected card), `T` terminal (full view; Ctrl/⌘-click on a Terminal button, or `Ctrl \`, puts it beside), `X` select, `/` focus search, `Esc` clear selection.
 
 ## Multi-selection (`boardStore.ts` `picked`/`anchor`, pure transitions in `selection.ts`)
 One selection of agent keys shared by the board's cards (Ctrl/⌘-click toggles, Shift-click adds the range in the visible card

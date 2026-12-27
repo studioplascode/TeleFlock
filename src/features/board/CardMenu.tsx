@@ -1,4 +1,4 @@
-import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, StickyNote, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
+import { ArchiveRestore, ArrowRightLeft, Bell, BellOff, CheckCheck, CheckSquare, Columns2, ExternalLink, GitCompare, MessageSquare, MessageSquareReply, MoreHorizontal, Play, RotateCw, Sparkles, Square, SquareTerminal, StickyNote, Timer, TimerOff, Trash2, Undo2, X } from "lucide-react";
 import type { ReactNode } from "react";
 import { useAgent, useCore, useLastEventAt } from "@/core";
 import { isChat } from "@/core/chats";
@@ -67,7 +67,7 @@ function useItems(agentKey: string, lane: Column, mobile: boolean, note: () => v
   const rename = useRenameAgain(agentKey);
   const lastEventAt = useLastEventAt(agentKey);
   if (!agent) return [];
-  const { openSession, terminal, answer, review, markDone, markDoneRemove, deleteWorktree: deleteWt, reopen, resume, stopTurn, mute, unmute, select } = ACTIONS;
+  const { openSession, terminal, terminalBeside, answer, review, markDone, markDoneRemove, deleteWorktree: deleteWt, reopen, resume, stopTurn, mute, unmute, select } = ACTIONS;
   const items: Item[] = [];
   if (lane === "needs") items.push({ id: "answer", ...answer, icon: <MessageSquareReply />, run: () => openAnswerHud(agentKey) });
   if (isFresh(agent)) items.push({ id: "prompt", label: "Prompt…", description: "Open the session with the composer focused", icon: <MessageSquare />, run: () => promptAgent(agentKey) });
@@ -96,8 +96,9 @@ function useItems(agentKey: string, lane: Column, mobile: boolean, note: () => v
     description: agent.parked ? "Resume it, then open its new terminal" : terminal.description,
     shortcut: mobile ? undefined : terminal.shortcut,
     icon: <SquareTerminal />,
-    run: () => openTerminal(agentKey, mobile),
+    run: () => openTerminal(agentKey),
   });
+  if (!mobile) items.push({ id: "termBeside", ...terminalBeside, icon: <Columns2 />, run: () => openTerminal(agentKey, true) });
   // omp agents, with a second connected host to go to (the dialog's preflight has the last word)
   if (canMove) items.push({ id: "move", ...ACTIONS.moveHost, icon: <ArrowRightLeft />, run: () => openMoveDialog(agentKey) });
   // omp agents on a host with decide for me (its own policy; the ask card handles one question)

@@ -1,7 +1,7 @@
 import { SquareTerminal } from "lucide-react";
 import type { NeedsYou } from "@/core/gen";
 import { cn, Elapsed } from "@/design";
-import { openTerminal } from "@/features/board/agentActions";
+import { openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { Ticks } from "@/features/shell/Ticks";
 import { NEEDS_WORD } from "@/features/shell/vocab";
 
@@ -15,8 +15,8 @@ export function terminalWait(needs: NeedsYou | undefined, dialogOpen: boolean): 
 
 /**
  * A wait only the agent's terminal can answer (an omp prompt the host can't bring here, herdr's
- * `blocked`): what it asks, and Answer in terminal (desktop: the terminal beside the session; phone:
- * the terminal view), as the board, Inbox and Answer-next HUD offer it.
+ * `blocked`): what it asks, and Answer in terminal (the terminal view; Ctrl/⌘+click: beside the
+ * session), as the board, Inbox and Answer-next HUD offer it.
  */
 export function TerminalWaitCard({ agentKey, needs, mobile }: { agentKey: string; needs: NeedsYou; mobile: boolean }) {
   const title = needs.title || NEEDS_WORD[needs.kind];
@@ -39,7 +39,7 @@ export function TerminalWaitCard({ agentKey, needs, mobile }: { agentKey: string
       )}
       <button
         type="button"
-        onClick={() => openTerminal(agentKey, mobile)}
+        onClick={(e) => openTerminal(agentKey, wantsBeside(e))}
         className={cn(
           "pressable focus-ring mt-3 flex items-center justify-center gap-2 rounded-full bg-sun font-extrabold text-on-sun shadow-[inset_0_1px_0_rgb(255_255_255/0.3),var(--shadow-glow-sun)]",
           mobile ? "h-11 w-full text-sm" : "h-9 px-4 text-xs",

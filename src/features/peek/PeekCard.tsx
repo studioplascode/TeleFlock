@@ -1,10 +1,10 @@
 import { ArrowUpRight, Brain, GitBranch, MessagesSquare, Sparkles, SquareTerminal } from "lucide-react";
-import type { ReactNode } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { type AgentView, useAgent, useCore, useHostStale, useLastEventAt, useSession } from "@/core";
 import { isChat } from "@/core/chats";
 import type { Subagent } from "@/core/gen";
 import { AgentGlyph, Button, Elapsed, formatAge, formatCompact, formatElapsed, formatUsd, ProgressRing, Shimmer, Skeleton, StatusOrb, StatusPill, useNow } from "@/design";
-import { openAgent, openTerminal } from "@/features/board/agentActions";
+import { openAgent, openTerminal, wantsBeside } from "@/features/board/agentActions";
 import { DiffStat, HostTag } from "@/features/board/AgentCard";
 import { JobsMeter, WaitingForJobs } from "@/features/board/JobsMeter";
 import { ContextMeter, LiveLine, SubagentsDone } from "@/features/board/LiveBits";
@@ -107,16 +107,16 @@ function Times({ agent }: { agent: AgentView }) {
 }
 
 /** The card actions: each closes the card first. `autoFocus`: the first one of a card opened with Ctrl/⌘+I. */
-function Action({ icon, label, run, autoFocus = false }: { icon: ReactNode; label: string; run: () => void; autoFocus?: boolean }) {
+function Action({ icon, label, run, autoFocus = false }: { icon: ReactNode; label: string; run: (e: MouseEvent) => void; autoFocus?: boolean }) {
   return (
     <Button
       size="sm"
       variant="ghost"
       icon={icon}
       autoFocus={autoFocus}
-      onClick={() => {
+      onClick={(e) => {
         peekDismiss();
-        run();
+        run(e);
       }}
     >
       {label}
@@ -258,7 +258,7 @@ export function AgentPeek({ agentKey, focus }: { agentKey: string; focus: boolea
 
       <footer className="flex items-center gap-0.5 border-t border-line px-2 pt-1">
         <Action icon={<ArrowUpRight />} label={ACTIONS.openSession.label} run={() => openAgent(agentKey)} autoFocus={focus} />
-        {(agent.paneId || agent.parked) && <Action icon={<SquareTerminal />} label={ACTIONS.terminal.label} run={() => openTerminal(agentKey, false)} />}
+        {(agent.paneId || agent.parked) && <Action icon={<SquareTerminal />} label={ACTIONS.terminal.label} run={(e) => openTerminal(agentKey, wantsBeside(e))} />}
       </footer>
     </div>
   );

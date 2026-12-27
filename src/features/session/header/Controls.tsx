@@ -659,15 +659,16 @@ export function ActionsMenu({ agentKey, trigger }: { agentKey: string; trigger?:
   ];
   // Sessions with subagents (or their messages): the agent tree's chat, beside the session (phones: full screen).
   if (hasChat) view.push({ key: "agentChat", icon: <MessagesSquare />, def: { label: "Message board", description: "Every message the session's agents send each other" }, run: () => openBoard(agentKey, mobile) });
-  if (mobile) view.push({ key: "terminal", icon: <SquareTerminal />, def: ACTIONS.terminal, run: () => openTerminal(agentKey, true) });
-  else
+  // T opens it on the board only: no shortcut here
+  view.push({ key: "terminal", icon: <SquareTerminal />, def: { ...ACTIONS.terminal, shortcut: undefined }, run: () => openTerminal(agentKey) });
+  if (!mobile)
     view.push(
       { key: "focus", icon: <Focus />, def: ACTIONS.focusMode, run: () => useUi.getState().setFocusMode(!useUi.getState().focusMode) },
       {
         key: "terminalBeside",
-        icon: <SquareTerminal />,
+        icon: <Columns2 />,
         def: ACTIONS.terminalBeside,
-        run: () => (agent?.parked ? openTerminal(agentKey, false) : useUi.getState().setSplit({ kind: "terminal", hostId, agentId, paneId: agent?.paneId })),
+        run: () => openTerminal(agentKey, true),
       },
     );
   if (browser) view.push({ key: "browser", icon: <Globe />, def: { label: browser.label, description: browser.description }, run: browser.run });
