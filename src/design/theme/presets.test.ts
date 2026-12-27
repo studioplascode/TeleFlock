@@ -90,7 +90,7 @@ describe("premade themes", () => {
       onTint("--color-error-ink", "--color-error", 0.12, body);
       onTint("--color-sun-ink", "--color-sun-2", 0.12, body);
       onTint("--color-warn-ink", "--color-warn", 0.12, body);
-      for (const s of ["accent-hi", "run-solid", "sun-1", "sun-2", "review", "done", "idle", "error", "warn", "add", "del", "tool"]) {
+      for (const s of ["accent-hi", "run-solid", "sun-1", "sun-2", "review", "done", "merged", "idle", "error", "warn", "add", "del", "tool"]) {
         pair(`--color-${s}`, "--color-tile-2", s === "sun-1" ? 4 : body);
         pair(`--color-${s}`, "--color-tile-3", hc ? 4.5 : 3.5);
       }

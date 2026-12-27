@@ -28,13 +28,17 @@ export interface DiffPlace {
  */
 export function PullFacts({ pr, forge }: { pr: PullRequest; forge?: Forge }) {
   const kind = mergeKind(pr);
+  const merged = kind === "merged";
   const ci = ciOf(pr);
   const gitlab = forge === "gitlab";
   const reviews = gitlab ? undefined : pr.reviewDecision === "APPROVED" ? "Approved on GitHub" : pr.reviewDecision === "CHANGES_REQUESTED" ? "Changes requested on GitHub" : pr.reviewDecision === "REVIEW_REQUIRED" ? "Review required" : undefined;
   const approvals = gitlab ? approvalWords(pr.approvals) : undefined;
   return (
     <span className="flex min-w-0 flex-wrap items-center gap-1.5">
-      <Chip tone={MERGE_STATUS[kind]} icon={<StatusOrb status={MERGE_STATUS[kind]} size={6} label={null} />}>
+      <Chip
+        tone={merged ? "merged" : MERGE_STATUS[kind]}
+        icon={<StatusOrb status={MERGE_STATUS[kind]} size={6} label={null} className={merged ? "[--st-grad:var(--color-merged)] [--st-solid:var(--color-merged)]" : undefined} />}
+      >
         {mergeWords(kind, forge)}
       </Chip>
       {pr.state === "OPEN" && (

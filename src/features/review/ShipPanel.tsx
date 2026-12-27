@@ -807,7 +807,7 @@ function PrCard({
       meta={
         <>
           {loading && <Spinner size={11} label={`Refreshing ${words.short}`} />}
-          <Badge tone={merged ? "done" : closed ? "error" : pr.draft ? "idle" : "review"}>{pr.draft && !merged ? "draft" : pr.state.toLowerCase()}</Badge>
+          <Badge tone={merged ? "merged" : closed ? "error" : pr.draft ? "idle" : "review"}>{pr.draft && !merged ? "draft" : pr.state.toLowerCase()}</Badge>
         </>
       }
     >

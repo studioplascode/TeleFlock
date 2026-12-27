@@ -78,7 +78,7 @@ export function FinishedSet({ hostId, set, finished }: { hostId: string; set: Pu
   const title = merged > 0 && closed > 0 ? endedWords(merged, closed) : total > 2 ? `All ${total} ${how}` : total === 2 ? `Both ${how}` : how === "merged" ? "Merged" : "Closed";
   return (
     <section className="flex flex-col gap-2.5" aria-label="This set is finished">
-      <Outcome icon={merged > 0 ? <GitMerge /> : <GitPullRequestClosed />} tone={merged > 0 ? "bg-done/14 text-done" : "bg-ink/8 text-mute"} title={title} when={`${finished.at > 0 ? `${formatAge(now - finished.at)} · ` : ""}nothing here waits for you`} />
+      <Outcome icon={merged > 0 ? <GitMerge /> : <GitPullRequestClosed />} tone={merged > 0 ? "bg-merged/14 text-merged" : "bg-ink/8 text-mute"} title={title} when={`${finished.at > 0 ? `${formatAge(now - finished.at)} · ` : ""}nothing here waits for you`} />
       {next ? (
         <Button size="sm" variant="primary" icon={<ArrowRight />} className="w-full" onClick={() => navigate({ name: "pulls", hostId: next.hostId, setId: next.id })}>
           <span className="truncate">Next: {next.title}</span>

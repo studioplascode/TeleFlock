@@ -52,7 +52,7 @@ export function setState(s: Pick<PullSetSummary, "status" | "finished" | "reques
 }
 
 export const SET_WORDS: Record<SetState, string> = { review: "Waiting for you", sent: "Sent to the agent", dismissed: "Put aside", merged: "Merged", closed: "Closed", approved: "Approved" };
-export const SET_TONE: Record<SetState, Status | "neutral"> = { review: "needs-you", sent: "done", dismissed: "neutral", merged: "done", closed: "neutral", approved: "done" };
+export const SET_TONE: Record<SetState, Status | "neutral" | "merged"> = { review: "needs-you", sent: "done", dismissed: "neutral", merged: "merged", closed: "neutral", approved: "done" };
 
 /** The set waits for the user's review: what the badge, the Inbox and the lists count. */
 export const waits = (s: Pick<PullSetSummary, "status" | "finished" | "request">): boolean => setState(s) === "review";

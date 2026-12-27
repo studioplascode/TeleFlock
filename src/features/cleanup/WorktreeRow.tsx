@@ -19,12 +19,12 @@ const USE_WORDS: Record<WorktreeUse, string> = {
   files: "its uncommitted changes were written",
 };
 
-type KindWords = Record<WorktreeKind, { label: string; tone: "neutral" | "accent" | Status; about: string }>;
+type KindWords = Record<WorktreeKind, { label: string; tone: "neutral" | "accent" | "merged" | Status; about: string }>;
 
 /** The chip of each kind, in the words of the worktree's forge (a GitLab repository's merge requests). */
 function kindWords(w: ForgeWords): KindWords {
   return {
-    merged: { label: "Merged", tone: "done", about: `Its ${w.noun} is merged` },
+    merged: { label: "Merged", tone: "merged", about: `Its ${w.noun} is merged` },
     closed: { label: "Closed", tone: "idle", about: `Its ${w.noun} was closed without merging` },
     missing: { label: "Folder gone", tone: "idle", about: "The checkout folder no longer exists; only git's record of it is left" },
     stale: { label: "Stale", tone: "review", about: `No ${w.noun}, not open anywhere, untouched for a while` },

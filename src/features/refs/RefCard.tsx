@@ -32,18 +32,18 @@ export function stateLook(item: Pick<ForgeItem, "kind" | "state" | "draft" | "st
 export const TONE_TEXT: Record<RefTone, string> = {
   open: "text-done",
   draft: "text-mute",
-  merged: "text-omp-purple",
+  merged: "text-merged",
   closed: "text-error",
-  done: "text-omp-purple",
+  done: "text-merged",
   muted: "text-mute",
 };
 
 const TONE_PILL: Record<RefTone, string> = {
   open: "bg-done/14 text-done",
   draft: "bg-ink/8 text-mute",
-  merged: "bg-omp-purple/16 text-omp-purple",
+  merged: "bg-merged/16 text-merged",
   closed: "bg-error/14 text-error",
-  done: "bg-omp-purple/16 text-omp-purple",
+  done: "bg-merged/16 text-merged",
   muted: "bg-ink/8 text-mute",
 };
 

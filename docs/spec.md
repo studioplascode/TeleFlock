@@ -274,7 +274,7 @@ A single-agent zen view: just the stream and the composer.
 
 ## 7. Visual language
 - Bento (Draft 10) with omp purple `#a35cf0`. omp gradient `#f053d0 → #a15eef → #7fa2e7`.
-- Status: running = animated purple→blue, needs-you = sunset `#ff7a18 → #ff3d77` (under text the deeper `#c8420d → #d7145e`, at least 4.5:1, with the sunset itself glowing along the rim), review = cyan `#22d3ee`, done = lime `#a3e635`, warn/quiet = amber. **These hues mean state and nothing else.** Host identity uses a muted palette that shares no hue with them (`HOST_COLORS`), always next to the host's name; meters stay neutral until they reach a warning level.
+- Status: running = animated purple→blue, needs-you = sunset `#ff7a18 → #ff3d77` (under text the deeper `#c8420d → #d7145e`, at least 4.5:1, with the sunset itself glowing along the rim), review = cyan `#22d3ee`, done = lime `#a3e635`, merged pull request = GitHub's purple `#a371f7`, warn/quiet = amber. **These hues mean state and nothing else.** Host identity uses a muted palette that shares no hue with them (`HOST_COLORS`), always next to the host's name; meters stay neutral until they reach a warning level.
 - Vocabulary: one word per lane, state and action (`src/features/shell/vocab.ts`); terms that need explaining carry a dotted underline (`<Term>`, `glossary.ts`).
 - Type: Sora (display), Manrope (UI), JetBrains Mono (code).
 - Motion: springs everywhere; cards fly between lanes; pointer tilt with a specular highlight; Calm by default (only change and needs-you move), Lively on request; reduced-motion fallbacks that keep the meaning (static color plus text) without the motion.

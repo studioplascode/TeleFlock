@@ -14,9 +14,9 @@ import { scanRefs } from "./tokens";
 export const CHIP_TONE: Record<RefTone, string> = {
   open: "bg-done/14 text-done shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-done)_14%,transparent)]",
   draft: "bg-ink/8 text-ink-2 shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-ink)_8%,transparent)]",
-  merged: "bg-omp-purple/16 text-omp-purple shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-omp-purple)_16%,transparent)]",
+  merged: "bg-merged/16 text-merged shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-merged)_16%,transparent)]",
   closed: "bg-error/14 text-error shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-error)_14%,transparent)]",
-  done: "bg-omp-purple/16 text-omp-purple shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-omp-purple)_16%,transparent)]",
+  done: "bg-merged/16 text-merged shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-merged)_16%,transparent)]",
   muted: "bg-ink/8 text-mute shadow-[0_0_0_2px_color-mix(in_srgb,var(--color-ink)_8%,transparent)]",
 };
 

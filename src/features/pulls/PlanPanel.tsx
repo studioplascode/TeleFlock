@@ -247,7 +247,7 @@ export function EndedPulls({ view, selected, mobile, onSelect }: { view: PullSet
               !mobile && selected === n && "shadow-[inset_0_0_0_1.5px_color-mix(in_srgb,var(--color-accent)_65%,transparent)]",
             )}
           >
-            {end === "merged" ? <GitMerge className="size-3.5 shrink-0 text-done" /> : <GitPullRequestClosed className="size-3.5 shrink-0" />}
+            {end === "merged" ? <GitMerge className="size-3.5 shrink-0 text-merged" /> : <GitPullRequestClosed className="size-3.5 shrink-0" />}
             <span className="shrink-0 font-mono font-bold">
               {sigil}
               {n}

@@ -86,6 +86,7 @@ export const THEME_VAR_GROUPS: readonly ThemeVarGroup[] = [
       v("color-done", "done"),
       v("color-done-2", "done: gradient end"),
       v("color-on-done", "text on done fills"),
+      v("color-merged", "merged pull requests (GitHub's purple)"),
       v("color-idle", "idle"),
       v("color-idle-1", "idle: gradient start"),
       v("color-idle-2", "idle: gradient end"),

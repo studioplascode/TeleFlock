@@ -5,8 +5,8 @@ import { StatusOrb } from "../motion/StatusOrb";
 import { STATUS, type Status } from "../tokens";
 
 export interface ChipProps extends HTMLAttributes<HTMLSpanElement> {
-  /** neutral (default), accent (omp purple), or a status tint. */
-  tone?: "neutral" | "accent" | Status;
+  /** neutral (default), accent (omp purple), merged (a merged pull request: GitHub's purple), or a status tint. */
+  tone?: "neutral" | "accent" | "merged" | Status;
   /** Solid gradient fill instead of a soft tint. */
   solid?: boolean;
   icon?: ReactNode;
@@ -14,7 +14,7 @@ export interface ChipProps extends HTMLAttributes<HTMLSpanElement> {
 
 /** Rounded info chip: model names, branches, counts, tool names. */
 export function Chip({ tone = "neutral", solid = false, icon, className, children, ...rest }: ChipProps) {
-  const isStatus = tone !== "neutral" && tone !== "accent";
+  const isStatus = tone !== "neutral" && tone !== "accent" && tone !== "merged";
   return (
     <span
       data-status={isStatus ? tone : undefined}
@@ -22,6 +22,7 @@ export function Chip({ tone = "neutral", solid = false, icon, className, childre
         "inline-flex h-6 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs font-bold whitespace-nowrap [&_svg]:size-3",
         tone === "neutral" && "bg-ink/6 text-ink-2 shadow-hairline",
         tone === "accent" && (solid ? "bg-omp text-on-accent shadow-glow-accent" : "bg-accent/14 text-accent-ink shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-accent)_35%,transparent)]"),
+        tone === "merged" && "bg-merged/14 text-merged shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--color-merged)_40%,transparent)]",
         isStatus && (solid ? "st-bg st-glow" : "st-soft st-ring"),
         className,
       )}
@@ -34,12 +35,12 @@ export function Chip({ tone = "neutral", solid = false, icon, className, childre
 }
 
 export interface BadgeProps extends HTMLAttributes<HTMLSpanElement> {
-  tone?: "neutral" | "accent" | Status;
+  tone?: "neutral" | "accent" | "merged" | Status;
 }
 
 /** Tiny uppercase label badge ("QUESTION", "APPROVAL", "READY TO REVIEW"). Loud statuses are solid. */
 export function Badge({ tone = "neutral", className, children, ...rest }: BadgeProps) {
-  const isStatus = tone !== "neutral" && tone !== "accent";
+  const isStatus = tone !== "neutral" && tone !== "accent" && tone !== "merged";
   const loud = isStatus && STATUS[tone].loud;
   return (
     <span
@@ -48,6 +49,7 @@ export function Badge({ tone = "neutral", className, children, ...rest }: BadgeP
         "inline-flex h-[19px] shrink-0 items-center rounded-full px-2 text-[9.5px] font-extrabold tracking-[0.09em] uppercase whitespace-nowrap",
         tone === "neutral" && "bg-ink/8 text-mute",
         tone === "accent" && "bg-accent/18 text-accent-ink",
+        tone === "merged" && "bg-merged/14 text-merged",
         isStatus && (loud ? "st-bg shadow-[0_4px_12px_-2px_color-mix(in_srgb,var(--st-solid)_60%,transparent)]" : "st-soft"),
         className,
       )}

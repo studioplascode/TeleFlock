@@ -72,6 +72,7 @@
   --color-done: #a3e635;
   --color-done-2: #4ade80;
   --color-on-done: #1a2e05;
+  --color-merged: #a371f7;       /* a merged pull request: GitHub's purple */
   --color-idle: #8a94a6;
   --color-idle-1: #94a3b8;
   --color-idle-2: #64748b;
